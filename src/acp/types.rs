@@ -134,9 +134,20 @@ pub struct ToolDiff {
     pub new_text: String,
 }
 
+/// 工具调用产出的图片附件（支持本地文件路径与 ACP 内联 Base64 图像块）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolImage {
+    pub path: Option<String>,
+    pub mime_type: Option<String>,
+    pub base64_data: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum SessionUpdate {
-    UserMessageChunk(String),
+    UserMessageChunk {
+        text: String,
+        images: Vec<ToolImage>,
+    },
     AgentMessageChunk(String),
     AgentThoughtChunk(String),
     ToolCall {
@@ -148,6 +159,7 @@ pub enum SessionUpdate {
         raw_input: Option<Value>,
         output: Option<String>,
         diffs: Vec<ToolDiff>,
+        images: Vec<ToolImage>,
     },
     ToolCallUpdate {
         call_id: String,
@@ -158,6 +170,7 @@ pub enum SessionUpdate {
         raw_input: Option<Value>,
         output: Option<String>,
         diffs: Vec<ToolDiff>,
+        images: Vec<ToolImage>,
     },
     Plan(Vec<PlanItem>),
     AvailableCommands(Vec<SlashCommandInfo>),

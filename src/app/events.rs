@@ -146,8 +146,8 @@ impl App {
 
     fn handle_session_update(&mut self, update: SessionUpdate) {
         match update {
-            SessionUpdate::UserMessageChunk(text) => {
-                self.transcript.append_user_chunk(&text);
+            SessionUpdate::UserMessageChunk { text, images } => {
+                self.transcript.append_user_chunk(&text, images);
             }
             SessionUpdate::AgentThoughtChunk(text) => {
                 if !text.is_empty() {
@@ -173,6 +173,7 @@ impl App {
                 raw_input,
                 output,
                 diffs,
+                images,
             } => {
                 // 【任务清单】【拦截工具调用】将 agy `update_steps` 及同类 Todo 工具转为结构化任务清单，避免生成空白工具行
                 if crate::todo::is_todo_tool(&name) {
@@ -206,6 +207,7 @@ impl App {
                     output,
                     diffs,
                 );
+                self.transcript.attach_tool_images(entry_id, images);
                 if let Some(snapshot) = self.transcript.tool_snapshot(&call_id) { self.subagents.update(snapshot); }
                 if !self.connecting
                     && let Some(done) = self.background.on_tool_event(
@@ -236,6 +238,7 @@ impl App {
                 raw_input,
                 output,
                 diffs,
+                images,
             } => {
                 let is_terminal = status.as_deref().is_some_and(|st| {
                     matches!(
@@ -276,6 +279,7 @@ impl App {
                     output,
                     diffs,
                 );
+                self.transcript.attach_tool_images(entry_id, images);
                 if let Some(snapshot) = self.transcript.tool_snapshot(&call_id) { self.subagents.update(snapshot); }
                 if !self.connecting
                     && let Some(done) = self.background.on_tool_event(

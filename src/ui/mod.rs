@@ -30,14 +30,16 @@ use ratatui::style::{Modifier, Style};
 use ratatui::widgets::{Block, Paragraph};
 
 use crate::acp::{PermissionRequest, SessionSummary};
-use crate::app::{ElicitationState, QueuedMode};
+use crate::app::{ElicitationState, PendingImage, QueuedMode};
 use crate::background::BackgroundTask;
 use crate::completion::CompletionMenu;
 use crate::input::InputEditor;
+use crate::term_image::{self, ImagePlacement, PlacementKind};
 use crate::theme;
 use crate::transcript::{FoldSection, Transcript};
 
 pub use home::{HomeAction, HomeHits};
+pub use input_box::ComposerImageHit;
 pub use overlay_hits::{OverlayFooterAction, OverlayHits};
 
 /// 对话界面（非开始界面）输入框最大可见行数（内容增加时自动增高，超过后内部滚动）。
@@ -52,7 +54,10 @@ pub fn input_text_width(box_w: u16) -> u16 {
 
 use overlay::PickerState;
 use rows::{InlineAction, InlineButton, MdCache, RenderRow, RowCopyMeta, build_body, row_to_line};
-use input_box::{InputBoxStatus, draw_input_box, draw_pulse_line, draw_scrollbar};
+use input_box::{
+    InputBoxLayout, InputBoxStatus, draw_input_box, draw_pulse_line, draw_scrollbar,
+    image_strip_height,
+};
 use selection::{ScreenSnapshot, apply_selection_highlight};
 pub use selection::TextSelection;
 use sidebar::{SidebarData, SidebarHits};
@@ -125,6 +130,12 @@ pub struct FrameHits {
     pub input_text_area: Rect,
     /// 当前输入框文字区净列宽（供多行上下键光标移动与折行严格对齐）
     pub input_text_width: u16,
+    /// 本帧期望恢复的终端硬件光标位置（供同步帧图片叠绘后精准归位）
+    pub cursor_pos: Option<(u16, u16)>,
+    /// 本帧需通过原生终端图形协议叠绘的图片放置列表（Kitty / iTerm2 / Sixel）
+    pub image_placements: Vec<ImagePlacement>,
+    /// 输入框顶部缩略图点击命中热区（左键看原图 / 右键移除）
+    pub composer_images: Vec<ComposerImageHit>,
     pub sidebar: SidebarHits,
     pub body_rows: Vec<BodyRowHit>,
     pub fold_rows: HashMap<u16, (u64, FoldSection)>,
@@ -176,7 +187,7 @@ pub struct ViewState<'a> {
     pub recent_sessions: &'a [SessionSummary],
     pub completion_menu: Option<&'a CompletionMenu>,
     pub completion_selected: usize,
-    pub pending_images: usize,
+    pub pending_images: &'a [PendingImage],
     pub queued_mode: QueuedMode,
     pub queued_count: usize,
     pub queued_head_preview: Option<&'a str>,
@@ -246,11 +257,14 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
     } else {
         let text_w = input_text_width(content_w);
         let vlines = view.editor.visual_lines(text_w);
-        let max_inner = main_area
+        let max_total_inner = main_area
             .height
             .saturating_sub(9)
-            .clamp(1, CHAT_INPUT_MAX_ROWS);
-        let inner_rows = (vlines.len() as u16).clamp(1, max_inner);
+            .clamp(1, CHAT_INPUT_MAX_ROWS + 4);
+        let strip_h = image_strip_height(view.pending_images, content_w, max_total_inner);
+        let max_text_rows = max_total_inner.saturating_sub(strip_h).clamp(1, CHAT_INPUT_MAX_ROWS);
+        let text_rows = (vlines.len() as u16).clamp(1, max_text_rows);
+        let inner_rows = strip_h.saturating_add(text_rows);
         let box_h = inner_rows + 2;
         let y = footer_y.saturating_sub(box_h);
         (
@@ -361,6 +375,50 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
         }
         render_lines.push(row_to_line(row));
     }
+    // 1.1 在支持原生图形协议且无模态弹窗遮挡时，将完整落入视口的正文图片升级为高清放置（底层清空半块字符避免透边）
+    let mut image_placements: Vec<ImagePlacement> = Vec::new();
+    let allow_body_native =
+        view.picker.is_none() && term_image::detect_protocol().uses_native_graphics();
+    if allow_body_native {
+        let vis_end = scroll.saturating_add(visible_rows);
+        for blk in &built.inline_images {
+            let blk_end = blk.row_index.saturating_add(usize::from(blk.rows));
+            if blk.row_index >= scroll && blk_end <= vis_end {
+                let rel_y = blk.row_index - scroll;
+                let max_cols = text_room.saturating_sub(blk.col_offset);
+                let cols = blk.cols.min(max_cols);
+                if cols > 0 && blk.rows > 0 {
+                    for dr in 0..usize::from(blk.rows) {
+                        if let Some(line) = render_lines.get_mut(rel_y + dr) {
+                            // 保留用户消息左侧 `┃ ` 竖线前缀，只清空右侧半块像素避免原生图边缘透色
+                            let keep_lead = line
+                                .spans
+                                .first()
+                                .filter(|s| s.content == "┃ ")
+                                .cloned();
+                            *line = match keep_lead {
+                                Some(lead) => ratatui::text::Line::from(vec![lead]),
+                                None => ratatui::text::Line::raw(""),
+                            };
+                        }
+                    }
+                    image_placements.push(ImagePlacement {
+                        slot_key: blk.slot_key.clone(),
+                        rect: Rect::new(
+                            body_area.x.saturating_add(blk.col_offset),
+                            body_area.y.saturating_add(rel_y as u16),
+                            cols,
+                            blk.rows,
+                        ),
+                        source: blk.source.clone(),
+                        kind: PlacementKind::ToolInline,
+                        content_hash: blk.content_hash,
+                    });
+                }
+            }
+        }
+    }
+
     frame.render_widget(
         Paragraph::new(render_lines),
         Rect::new(body_area.x, body_area.y, text_room, body_area.height),
@@ -425,14 +483,14 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
 
     // 3. 权限审批抽屉 / 代理提问抽屉 / 圆角输入框
     let mut overlay_hits = OverlayHits::default();
-    let input_text_area = if let Some((req, sel)) = view.permission {
+    let input_layout = if let Some((req, sel)) = view.permission {
         overlay_hits.permission =
             overlay::draw_permission_drawer(frame, box_area, req, sel, view.hover);
-        Rect::default()
+        InputBoxLayout::default()
     } else if let Some(el) = view.elicitation {
         overlay_hits.elicitation =
             elicitation::draw_elicitation_drawer(frame, box_area, el, view.hover);
-        Rect::default()
+        InputBoxLayout::default()
     } else {
         draw_input_box(
             frame,
@@ -442,6 +500,7 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
             false,
             InputBoxStatus {
                 pending_images: view.pending_images,
+                allow_native_graphics: view.picker.is_none(),
                 queued_mode: view.queued_mode,
                 queued_count: view.queued_count,
                 queued_head_preview: view.queued_head_preview,
@@ -449,6 +508,7 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
             },
         )
     };
+    image_placements.extend(input_layout.image_placements);
 
     // 4. 极简底栏（右下角分层着色展示用量、工作目录与 Git 分支）
     let usage_cell = footer::draw(
@@ -555,6 +615,12 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
         apply_selection_highlight(frame.buffer_mut(), full, sel, body_text, &row_copy_meta);
     }
 
+    // 若输入补全菜单或模态弹窗覆盖了某张原生图片，剔除被遮挡的放置防止图形穿透浮层
+    let comp_rect = overlay_hits.completion.area;
+    if comp_rect.width > 0 && comp_rect.height > 0 {
+        image_placements.retain(|p| !rects_intersect(p.rect, comp_rect));
+    }
+
     FrameHits {
         main_area,
         body: body_area,
@@ -569,8 +635,11 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
         overlay: overlay_hits,
         usage_cell,
         input_area: box_area,
-        input_text_area,
+        input_text_area: input_layout.text_area,
         input_text_width: input_text_w,
+        cursor_pos: input_layout.cursor_pos,
+        image_placements,
+        composer_images: input_layout.image_hits,
         sidebar: sidebar_hits,
         body_rows: body_hits,
         fold_rows,
@@ -581,6 +650,10 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
         row_copy_meta,
         screen_snapshot,
     }
+}
+
+fn rects_intersect(a: Rect, b: Rect) -> bool {
+    a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
 }
 
 fn find_current_user_entry(

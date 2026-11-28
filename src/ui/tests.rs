@@ -498,6 +498,7 @@ fn background_task_badge_appears_after_turn_finishes_and_clears_on_completion() 
             })),
             output: None,
             diffs: Vec::new(),
+            images: Vec::new(),
         },
     });
     app.handle_acp_event(AcpEvent::PromptFinished {
@@ -543,6 +544,7 @@ fn background_task_badge_appears_after_turn_finishes_and_clears_on_completion() 
             raw_input: None,
             output: Some("BG_OK".into()),
             diffs: Vec::new(),
+            images: Vec::new(),
         },
     });
     assert!(!app.has_background_tasks());
@@ -616,6 +618,7 @@ fn finish_turn_emits_done_line_even_when_turn_ends_with_tool_call() {
             raw_input: None,
             output: Some("ok".into()),
             diffs: Vec::new(),
+            images: Vec::new(),
         },
     });
     app.handle_acp_event(AcpEvent::PromptFinished {

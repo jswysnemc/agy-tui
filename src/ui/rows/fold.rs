@@ -17,6 +17,14 @@ pub enum InlineAction {
     ReadFullFile,
     /// 收起当前展开条目（等效于点击顶部标题行）
     CollapseEntry,
+    /// 切换用户消息下方附带小图的展开/收起状态
+    ToggleUserImages,
+    /// 使用系统看图器（xdg-open）打开用户消息中的指定图片（无本地路径时自动落盘临时文件）
+    OpenUserImage { image_index: usize },
+    /// 切换工具条目下方附带小图的展开/收起状态
+    ToggleToolImages,
+    /// 使用系统看图器（xdg-open）打开工具条目中的指定图片（无本地路径时自动落盘临时文件）
+    OpenToolImage { image_index: usize },
 }
 
 /// 单个行内操作按钮在当前行内的列范围（相对正文左边界 `body.x`）。

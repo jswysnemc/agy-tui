@@ -478,6 +478,7 @@ mod tests {
                 raw_input: None,
                 output: None,
                 diffs: Vec::new(),
+                images: Vec::new(),
             },
         });
         assert!(!app.has_background_tasks());

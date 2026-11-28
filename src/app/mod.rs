@@ -359,6 +359,24 @@ impl App {
                 new_text: "val lockscreenAlpha: Flow<Float> =\n    transitionAnimation.sharedFlow(\n        duration = 250.milliseconds,\n        onStep = { it },\n        onFinish = { 1f },\n    )\n".into(),
             }],
         );
+        let demo_img_id = self.transcript.upsert_tool(
+            "call_demo_img".into(),
+            Some("read_file".into()),
+            Some("demo-state-machine.png".into()),
+            Some("read".into()),
+            Some("completed".into()),
+            None,
+            None,
+            Vec::new(),
+        );
+        self.transcript.attach_tool_images(
+            demo_img_id,
+            vec![crate::acp::ToolImage {
+                path: None,
+                mime_type: Some("image/png".into()),
+                base64_data: Some(crate::term_image::generate_demo_png_base64()),
+            }],
+        );
         self.transcript.append_assistant(
             "## 修复方案输出\n\n\
              | 字段 | 内容 |\n\
@@ -608,11 +626,12 @@ impl App {
             (at.elapsed() < Duration::from_secs(3)).then_some((m.as_str(), *err))
         });
         let permission = self.permission.as_ref().map(|(r, s)| (r, *s));
-        let active_pending_images = self
+        let active_pending_images: Vec<PendingImage> = self
             .pending_images
             .iter()
             .filter(|img| self.editor.text().contains(&img.label))
-            .count();
+            .cloned()
+            .collect();
         let background_tasks = self.background.running_tasks();
         let queued_head_preview = self.queued_messages.front().map(QueuedMessage::preview);
         let view = ViewState {
@@ -639,7 +658,7 @@ impl App {
             recent_sessions: &self.recent_sessions,
             completion_menu: completion_menu.as_ref(),
             completion_selected: self.completion_selected,
-            pending_images: active_pending_images,
+            pending_images: &active_pending_images,
             queued_mode: self.queued_mode,
             queued_count: self.queued_messages.len(),
             queued_head_preview: queued_head_preview.as_deref(),

@@ -7,21 +7,84 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::QueuedMode;
+use crate::app::{PendingImage, QueuedMode};
 use crate::background::BackgroundTask;
 use crate::input::{AtomKind, AtomSpan, InputEditor};
 use crate::linebreak;
+use crate::term_image::{
+    self, COMPOSER_TILE_COLS, COMPOSER_TILE_GAP, COMPOSER_TILE_ROWS, ImagePlacement, ImageSource,
+    PlacementKind,
+};
 use crate::theme;
 
 use super::{HoverTarget, ViewState, activity, input_text_width};
 
+/// 输入框顶部单张缩略图卡片的屏幕命中热区。
+#[derive(Debug, Clone)]
+pub struct ComposerImageHit {
+    pub rect: Rect,
+    pub label: String,
+    pub source: ImageSource,
+}
+
+/// 输入框绘制完成后的布局与图形放置输出。
+#[derive(Debug, Default)]
+pub(super) struct InputBoxLayout {
+    pub text_area: Rect,
+    pub cursor_pos: Option<(u16, u16)>,
+    pub image_placements: Vec<ImagePlacement>,
+    pub image_hits: Vec<ComposerImageHit>,
+}
+
 /// 输入框边框与占位文案所需的附加上下文状态。
 pub(super) struct InputBoxStatus<'a> {
-    pub pending_images: usize,
+    pub pending_images: &'a [PendingImage],
+    pub allow_native_graphics: bool,
     pub queued_mode: QueuedMode,
     pub queued_count: usize,
     pub queued_head_preview: Option<&'a str>,
     pub busy: bool,
+}
+
+/// 计算输入框顶部图片缩略图条所需额外内部行数（3 行缩略图 + 1 行分隔空行；空间不足时自动折叠为 0）。
+///
+/// 参数:
+/// - `pending_images`: 当前有效的待发图片列表
+/// - `box_width`: 输入框外框总宽度
+/// - `avail_inner_rows`: 输入框内部允许占用的最大总行数
+///
+/// 返回:
+/// - 缩略图条占用的行数（`0` 或 `4`）
+pub(super) fn image_strip_height(
+    pending_images: &[PendingImage],
+    box_width: u16,
+    avail_inner_rows: u16,
+) -> u16 {
+    if pending_images.is_empty() || box_width < 12 || avail_inner_rows < 5 {
+        return 0;
+    }
+    (COMPOSER_TILE_ROWS + COMPOSER_TILE_GAP) as u16
+}
+
+fn visible_composer_tiles(avail_cols: usize, total: usize) -> (usize, usize) {
+    let step = COMPOSER_TILE_COLS + COMPOSER_TILE_GAP;
+    let mut visible = ((avail_cols + COMPOSER_TILE_GAP) / step).min(total).min(32);
+    while visible > 0 && visible < total {
+        let badge_w = (total - visible).to_string().len() + 1;
+        if visible * step + badge_w <= avail_cols {
+            break;
+        }
+        visible -= 1;
+    }
+    (visible, total.saturating_sub(visible))
+}
+
+fn pending_image_to_source(img: &PendingImage) -> ImageSource {
+    ImageSource::Base64 {
+        mime_type: img.image.mime_type.clone(),
+        data: img.image.base64_data.clone(),
+        path: img.image.path.clone(),
+    }
 }
 
 pub(super) fn draw_input_box(
@@ -31,9 +94,11 @@ pub(super) fn draw_input_box(
     show_cursor: bool,
     is_home: bool,
     status: InputBoxStatus<'_>,
-) -> Rect {
+) -> InputBoxLayout {
     let text_w = input_text_width(area.width);
-    let visible_h = usize::from(area.height.saturating_sub(2));
+    let total_inner_h = area.height.saturating_sub(2);
+    let strip_h = image_strip_height(status.pending_images, area.width, total_inner_h);
+    let visible_h = usize::from(total_inner_h.saturating_sub(strip_h));
     let vlines = if editor.is_empty() {
         Vec::new()
     } else {
@@ -74,14 +139,13 @@ pub(super) fn draw_input_box(
         );
     }
 
-    if status.pending_images > 0 {
-        block = block.title_top(
-            Line::styled(
-                format!(" 已附 {} 张图片 ", status.pending_images),
-                theme::md_image(),
-            )
-            .right_aligned(),
-        );
+    if !status.pending_images.is_empty() {
+        let badge = if strip_h > 0 && area.width >= 48 {
+            format!(" 已附 {} 张图片 · 左键查看/右键移除 ", status.pending_images.len())
+        } else {
+            format!(" 已附 {} 张图片 ", status.pending_images.len())
+        };
+        block = block.title_top(Line::styled(badge, theme::md_image()).right_aligned());
     } else if status.queued_count > 1 && area.width >= 56 {
         block = block.title_top(
             Line::styled(" Ctrl+S 立即插话 · ↑ 撤回 ", theme::dim()).right_aligned(),
@@ -91,20 +155,90 @@ pub(super) fn draw_input_box(
     frame.render_widget(block, area);
 
     if inner.width < 4 || inner.height == 0 {
-        return Rect::default();
+        return InputBoxLayout::default();
     }
 
-    // 左侧提示符 `❯ `
+    // 1. 顶部图片缩略图条（6x3 带边框缩略图，参考 SAI composer_frame/image_strip.rs）
+    let mut image_placements = Vec::new();
+    let mut image_hits = Vec::new();
+    if strip_h > 0 && inner.height > strip_h {
+        let strip_x = inner.x.saturating_add(1);
+        let strip_avail = usize::from(inner.width.saturating_sub(2));
+        let (visible, hidden) = visible_composer_tiles(strip_avail, status.pending_images.len());
+        let use_native =
+            status.allow_native_graphics && term_image::detect_protocol().uses_native_graphics();
+        let step = (COMPOSER_TILE_COLS + COMPOSER_TILE_GAP) as u16;
+
+        for (idx, pending) in status.pending_images.iter().take(visible).enumerate() {
+            let tile_x = strip_x.saturating_add((idx as u16).saturating_mul(step));
+            let tile_rect = Rect::new(
+                tile_x,
+                inner.y,
+                COMPOSER_TILE_COLS as u16,
+                COMPOSER_TILE_ROWS as u16,
+            );
+            let source = pending_image_to_source(pending);
+            image_hits.push(ComposerImageHit {
+                rect: tile_rect,
+                label: pending.label.clone(),
+                source: source.clone(),
+            });
+
+            if use_native {
+                // 原生图形协议下先校验可解码并由同步帧提交器叠加高清缩略图，失败回退占位框
+                if term_image::probe_dimensions(&source).is_some() {
+                    image_placements.push(ImagePlacement {
+                        slot_key: format!("composer:{idx}"),
+                        rect: tile_rect,
+                        content_hash: source.cache_key(),
+                        source,
+                        kind: PlacementKind::ComposerTile,
+                    });
+                } else {
+                    draw_fallback_tile_box(frame, tile_rect);
+                }
+            } else if let Some(hb_rows) = term_image::composer_tile_halfblocks(&source) {
+                let lines: Vec<Line<'static>> =
+                    hb_rows.iter().cloned().map(Line::from).collect();
+                frame.render_widget(Paragraph::new(lines), tile_rect);
+            } else {
+                draw_fallback_tile_box(frame, tile_rect);
+            }
+        }
+
+        if hidden > 0 {
+            let badge_x = strip_x.saturating_add((visible as u16).saturating_mul(step));
+            if badge_x < inner.right() {
+                frame.render_widget(
+                    Paragraph::new(Line::styled(format!("+{hidden}"), theme::md_image())),
+                    Rect::new(badge_x, inner.y + 1, inner.right().saturating_sub(badge_x), 1),
+                );
+            }
+        }
+    }
+
+    let text_top = inner.y.saturating_add(strip_h);
+    let text_h = inner.height.saturating_sub(strip_h);
+    if text_h == 0 {
+        return InputBoxLayout {
+            text_area: Rect::default(),
+            cursor_pos: None,
+            image_placements,
+            image_hits,
+        };
+    }
+
+    // 2. 左侧提示符 `❯ ` 与正文输入区
     frame.render_widget(
         Paragraph::new(Line::styled(" ❯ ", theme::accent_bold())),
-        Rect::new(inner.x, inner.y, 3, 1),
+        Rect::new(inner.x, text_top, 3, 1),
     );
 
     let text_area = Rect::new(
         inner.x + 3,
-        inner.y,
+        text_top,
         inner.width.saturating_sub(4).max(1),
-        inner.height,
+        text_h,
     );
 
     if editor.is_empty() {
@@ -132,10 +266,18 @@ pub(super) fn draw_input_box(
             ])),
             text_area,
         );
-        if show_cursor {
+        let cursor_pos = if show_cursor {
             frame.set_cursor_position((text_area.x, text_area.y));
-        }
-        return text_area;
+            Some((text_area.x, text_area.y))
+        } else {
+            None
+        };
+        return InputBoxLayout {
+            text_area,
+            cursor_pos,
+            image_placements,
+            image_hits,
+        };
     }
 
     let scroll = if total_lines <= visible_h {
@@ -173,21 +315,40 @@ pub(super) fn draw_input_box(
         let bar_x = inner.right().saturating_sub(1);
         draw_scrollbar(
             frame,
-            Rect::new(bar_x, inner.y, 1, inner.height),
+            Rect::new(bar_x, text_top, 1, text_h),
             total_lines,
             visible_h,
             scroll,
         );
     }
 
-    if show_cursor {
+    let cursor_pos = if show_cursor {
         let cy = text_area.y + (cur_row.saturating_sub(scroll)) as u16;
         let cx = text_area.x + cur_col.min(text_area.width.saturating_sub(1));
         if cy < text_area.bottom() {
             frame.set_cursor_position((cx, cy));
+            Some((cx, cy))
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    InputBoxLayout {
+        text_area,
+        cursor_pos,
+        image_placements,
+        image_hits,
     }
-    text_area
+}
+
+fn draw_fallback_tile_box(frame: &mut Frame, rect: Rect) {
+    let lines = vec![
+        Line::styled("┌────┐", theme::faint()),
+        Line::styled("│ -- │", theme::dim()),
+        Line::styled("└────┘", theme::faint()),
+    ];
+    frame.render_widget(Paragraph::new(lines), rect);
 }
 
 fn style_input_line(

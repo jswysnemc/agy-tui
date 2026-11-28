@@ -184,6 +184,33 @@ impl InputEditor {
         });
     }
 
+    /// 按标记名移除对应的图片原子芯片（供鼠标右键点击缩略图快捷删除）。
+    ///
+    /// 参数:
+    /// - `marker`: 图片占位标记（如 `"[图片 #1]"`）
+    ///
+    /// 返回:
+    /// - 成功移除返回 `true`，未找到返回 `false`
+    pub fn remove_image_atom(&mut self, marker: &str) -> bool {
+        let Some(pos) = self.text.find(marker) else {
+            return false;
+        };
+        let mut end = pos + marker.len();
+        // 顺带清理芯片后紧跟的单个分隔空格，避免残留多余空白
+        if self.text.as_bytes().get(end) == Some(&b' ') {
+            end += 1;
+        }
+        self.text.replace_range(pos..end, "");
+        self.atoms.retain(|a| a.marker != marker);
+        if self.cursor > end {
+            self.cursor -= end - pos;
+        } else if self.cursor > pos {
+            self.cursor = pos;
+        }
+        self.cursor = self.cursor.min(self.text.len());
+        true
+    }
+
     /// 按阈值决定将粘贴文本直接写入或折叠为大段文本原子块。
     /// 返回 `Some((marker, lines, chars))` 表示已折叠为原子块。
     pub fn insert_pasted_text(&mut self, raw: &str) -> Option<(String, usize, usize)> {

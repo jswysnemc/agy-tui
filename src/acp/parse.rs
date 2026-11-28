@@ -2,6 +2,7 @@
 
 use serde_json::Value;
 
+use super::tool_images::{extract_content_images, extract_tool_images};
 use super::types::{
     ConfigChoice, ConfigOption, ElicitationField, ElicitationFieldKind, ElicitationOption,
     ElicitationRequest, PlanItem, SessionUpdate, SlashCommandInfo, ToolDiff,
@@ -49,7 +50,12 @@ pub(super) fn parse_config_options(val: &Value) -> Vec<ConfigOption> {
 pub(super) fn parse_session_update(u: &Value) -> Option<SessionUpdate> {
     let kind = u["sessionUpdate"].as_str()?;
     match kind {
-        "user_message_chunk" => Some(SessionUpdate::UserMessageChunk(extract_text(&u["content"]))),
+        "user_message_chunk" => {
+            let content = &u["content"];
+            let images = extract_content_images(content);
+            let text = extract_user_chunk_text(content, !images.is_empty());
+            Some(SessionUpdate::UserMessageChunk { text, images })
+        }
         "agent_message_chunk" => Some(SessionUpdate::AgentMessageChunk(extract_text(&u["content"]))),
         "agent_thought_chunk" => Some(SessionUpdate::AgentThoughtChunk(extract_text(&u["content"]))),
         "tool_call" => Some(SessionUpdate::ToolCall {
@@ -66,6 +72,7 @@ pub(super) fn parse_session_update(u: &Value) -> Option<SessionUpdate> {
             raw_input: u.get("rawInput").or_else(|| u.get("args")).cloned(),
             output: extract_tool_output(u),
             diffs: extract_tool_diffs(u),
+            images: extract_tool_images(u),
         }),
         "tool_call_update" => Some(SessionUpdate::ToolCallUpdate {
             call_id: u["toolCallId"].as_str().unwrap_or("").to_string(),
@@ -76,6 +83,7 @@ pub(super) fn parse_session_update(u: &Value) -> Option<SessionUpdate> {
             raw_input: u.get("rawInput").or_else(|| u.get("args")).cloned(),
             output: extract_tool_output(u),
             diffs: extract_tool_diffs(u),
+            images: extract_tool_images(u),
         }),
         "plan" => {
             let entries = u["entries"]
@@ -130,6 +138,37 @@ pub(super) fn parse_session_update(u: &Value) -> Option<SessionUpdate> {
         }),
         _ => None,
     }
+}
+
+/// 提取 `user_message_chunk` 正文；若已有可预览图像块，则不额外插入无数据的 `[图片]` 占位文字。
+fn extract_user_chunk_text(content: &Value, has_images: bool) -> String {
+    if let Some(s) = content.as_str() {
+        return s.to_string();
+    }
+    if content["type"].as_str() == Some("image") {
+        return if has_images {
+            String::new()
+        } else {
+            "[图片]".to_string()
+        };
+    }
+    if let Some(s) = content["text"].as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = content.as_array() {
+        return arr
+            .iter()
+            .filter_map(|item| {
+                if item["type"].as_str() == Some("image") {
+                    (!has_images).then_some("[图片]")
+                } else {
+                    item["text"].as_str()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("");
+    }
+    String::new()
 }
 
 fn extract_text(content: &Value) -> String {

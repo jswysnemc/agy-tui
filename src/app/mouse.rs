@@ -78,6 +78,9 @@ impl App {
                 true
             }
             MouseEventKind::Down(MouseButton::Right) => {
+                if self.remove_composer_image_at(mouse.column, mouse.row) {
+                    return true;
+                }
                 self.reveal_fold_at(mouse.column, mouse.row, true)
             }
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -275,7 +278,66 @@ impl App {
         ratatui::layout::Rect::new(0, 0, cols, rows)
     }
 
+    /// 右键点击输入框缩略图快捷移除对应图片及其原子芯片。
+    fn remove_composer_image_at(&mut self, col: u16, row: u16) -> bool {
+        let Some(label) = self
+            .last_hits
+            .composer_images
+            .iter()
+            .find(|hit| rect_contains(hit.rect, col, row))
+            .map(|hit| hit.label.clone())
+        else {
+            return false;
+        };
+        let removed_atom = self.editor.remove_image_atom(&label);
+        let before = self.pending_images.len();
+        self.pending_images.retain(|p| p.label != label);
+        if removed_atom || self.pending_images.len() < before {
+            self.toast(format!("已移除附加图片：{label}"), false);
+            return true;
+        }
+        false
+    }
+
+    /// 左键点击输入框缩略图调用系统默认看图器打开原图。
+    fn open_composer_image_at(&mut self, col: u16, row: u16) -> bool {
+        let Some(hit) = self
+            .last_hits
+            .composer_images
+            .iter()
+            .find(|hit| rect_contains(hit.rect, col, row))
+            .cloned()
+        else {
+            return false;
+        };
+        if let Some(path) = hit.source.local_path() {
+            let display = path.to_string_lossy().into_owned();
+            clipboard::open_target(&display);
+            self.toast(format!("已打开图片：{}", hit.label), false);
+            return true;
+        }
+        if let crate::term_image::ImageSource::Base64 { data, .. } = &hit.source
+            && let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data.trim())
+        {
+            let tmp = std::env::temp_dir().join(format!(
+                "agy-tui-preview-{}.png",
+                hit.source.cache_key()
+            ));
+            if std::fs::write(&tmp, bytes).is_ok() {
+                clipboard::open_target(&tmp.to_string_lossy());
+                self.toast(format!("已打开图片预览：{}", hit.label), false);
+                return true;
+            }
+        }
+        self.toast("图片原文件不可用", true);
+        true
+    }
+
     fn handle_left_click(&mut self, col: u16, row: u16) {
+        // 0.0 输入框顶部图片缩略图左键点击直接用系统看图器打开
+        if self.open_composer_image_at(col, row) {
+            return;
+        }
         // 0. 启动首页快捷操作与最近会话直达恢复
         if let Some((_, action)) = self
             .last_hits
@@ -426,6 +488,96 @@ impl App {
     }
 
 
+    /// 打开指定用户消息中的图片（优先打开本地原路径，仅有内存 Base64 时自动落盘临时文件再交由 xdg-open）。
+    fn open_user_image_entry(&mut self, entry_id: u64, image_index: usize) {
+        let Some(chip) = self.transcript.user_image_chip(entry_id, image_index).cloned() else {
+            return;
+        };
+        if let Some(path) = chip.path.as_deref() {
+            clipboard::open_target(path);
+            self.toast(format!("已打开 {path}"), false);
+            return;
+        }
+        if let Some(data) = chip.base64_data.as_deref()
+            && let Ok(bytes) =
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data.trim())
+        {
+            let ext = match chip
+                .mime_type
+                .as_deref()
+                .unwrap_or("image/png")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "image/jpeg" | "image/jpg" => "jpg",
+                "image/webp" => "webp",
+                "image/gif" => "gif",
+                _ => "png",
+            };
+            let source = crate::term_image::ImageSource::Base64 {
+                mime_type: chip
+                    .mime_type
+                    .clone()
+                    .unwrap_or_else(|| "image/png".to_string()),
+                data: data.to_string(),
+                path: None,
+            };
+            let tmp = std::env::temp_dir()
+                .join(format!("agy-tui-user-{}.{ext}", source.cache_key()));
+            if std::fs::write(&tmp, bytes).is_ok() {
+                clipboard::open_target(&tmp.to_string_lossy());
+                self.toast(format!("已打开图片：{}", chip.label), false);
+                return;
+            }
+        }
+        self.toast("图片原文件不可用", true);
+    }
+
+    /// 打开指定工具条目中的图片（优先打开本地路径，仅有内存 Base64 时落盘临时文件交由 xdg-open 打开）。
+    fn open_tool_image_entry(&mut self, entry_id: u64, image_index: usize) {
+        let Some(img) = self.transcript.tool_image_item(entry_id, image_index).cloned() else {
+            return;
+        };
+        if let Some(path) = img.path.as_deref() {
+            clipboard::open_target(path);
+            self.toast(format!("已打开 {path}"), false);
+            return;
+        }
+        if let Some(data) = img.base64_data.as_deref()
+            && let Ok(bytes) =
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data.trim())
+        {
+            let ext = match img
+                .mime_type
+                .as_deref()
+                .unwrap_or("image/png")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "image/jpeg" | "image/jpg" => "jpg",
+                "image/webp" => "webp",
+                "image/gif" => "gif",
+                _ => "png",
+            };
+            let source = crate::term_image::ImageSource::Base64 {
+                mime_type: img
+                    .mime_type
+                    .clone()
+                    .unwrap_or_else(|| "image/png".to_string()),
+                data: data.to_string(),
+                path: None,
+            };
+            let tmp = std::env::temp_dir()
+                .join(format!("agy-tui-tool-{}.{ext}", source.cache_key()));
+            if std::fs::write(&tmp, bytes).is_ok() {
+                clipboard::open_target(&tmp.to_string_lossy());
+                self.toast("已打开工具图片", false);
+                return;
+            }
+        }
+        self.toast("图片原文件不可用", true);
+    }
+
     /// 【正文】【执行操作条按钮】按屏幕坐标命中并触发行内展开/查看完整文件/收起按钮。
     fn click_inline_button_at(&mut self, col: u16, row: u16) -> bool {
         if !rect_contains(self.last_hits.body_text, col, row) {
@@ -471,6 +623,18 @@ impl App {
                 {
                     self.scroll = start;
                 }
+            }
+            crate::ui::rows::InlineAction::ToggleUserImages => {
+                self.transcript.toggle_user_images_all(entry_id);
+            }
+            crate::ui::rows::InlineAction::OpenUserImage { image_index } => {
+                self.open_user_image_entry(entry_id, image_index);
+            }
+            crate::ui::rows::InlineAction::ToggleToolImages => {
+                self.transcript.toggle_tool_images_collapsed(entry_id);
+            }
+            crate::ui::rows::InlineAction::OpenToolImage { image_index } => {
+                self.open_tool_image_entry(entry_id, image_index);
             }
         }
         true

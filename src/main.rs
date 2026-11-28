@@ -17,6 +17,7 @@ mod markdown;
 mod paste;
 mod paths;
 mod subagent;
+mod term_image;
 mod theme;
 mod todo;
 mod transcript;
@@ -127,19 +128,18 @@ async fn main() -> Result<()> {
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(
-        stdout,
-        EnterAlternateScreen,
-        EnableBracketedPaste,
-        EnableMouseCapture
-    )?;
+    execute!(stdout, EnterAlternateScreen)?;
+    // 在开启鼠标/键盘增强协议与后台输入线程前完成一次有界终端图形能力探测（兼容 Herdr 等封装终端的 Kitty Graphics），
+    // 并保留探测窗口内用户提前输入的普通事件交给主循环回放。
+    let initial_events = term_image::probe::initialize_terminal_graphics();
+    execute!(stdout, EnableBracketedPaste, EnableMouseCapture)?;
     keyboard::enable(&mut stdout);
     // 使用 64KB 缓冲包裹 stdout，配合 DEC Mode 2026 同步更新，保证整帧原子提交不撕裂
     let backend = CrosstermBackend::new(BufWriter::with_capacity(64 * 1024, stdout));
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    let result = run_loop(&mut terminal, &mut app, &mut event_rx).await;
+    let result = run_loop(&mut terminal, &mut app, &mut event_rx, initial_events).await;
 
     if let Some(client) = &app.client {
         client.shutdown().await;
@@ -293,6 +293,7 @@ impl TerminalInputReader {
 fn draw_frame(
     terminal: &mut Terminal<CrosstermBackend<BufWriter<io::Stdout>>>,
     app: &mut App,
+    image_presenter: &mut term_image::TerminalImagePresenter,
 ) -> Result<()> {
     // 1. 挂起终端同步刷新并先隐藏硬件光标，防止写入正文差异时暴露光标移动轨迹
     queue!(
@@ -302,9 +303,22 @@ fn draw_frame(
     )?;
     // 2. 执行 ratatui 整帧差异渲染（内部在末尾将光标定位到输入框并恢复显示）
     let draw_res = terminal.draw(|f| app.render(f)).map(|_| ());
-    // 3. 无论绘制是否出错，都必须关闭同步更新并冲刷缓冲，防止终端画面挂起
+    // 3. 在同一同步帧内叠绘原生高清终端图片（Kitty / iTerm2 / Sixel），并在需要时恢复硬件光标
+    let img_res = if draw_res.is_ok() {
+        image_presenter
+            .present(
+                terminal.backend_mut(),
+                &app.last_hits.image_placements,
+                app.last_hits.cursor_pos,
+            )
+            .map_err(anyhow::Error::from)
+    } else {
+        Ok(())
+    };
+    // 4. 无论绘制是否出错，都必须关闭同步更新并冲刷缓冲，防止终端画面挂起
     let end_res = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
     draw_res?;
+    img_res?;
     end_res?;
     Ok(())
 }
@@ -313,17 +327,36 @@ async fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<BufWriter<io::Stdout>>>,
     app: &mut App,
     event_rx: &mut mpsc::UnboundedReceiver<AcpEvent>,
+    initial_events: Vec<Event>,
 ) -> Result<()> {
     let mut term_input = TerminalInputReader::spawn();
+    let mut image_presenter = term_image::TerminalImagePresenter::new();
     let mut last_tick = std::time::Instant::now();
     let mut last_bg_draw = std::time::Instant::now();
     let mut dirty = true;
+
+    // 回放启动图形探测期间用户提前输入的普通事件
+    for (i, ev) in initial_events.iter().enumerate() {
+        let has_more = initial_events[i + 1..]
+            .iter()
+            .any(|e| matches!(e, Event::Key(k) if k.kind != KeyEventKind::Release));
+        match ev {
+            Event::Key(key) => app.handle_key_queued(*key, has_more),
+            Event::Paste(text) => app.handle_paste(text.clone()),
+            Event::Mouse(mouse) => {
+                let _ = app.handle_mouse(*mouse);
+            }
+            _ => {}
+        }
+    }
 
     loop {
         if app.external_editor_pending {
             app.external_editor_pending = false;
             let initial = app.prepare_external_editor_buffer();
             term_input.pause();
+            let _ = image_presenter.clear_all(terminal.backend_mut());
+            let _ = terminal.backend_mut().flush();
             let _ = restore_terminal();
             let edited = editor::edit_in_external_editor(&initial).map_err(|e| e.to_string());
             resume_terminal(app.mouse_capture)?;
@@ -366,7 +399,7 @@ async fn run_loop(
         let bg_tick_due = app.has_background_tasks()
             && last_bg_draw.elapsed() >= Duration::from_millis(250);
         if dirty || animating || bg_tick_due {
-            draw_frame(terminal, app)?;
+            draw_frame(terminal, app, &mut image_presenter)?;
             dirty = false;
             if bg_tick_due {
                 last_bg_draw = std::time::Instant::now();
@@ -374,6 +407,8 @@ async fn run_loop(
         }
 
         if app.should_quit {
+            let _ = image_presenter.clear_all(terminal.backend_mut());
+            let _ = terminal.backend_mut().flush();
             break;
         }
 

@@ -1,6 +1,7 @@
 //! ACP v1 JSON-RPC 2.0 异步客户端（stdio 子进程传输）。
 
 mod parse;
+mod tool_images;
 pub mod types;
 
 use std::collections::HashMap;

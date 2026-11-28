@@ -267,6 +267,7 @@ fn subagent_summary_survives_sparse_updates_and_narrow_layout() {
             raw_input: Some(json!({"Role":"资料检索","Model":"fixture","Prompt":"核对版本"})),
             output: None,
             diffs: vec![],
+            images: vec![],
         },
     );
     send(
@@ -280,6 +281,7 @@ fn subagent_summary_survives_sparse_updates_and_narrow_layout() {
             raw_input: None,
             output: Some(r#"{"conversationId":"child"}"#.into()),
             diffs: vec![],
+            images: vec![],
         },
     );
     terminal.draw(|frame| app.render(frame)).unwrap();
@@ -336,6 +338,7 @@ fn agy_update_steps_renders_in_timeline_sidebar_and_narrow_todo_bar() {
             })),
             output: None,
             diffs: vec![],
+            images: vec![],
         },
     });
     assert!(app.background.running_tasks().is_empty());
@@ -360,6 +363,7 @@ fn agy_update_steps_renders_in_timeline_sidebar_and_narrow_todo_bar() {
             raw_input: None,
             output: None,
             diffs: vec![],
+            images: vec![],
         },
     });
     app.handle_acp_event(AcpEvent::Update {
@@ -379,6 +383,7 @@ fn agy_update_steps_renders_in_timeline_sidebar_and_narrow_todo_bar() {
             })),
             output: None,
             diffs: vec![],
+            images: vec![],
         },
     });
     let plan_entries: Vec<&crate::transcript::Entry> = app
@@ -461,6 +466,7 @@ fn agy_update_steps_renders_in_timeline_sidebar_and_narrow_todo_bar() {
             raw_input: Some(json!({ "steps": long_steps })),
             output: None,
             diffs: vec![],
+            images: vec![],
         },
     });
     let mut short_term = Terminal::new(TestBackend::new(84, 16)).unwrap();
@@ -488,6 +494,7 @@ fn agy_update_steps_renders_in_timeline_sidebar_and_narrow_todo_bar() {
             raw_input: Some(json!({ "steps": [] })),
             output: None,
             diffs: vec![],
+            images: vec![],
         },
     });
     assert!(app.transcript.latest_plan.is_empty());

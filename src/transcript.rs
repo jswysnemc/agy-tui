@@ -6,10 +6,13 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 use serde_json::Value;
 
-use crate::acp::{PlanItem, ToolDiff, TurnUsage};
+use crate::acp::{PlanItem, ToolDiff, ToolImage, TurnUsage};
 
 mod fold;
+mod format;
 pub use fold::{FoldReveal, FoldSection};
+pub use format::{format_duration, format_short, short_id};
+use format::{format_latency, format_token_speed, generated_tokens};
 
 /// 工具条目的合并状态快照（供子代理追踪器读取完整入参、输出与状态）。
 #[derive(Debug, Clone)]
@@ -26,6 +29,9 @@ pub struct ToolSnapshot<'a> {
 pub struct ImageChip {
     pub label: String,
     pub path: Option<String>,
+    pub mime_type: Option<String>,
+    pub base64_data: Option<String>,
+    pub expanded: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -47,7 +53,9 @@ pub enum EntryKind {
         raw_input: Option<Value>,
         output: String,
         diffs: Vec<ToolDiff>,
+        images: Vec<ToolImage>,
         expanded: bool,
+        image_collapsed: bool,
     },
     Assistant {
         done_line: Option<String>,
@@ -164,17 +172,29 @@ impl Transcript {
         });
     }
 
-    pub fn append_user_chunk(&mut self, chunk: &str) {
+    /// 追加用户消息流式片段（兼容会话恢复 `user_message_chunk` 携带文本与图片块）。
+    ///
+    /// 参数:
+    /// - `chunk`: 本次到达的用户文本片段
+    /// - `new_images`: 本次片段内附带的 ACP 图片块列表
+    pub fn append_user_chunk(&mut self, chunk: &str, new_images: Vec<crate::acp::ToolImage>) {
         if let Some(last) = self.entries.last_mut()
-            && matches!(last.kind, EntryKind::User { .. }) {
+            && let EntryKind::User { images } = &mut last.kind
+        {
+            if !chunk.is_empty() {
                 last.text.push_str(chunk);
-                return;
             }
+            format::merge_user_chunk_images(&last.text, images, new_images);
+            return;
+        }
         let id = self.alloc_id();
+        let mut images = Vec::new();
+        let text = chunk.to_string();
+        format::merge_user_chunk_images(&text, &mut images, new_images);
         self.entries.push(Entry {
             id,
-            text: chunk.to_string(),
-            kind: EntryKind::User { images: Vec::new() },
+            text,
+            kind: EntryKind::User { images },
         });
     }
 
@@ -297,10 +317,32 @@ impl Transcript {
                 raw_input,
                 output: output.unwrap_or_default(),
                 diffs,
+                images: Vec::new(),
                 expanded: false,
+                image_collapsed: false,
             },
         });
         id
+    }
+
+    /// 向指定工具条目追加解析出的图片附件（自动去重）。
+    ///
+    /// 参数:
+    /// - `entry_id`: 目标工具条目 ID
+    /// - `new_images`: 新增图片附件列表
+    pub fn attach_tool_images(&mut self, entry_id: u64, new_images: Vec<ToolImage>) {
+        if new_images.is_empty() {
+            return;
+        }
+        if let Some(entry) = self.entries.iter_mut().rev().find(|e| e.id == entry_id)
+            && let EntryKind::Tool { images, .. } = &mut entry.kind
+        {
+            for img in new_images {
+                if !images.contains(&img) {
+                    images.push(img);
+                }
+            }
+        }
     }
 
     /// 更新当前会话的任务清单：同步持久化最新状态，并在当前回合内原地更新已有任务卡片避免刷屏。
@@ -476,10 +518,17 @@ impl Transcript {
         for e in &mut self.entries {
             if e.id == id {
                 match &mut e.kind {
-                    EntryKind::Thought { expanded, .. }
-                    | EntryKind::Tool { expanded, .. }
-                    | EntryKind::Plan { expanded, .. } => {
+                    EntryKind::Thought { expanded, .. } | EntryKind::Plan { expanded, .. } => {
                         *expanded = expand;
+                        matched = true;
+                    }
+                    EntryKind::Tool {
+                        expanded,
+                        image_collapsed,
+                        ..
+                    } => {
+                        *expanded = expand;
+                        *image_collapsed = !expand;
                         matched = true;
                     }
                     _ => {}
@@ -539,7 +588,18 @@ impl Transcript {
                         matched = true;
                         break;
                     }
-                    EntryKind::Tool { expanded, .. } | EntryKind::Plan { expanded, .. } => {
+                    EntryKind::Tool {
+                        expanded,
+                        image_collapsed,
+                        ..
+                    } => {
+                        *expanded = !*expanded;
+                        *image_collapsed = !*expanded;
+                        collapsed = !*expanded;
+                        matched = true;
+                        break;
+                    }
+                    EntryKind::Plan { expanded, .. } => {
                         *expanded = !*expanded;
                         collapsed = !*expanded;
                         matched = true;
@@ -555,13 +615,103 @@ impl Transcript {
         matched
     }
 
+    /// 整条切换指定用户消息下全部附加小图的展开/收起状态（任意一张展开则全部收起，否则全部展开）。
+    ///
+    /// 参数:
+    /// - `entry_id`: 用户消息条目 ID
+    ///
+    /// 返回:
+    /// - 找到对应用户消息且存在图片时返回 `true`，否则返回 `false`
+    pub fn toggle_user_images_all(&mut self, entry_id: u64) -> bool {
+        for e in &mut self.entries {
+            if e.id == entry_id {
+                if let EntryKind::User { images } = &mut e.kind
+                    && !images.is_empty()
+                {
+                    let next = !images.iter().any(|img| img.expanded);
+                    for img in images.iter_mut() {
+                        img.expanded = next;
+                    }
+                    return true;
+                }
+                break;
+            }
+        }
+        false
+    }
+
+    /// 读取指定用户消息中的第 `image_index` 张图片芯片（供鼠标点击用外部看图器打开）。
+    ///
+    /// 参数:
+    /// - `entry_id`: 用户消息条目 ID
+    /// - `image_index`: 图片下标
+    ///
+    /// 返回:
+    /// - 命中时返回 `Some(&ImageChip)`，否则返回 `None`
+    pub fn user_image_chip(&self, entry_id: u64, image_index: usize) -> Option<&ImageChip> {
+        self.entries.iter().find_map(|e| {
+            if e.id == entry_id
+                && let EntryKind::User { images } = &e.kind
+            {
+                images.get(image_index)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// 切换指定工具条目的默认小图展开/收起状态（不影响整条工具详情展开）。
+    ///
+    /// 参数:
+    /// - `entry_id`: 工具条目 ID
+    ///
+    /// 返回:
+    /// - 找到对应工具条目时返回 `true`
+    pub fn toggle_tool_images_collapsed(&mut self, entry_id: u64) -> bool {
+        for e in &mut self.entries {
+            if e.id == entry_id {
+                if let EntryKind::Tool { image_collapsed, .. } = &mut e.kind {
+                    *image_collapsed = !*image_collapsed;
+                    return true;
+                }
+                break;
+            }
+        }
+        false
+    }
+
+    /// 读取指定工具条目中第 `image_index` 张显式图片附件（供无本地路径图片落盘后用 `xdg-open` 打开）。
+    pub fn tool_image_item(&self, entry_id: u64, image_index: usize) -> Option<&ToolImage> {
+        self.entries.iter().find_map(|e| {
+            if e.id == entry_id
+                && let EntryKind::Tool { images, .. } = &e.kind
+            {
+                images.get(image_index)
+            } else {
+                None
+            }
+        })
+    }
+
     pub fn toggle_all_details(&mut self, expand: bool) {
         self.fold_reveals.clear();
         self.full_file_reads.clear();
         for e in &mut self.entries {
             match &mut e.kind {
                 EntryKind::Thought { expanded, .. } => *expanded = expand,
-                EntryKind::Tool { expanded, .. } => *expanded = expand,
+                EntryKind::Tool {
+                    expanded,
+                    image_collapsed,
+                    ..
+                } => {
+                    *expanded = expand;
+                    *image_collapsed = !expand;
+                }
+                EntryKind::User { images } => {
+                    for img in images {
+                        img.expanded = expand;
+                    }
+                }
                 _ => {}
             }
         }
@@ -577,172 +727,10 @@ impl Transcript {
     }
 
     pub fn full_conversation_markdown(&self) -> String {
-        let mut out = Vec::new();
-        for e in &self.entries {
-            match &e.kind {
-                EntryKind::User { .. } => out.push(format!("> **User**\n>\n> {}", e.text.replace('\n', "\n> "))),
-                EntryKind::Assistant { .. } if !e.text.trim().is_empty() => out.push(e.text.clone()),
-                _ => {}
-            }
-        }
-        out.join("\n\n---\n\n")
+        format::export_conversation_markdown(&self.entries)
     }
 
     pub fn user_prompts(&self, limit: usize) -> Vec<(u64, String)> {
-        let mut list: Vec<(u64, String)> = self
-            .entries
-            .iter()
-            .rev()
-            .filter(|e| matches!(e.kind, EntryKind::User { .. }))
-            .take(limit)
-            .map(|e| {
-                let first = e
-                    .text
-                    .lines()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                (e.id, first)
-            })
-            .collect();
-        list.reverse();
-        list
-    }
-}
-
-pub fn format_short(n: u64) -> String {
-    if n >= 1_000_000 {
-        let m = n as f64 / 1_000_000.0;
-        if (m - m.round()).abs() < 0.05 {
-            format!("{}M", m.round() as u64)
-        } else {
-            format!("{m:.1}M")
-        }
-    } else if n >= 1_000 {
-        format!("{:.1}k", n as f64 / 1_000.0)
-    } else {
-        n.to_string()
-    }
-}
-
-pub fn format_duration(d: Duration) -> String {
-    let secs = d.as_secs_f64();
-    if secs >= 60.0 {
-        let m = (secs / 60.0).floor() as u64;
-        let s = (secs % 60.0).round() as u64;
-        format!("{m}m{s}s")
-    } else {
-        format!("{secs:.1}s")
-    }
-}
-
-pub fn short_id(id: &str) -> String {
-    let chars: Vec<char> = id.chars().collect();
-    if chars.len() <= 8 {
-        id.to_string()
-    } else {
-        chars[..8].iter().collect()
-    }
-}
-
-/// 计算本轮模型实际生成的输出 Token 数（兼容 thoughtTokens 独立上报或已折入 outputTokens 的后端）。
-///
-/// 参数:
-/// - `u`: 本轮 ACP 结束响应返回的 `TurnUsage`
-///
-/// 返回:
-/// - 本轮生成的总输出 Token 数量
-fn generated_tokens(u: &TurnUsage) -> u64 {
-    if u.thought_tokens == 0 {
-        return u.output_tokens;
-    }
-    let sum_without_thought = u.input_tokens.saturating_add(u.output_tokens);
-    let sum_with_cached = sum_without_thought.saturating_add(u.cached_read_tokens);
-    if u.total_tokens > 0
-        && (u.total_tokens == sum_without_thought || u.total_tokens == sum_with_cached)
-    {
-        u.output_tokens
-    } else {
-        u.output_tokens.saturating_add(u.thought_tokens)
-    }
-}
-
-/// 格式化首字延迟（小于 1 秒用 `ms`，大于等于 1 秒复用 `format_duration`）。
-fn format_latency(d: Duration) -> String {
-    if d < Duration::from_secs(1) {
-        format!("{}ms", d.as_millis())
-    } else {
-        format_duration(d)
-    }
-}
-
-/// 格式化 Token 生成速度（`>= 100` 取整，其余保留 1 位小数）。
-fn format_token_speed(tps: f64) -> String {
-    if tps >= 100.0 {
-        format!("{tps:.0} tok/s")
-    } else {
-        format!("{tps:.1} tok/s")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn finish_turn_includes_ttft_and_token_speed() {
-        let mut tr = Transcript::new();
-        tr.context_used = 156_700;
-        let now = Instant::now();
-        tr.turn_started = Some(now - Duration::from_secs(10));
-        tr.turn_first_token = Some(now - Duration::from_secs(8));
-        tr.turn_stream_chunks = 5;
-        tr.append_assistant("回答正文");
-
-        let usage = TurnUsage {
-            input_tokens: 2_000,
-            output_tokens: 400,
-            cached_read_tokens: 98_000,
-            thought_tokens: 240,
-            total_tokens: 100_640,
-        };
-        tr.finish_turn("Gemini 4 Neon (High)", "end_turn", Some(&usage));
-
-        let done = match &tr.entries.last().unwrap().kind {
-            EntryKind::Assistant { done_line } => done_line.as_deref().unwrap(),
-            other => panic!("expected assistant done line, got {other:?}"),
-        };
-        assert!(done.contains("首字 2.0s"), "missing ttft in done line: {done}");
-        // 生成总计 400 + 240 = 640 tokens，解码耗时约 8s -> 约 80.0 tok/s
-        assert!(done.contains("tok/s"), "missing token speed in done line: {done}");
-        assert!(done.contains("80.0 tok/s"), "unexpected speed in done line: {done}");
-        assert!(done.contains("156.7k(C98%)"), "missing context cache in done line: {done}");
-    }
-
-    #[test]
-    fn generated_tokens_avoids_double_counting_folded_thought_tokens() {
-        let disjoint = TurnUsage {
-            input_tokens: 1000,
-            output_tokens: 300,
-            cached_read_tokens: 0,
-            thought_tokens: 200,
-            total_tokens: 1500,
-        };
-        assert_eq!(generated_tokens(&disjoint), 500);
-
-        let folded = TurnUsage {
-            input_tokens: 1000,
-            output_tokens: 500,
-            cached_read_tokens: 0,
-            thought_tokens: 200,
-            total_tokens: 1500,
-        };
-        assert_eq!(generated_tokens(&folded), 500);
-
-        assert_eq!(format_latency(Duration::from_millis(420)), "420ms");
-        assert_eq!(format_latency(Duration::from_millis(1850)), "1.9s");
-        assert_eq!(format_token_speed(128.4), "128 tok/s");
-        assert_eq!(format_token_speed(42.56), "42.6 tok/s");
+        format::collect_user_prompts(&self.entries, limit)
     }
 }

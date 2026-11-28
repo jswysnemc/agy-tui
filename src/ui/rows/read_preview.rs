@@ -29,7 +29,7 @@ pub(super) fn is_read_tool_call(name: &str, kind: &str) -> bool {
     kind == "read"
         || matches!(
             name.to_ascii_lowercase().as_str(),
-            "read_file" | "read" | "view_file" | "cat"
+            "read_file" | "read" | "view_file" | "cat" | "read_resource" | "view_image" | "inspect_image"
         )
 }
 
@@ -48,12 +48,24 @@ pub(super) fn extract_read_path(title: &str, raw_input: Option<&Value>) -> Optio
             "Path",
             "path",
             "AbsolutePath",
+            "FilePath",
             "file_path",
             "filePath",
+            "ImagePath",
+            "image_path",
             "target_file",
+            "uri",
+            "Uri",
         ] {
             if let Some(p) = inp[key].as_str() {
-                let decoded = crate::acp::decode_acp_cwd(p.trim());
+                let raw = p.trim();
+                let decoded = if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("file://") {
+                    crate::paths::parse_file_uri(raw)
+                        .map(|pb| pb.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| crate::acp::decode_acp_cwd(raw))
+                } else {
+                    crate::acp::decode_acp_cwd(raw)
+                };
                 if !decoded.is_empty() {
                     return Some(decoded);
                 }

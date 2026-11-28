@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -20,7 +19,9 @@ mod plan;
 mod read_preview;
 mod subagent;
 mod tool;
+mod tool_image;
 mod tool_meta;
+mod user_image;
 
 pub use fold::{InlineAction, InlineButton};
 use tool::build_tool;
@@ -206,9 +207,22 @@ impl MdCache {
     }
 }
 
+/// 正文时间线中的内联图片占位块（当整块完整落入视口且无弹窗遮挡时，叠加高清图形协议绘制）。
+#[derive(Debug, Clone)]
+pub struct BodyImageBlock {
+    pub slot_key: String,
+    pub row_index: usize,
+    pub col_offset: u16,
+    pub cols: u16,
+    pub rows: u16,
+    pub content_hash: u64,
+    pub source: crate::term_image::ImageSource,
+}
+
 pub struct BuiltBody {
     pub rows: Vec<RenderRow>,
     pub entry_starts: HashMap<u64, usize>,
+    pub inline_images: Vec<BodyImageBlock>,
 }
 
 pub fn build_body(
@@ -222,6 +236,7 @@ pub fn build_body(
     let width = width.max(16);
     let mut rows = Vec::new();
     let mut entry_starts = HashMap::new();
+    let mut inline_images = Vec::new();
 
     for (idx, entry) in transcript.entries.iter().enumerate() {
         if idx > 0 {
@@ -235,7 +250,9 @@ pub fn build_body(
         }
         entry_starts.insert(entry.id, rows.len());
         match &entry.kind {
-            EntryKind::User { images } => build_user(entry, images, width, &mut rows),
+            EntryKind::User { images } => {
+                build_user(entry, images, width, &mut rows, &mut inline_images)
+            }
             EntryKind::Thought {
                 started,
                 elapsed,
@@ -263,7 +280,9 @@ pub fn build_body(
                 raw_input,
                 output,
                 diffs,
+                images,
                 expanded,
+                image_collapsed,
                 ..
             } => build_tool(
                 entry.id,
@@ -275,11 +294,14 @@ pub fn build_body(
                 raw_input.as_ref(),
                 output,
                 diffs,
+                images,
                 *expanded,
+                *image_collapsed,
                 width,
                 tick,
                 cache,
                 &mut rows,
+                &mut inline_images,
             ),
             EntryKind::Assistant { done_line } => {
                 build_assistant(entry, done_line.as_deref(), width, cache, &mut rows)
@@ -291,7 +313,11 @@ pub fn build_body(
         }
     }
 
-    BuiltBody { rows, entry_starts }
+    BuiltBody {
+        rows,
+        entry_starts,
+        inline_images,
+    }
 }
 
 fn build_user(
@@ -299,6 +325,7 @@ fn build_user(
     images: &[crate::transcript::ImageChip],
     width: u16,
     out: &mut Vec<RenderRow>,
+    inline_images: &mut Vec<BodyImageBlock>,
 ) {
     let bar = Span::styled("┃ ", theme::user_bar());
     let inner_w = usize::from(width.saturating_sub(2)).max(1);
@@ -316,16 +343,23 @@ fn build_user(
             join_previous: false,
         },
     });
-    for raw_line in entry.text.trim_matches('\n').split('\n') {
+    let fallback_labels = (entry.text.trim().is_empty() && !images.is_empty()).then(|| {
+        images
+            .iter()
+            .map(|c| c.label.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
+    let display_text = fallback_labels
+        .as_deref()
+        .unwrap_or_else(|| entry.text.trim_matches('\n'));
+
+    for raw_line in display_text.split('\n') {
         let cells: Vec<&str> = raw_line.graphemes(true).collect();
         for (wrap_idx, range) in linebreak::lines(&cells, inner_w).into_iter().enumerate() {
             let text = cells[range].concat();
-            let (styled_spans, mut line_links) = style_image_chips(&text, images, chip_style);
-            // 加上左侧 `┃ ` 的 2 列偏移，让鼠标点击精准落在 `[图片 N]` 上
-            for (a, b, _) in &mut line_links {
-                *a = a.saturating_add(2);
-                *b = b.saturating_add(2);
-            }
+            let (styled_spans, line_buttons, line_links) =
+                user_image::style_user_image_chips(&text, images, chip_style, 2);
             let mut spans = Vec::with_capacity(1 + styled_spans.len());
             spans.push(bar.clone());
             spans.extend(styled_spans);
@@ -333,7 +367,7 @@ fn build_user(
                 entry_id: entry.id,
                 spans,
                 links: line_links,
-                buttons: Vec::new(),
+                buttons: line_buttons,
                 action: RowAction::None,
                 copy_meta: RowCopyMeta {
                     content_left: 2,
@@ -343,6 +377,14 @@ fn build_user(
             });
         }
     }
+    user_image::push_user_image_controls_and_previews(
+        entry.id,
+        images,
+        &bar,
+        width,
+        out,
+        inline_images,
+    );
     out.push(RenderRow {
         entry_id: entry.id,
         spans: vec![bar],
@@ -355,52 +397,6 @@ fn build_user(
             join_previous: false,
         },
     });
-}
-
-fn style_image_chips(
-    line: &str,
-    images: &[crate::transcript::ImageChip],
-    chip_style: Style,
-) -> (Vec<Span<'static>>, Vec<(u16, u16, String)>) {
-    let mut spans = Vec::new();
-    let mut links = Vec::new();
-    let mut rest = line;
-    let mut col = 0u16;
-
-    while !rest.is_empty() {
-        let found = rest.find("[图片").and_then(|start| {
-            let tail = &rest[start..];
-            let close = tail.find(']')?;
-            let end = start + close + 1;
-            Some((start, end))
-        });
-        let Some((start, end)) = found else {
-            spans.push(Span::styled(rest.to_string(), theme::text()));
-            break;
-        };
-        if start > 0 {
-            let before = &rest[..start];
-            col = col.saturating_add(u16::try_from(before.width()).unwrap_or(0));
-            spans.push(Span::styled(before.to_string(), theme::text()));
-        }
-        let token = &rest[start..end];
-        let w = u16::try_from(token.width()).unwrap_or(0);
-        if let Some(path) = images
-            .iter()
-            .find(|c| c.label == token)
-            .and_then(|c| c.path.clone())
-        {
-            links.push((col, col.saturating_add(w), path));
-        }
-        col = col.saturating_add(w);
-        spans.push(Span::styled(token.to_string(), chip_style));
-        rest = &rest[end..];
-    }
-
-    if spans.is_empty() {
-        spans.push(Span::raw(String::new()));
-    }
-    (spans, links)
 }
 
 #[allow(clippy::too_many_arguments)]

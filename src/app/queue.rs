@@ -113,6 +113,9 @@ impl App {
                     .path
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned()),
+                mime_type: Some(a.image.mime_type.clone()),
+                base64_data: Some(a.image.base64_data.clone()),
+                expanded: true,
             })
             .collect();
         let payloads = msg

@@ -4,22 +4,25 @@ use ratatui::text::Span;
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
-use crate::acp::ToolDiff;
+use crate::acp::{ToolDiff, ToolImage};
 use crate::diff;
 use crate::linebreak;
 use crate::theme;
 use crate::transcript::{FoldSection, Transcript};
 
-use super::fold::{self, ActionBarOptions};
+use super::fold::{self, ActionBarOptions, InlineAction, InlineButton};
 use super::read_preview::{
     build_read_preview, extract_read_path, file_basename, is_read_tool_call,
     push_read_preview_rows, read_header_range_badge,
+};
+use super::tool_image::{
+    header_image_badge, push_tool_image_rows, resolve_tool_images, should_auto_preview_tool,
 };
 use super::tool_meta::{
     clip_highlighted_shell, extract_command_text, push_detail_lines,
     push_highlighted_command_lines,
 };
-use super::{MdCache, RenderRow, RowAction, RowCopyMeta, SPINNER};
+use super::{BodyImageBlock, MdCache, RenderRow, RowAction, RowCopyMeta, SPINNER};
 
 /// 读取工具首次点击展开时的默认预览视觉行数。
 pub(super) const READ_PREVIEW_INITIAL_LINES: usize = 24;
@@ -35,11 +38,14 @@ pub(super) fn build_tool(
     raw_input: Option<&Value>,
     output: &str,
     diffs: &[ToolDiff],
+    explicit_images: &[ToolImage],
     expanded: bool,
+    image_collapsed: bool,
     width: u16,
     tick: usize,
     cache: &mut MdCache,
     out: &mut Vec<RenderRow>,
+    inline_images: &mut Vec<BodyImageBlock>,
 ) {
     let (icon, icon_style) = match status {
         "completed" => ("✓", theme::good()),
@@ -97,7 +103,14 @@ pub(super) fn build_tool(
     let total_added: usize = computed_diffs.iter().map(|(_, c)| c.added).sum();
     let total_removed: usize = computed_diffs.iter().map(|(_, c)| c.removed).sum();
 
+    let resolved_images = resolve_tool_images(explicit_images, read_path.as_deref(), output, raw_input);
+    let image_badge = header_image_badge(&resolved_images);
+    let can_auto_preview_images = should_auto_preview_tool(status, &resolved_images);
+    let auto_show_images = can_auto_preview_images && !image_collapsed;
+    let show_header_expand_img = !expanded && can_auto_preview_images && image_collapsed;
+
     let has_detail = !computed_diffs.is_empty()
+        || !resolved_images.is_empty()
         || read_path.is_some()
         || raw_input.is_some()
         || !output.trim().is_empty();
@@ -124,6 +137,13 @@ pub(super) fn build_tool(
         stat_spans.push(Span::styled(add_s, theme::added()));
         stat_spans.push(Span::raw(" "));
         stat_spans.push(Span::styled(rem_s, theme::removed()));
+    } else if let Some(badge) = &image_badge
+        && status != "failed"
+        && status != "error"
+    {
+        stat_w = 3 + badge.width();
+        stat_spans.push(Span::styled(" · ", theme::faint()));
+        stat_spans.push(Span::styled(badge.clone(), theme::md_image()));
     } else if let Some(range) = &read_range_badge
         && status != "failed" && status != "error" {
             stat_w = 3 + range.width();
@@ -131,8 +151,9 @@ pub(super) fn build_tool(
             stat_spans.push(Span::styled(range.clone(), theme::faint()));
         }
 
+    let expand_img_extra = if show_header_expand_img { 14 } else { 0 };
     let summary_room = usize::from(width)
-        .saturating_sub(5 + stat_w)
+        .saturating_sub(5 + stat_w + expand_img_extra)
         .max(8) as u16;
     let exec_command = extract_command_text(name, kind, title, raw_input);
     let exec_used_prefix = 2 + kind_label.width() + 3 + 2;
@@ -184,18 +205,47 @@ pub(super) fn build_tool(
         ]
     };
     header_spans.extend(stat_spans);
+    let mut header_buttons = Vec::new();
+    if show_header_expand_img {
+        let mut cur_col: usize = header_spans.iter().map(|s| s.content.width()).sum();
+        let sep = " · ";
+        let lbl = "▸ 展开小图";
+        if cur_col + sep.width() + lbl.width() + fold_mark.width() <= usize::from(width) {
+            header_spans.push(Span::styled(sep, theme::faint()));
+            cur_col += sep.width();
+            let lw = lbl.width();
+            header_spans.push(Span::styled(lbl, theme::dim()));
+            header_buttons.push(InlineButton {
+                col_start: u16::try_from(cur_col).unwrap_or(u16::MAX),
+                col_end: u16::try_from(cur_col + lw).unwrap_or(u16::MAX),
+                action: InlineAction::ToggleToolImages,
+            });
+        }
+    }
     header_spans.push(Span::styled(fold_mark, theme::faint()));
 
     out.push(RenderRow {
         entry_id,
         spans: header_spans,
         links: Vec::new(),
-        buttons: Vec::new(),
+        buttons: header_buttons,
         action: if has_detail { RowAction::Toggle } else { RowAction::None },
         copy_meta: RowCopyMeta::default(),
     });
 
     if !expanded {
+        // 生图或直接返回内联图片块的工具在完成后默认展示首张有界预览（参考 SAI tool_view/image.rs）
+        if auto_show_images {
+            push_tool_image_rows(
+                entry_id,
+                &resolved_images,
+                false,
+                false,
+                width,
+                out,
+                inline_images,
+            );
+        }
         return;
     }
 
@@ -297,8 +347,20 @@ pub(super) fn build_tool(
         return;
     }
 
-    // 2. 文件读取工具：默认展开 24 行预览，支持渐进展开、查看完整文件与底部收起
+    // 2. 文件读取工具：图片文件直接渲染图片预览卡片；源码文件展示带行号高亮预览
     if is_read_tool {
+        if !resolved_images.is_empty() {
+            push_tool_image_rows(
+                entry_id,
+                &resolved_images,
+                true,
+                true,
+                width,
+                out,
+                inline_images,
+            );
+            return;
+        }
         let path_str = read_path.as_deref().unwrap_or("");
         if !path_str.is_empty() {
             let path_shown = linebreak::clip(path_str, inner_w.saturating_sub(4) as u16);
@@ -350,10 +412,22 @@ pub(super) fn build_tool(
         return;
     }
 
-    // 3. 普通工具（命令执行、搜索等）：短单行命令已在标题完整展示，避免展开后首行重复
+    // 3. 普通工具（命令执行、生图、截图、搜索等）：携带图片时优先展示图片预览卡片
     let trimmed_out = output.trim();
     let has_output = !trimmed_out.is_empty();
     let mut emitted_bottom_collapse = false;
+    if !resolved_images.is_empty() {
+        push_tool_image_rows(
+            entry_id,
+            &resolved_images,
+            true,
+            !has_output,
+            width,
+            out,
+            inline_images,
+        );
+        emitted_bottom_collapse = !has_output;
+    }
     if let Some(cmd) = exec_command {
         if exec_needs_body {
             push_highlighted_command_lines(

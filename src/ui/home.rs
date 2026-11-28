@@ -16,7 +16,7 @@ use crate::theme;
 use crate::transcript::short_id;
 
 use super::format::{format_compact_time, same_directory, shorten_path_left};
-use super::input_box::{InputBoxStatus, draw_input_box};
+use super::input_box::{InputBoxLayout, InputBoxStatus, draw_input_box, image_strip_height};
 use super::selection::{ScreenSnapshot, apply_selection_highlight};
 use super::{
     FrameHits, HOME_INPUT_MAX_ROWS, HoverTarget, OverlayHits, ViewState, activity, elicitation,
@@ -58,11 +58,11 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
     };
     let inner_w = box_w.saturating_sub(2).max(16);
     let text_w = input_text_width(box_w);
-    let max_inner = full
-        .height
-        .saturating_sub(11)
-        .clamp(1, HOME_INPUT_MAX_ROWS);
-    let inner_rows = (view.editor.visual_lines(text_w).len() as u16).clamp(1, max_inner);
+    let max_total_inner = full.height.saturating_sub(11).clamp(1, HOME_INPUT_MAX_ROWS + 4);
+    let strip_h = image_strip_height(view.pending_images, box_w, max_total_inner);
+    let max_text_rows = max_total_inner.saturating_sub(strip_h).clamp(1, HOME_INPUT_MAX_ROWS);
+    let text_rows = (view.editor.visual_lines(text_w).len() as u16).clamp(1, max_text_rows);
+    let inner_rows = strip_h.saturating_add(text_rows);
     let box_h = inner_rows + 2;
 
     // 1. 预先计算快捷提示行数与最近会话预览行数，确保整体垂直光学居中且绝不越界
@@ -103,7 +103,7 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
 
     // 3. 中央圆角输入框（或权限/提问抽屉）
     let mut overlay_hits = OverlayHits::default();
-    let input_text_area = if let Some((req, sel)) = view.permission {
+    let input_layout = if let Some((req, sel)) = view.permission {
         let dh = (req.options.len() as u16 + 5).clamp(7, 14);
         overlay_hits.permission = overlay::draw_permission_drawer(
             frame,
@@ -112,7 +112,7 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
             sel,
             view.hover,
         );
-        Rect::default()
+        InputBoxLayout::default()
     } else if let Some(el) = view.elicitation {
         let dh = elicitation::drawer_height(el, full.height);
         overlay_hits.elicitation = elicitation::draw_elicitation_drawer(
@@ -121,7 +121,7 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
             el,
             view.hover,
         );
-        Rect::default()
+        InputBoxLayout::default()
     } else {
         draw_input_box(
             frame,
@@ -131,6 +131,7 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
             true,
             InputBoxStatus {
                 pending_images: view.pending_images,
+                allow_native_graphics: view.picker.is_none(),
                 queued_mode: view.queued_mode,
                 queued_count: view.queued_count,
                 queued_head_preview: view.queued_head_preview,
@@ -214,8 +215,11 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
     FrameHits {
         main_area: full,
         input_area: box_area,
-        input_text_area,
+        input_text_area: input_layout.text_area,
         input_text_width: text_w,
+        cursor_pos: input_layout.cursor_pos,
+        image_placements: input_layout.image_placements,
+        composer_images: input_layout.image_hits,
         home: home_hits,
         overlay: overlay_hits,
         screen_snapshot,
