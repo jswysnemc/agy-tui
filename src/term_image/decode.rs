@@ -85,13 +85,13 @@ impl ImageSource {
     }
 }
 
-/// 判断给定文件路径扩展名是否为支持预览的栅格图片格式。
+/// 判断给定文件路径扩展名是否为支持预览的图片格式（含栅格图与 SVG 矢量图）。
 ///
 /// 参数:
 /// - `path`: 本地文件路径或文件名
 ///
 /// 返回:
-/// - 为 `.png`/`.jpg`/`.jpeg`/`.gif`/`.webp`/`.bmp` 时返回 `true`
+/// - 为 `.png`/`.jpg`/`.jpeg`/`.gif`/`.webp`/`.bmp`/`.svg` 时返回 `true`
 pub fn is_supported_image_path(path: &str) -> bool {
     let ext = Path::new(path.trim())
         .extension()
@@ -99,7 +99,7 @@ pub fn is_supported_image_path(path: &str) -> bool {
         .unwrap_or("");
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg"
     )
 }
 
@@ -115,6 +115,8 @@ fn mime_to_badge(mime: &str) -> &'static str {
         "GIF"
     } else if lower.contains("bmp") {
         "BMP"
+    } else if lower.contains("svg") {
+        "SVG"
     } else {
         "IMG"
     }
@@ -127,7 +129,23 @@ fn ext_to_badge(ext: &str) -> &'static str {
         "webp" => "WEBP",
         "gif" => "GIF",
         "bmp" => "BMP",
+        "svg" => "SVG",
         _ => "IMG",
+    }
+}
+
+fn is_svg_source(source: &ImageSource) -> bool {
+    match source {
+        ImageSource::LocalPath(p) => p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("svg")),
+        ImageSource::Base64 {
+            mime_type, path, ..
+        } => {
+            mime_type.to_ascii_lowercase().contains("svg")
+                || path.as_deref().and_then(|p| p.extension()).and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+        }
     }
 }
 
@@ -169,6 +187,11 @@ fn read_source_bytes(source: &ImageSource) -> Result<Vec<u8>> {
 /// 返回:
 /// - 成功返回 `Some((width, height))`
 pub fn probe_dimensions(source: &ImageSource) -> Option<(u32, u32)> {
+    if is_svg_source(source) {
+        let bytes = read_source_bytes(source).ok()?;
+        let text = std::str::from_utf8(&bytes).ok()?;
+        return crate::rich_media::svg::probe_svg_dimensions(text);
+    }
     match source {
         ImageSource::LocalPath(path) => {
             let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
@@ -184,7 +207,7 @@ pub fn probe_dimensions(source: &ImageSource) -> Option<(u32, u32)> {
     }
 }
 
-/// 有界安全解码图片并应用 EXIF 方向校正。
+/// 有界安全解码图片并应用 EXIF 方向校正（原生支持 SVG 矢量图光栅化）。
 ///
 /// 参数:
 /// - `source`: 图片来源
@@ -193,6 +216,10 @@ pub fn probe_dimensions(source: &ImageSource) -> Option<(u32, u32)> {
 /// - 解码并校正方向后的 `DynamicImage`
 pub fn decode_image(source: &ImageSource) -> Result<DynamicImage> {
     let bytes = read_source_bytes(source)?;
+    if is_svg_source(source) {
+        let text = std::str::from_utf8(&bytes).context("svg is not valid utf-8")?;
+        return crate::rich_media::svg::rasterize_svg_to_dynamic_image(text);
+    }
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_SIDE);
     limits.max_image_height = Some(MAX_IMAGE_SIDE);

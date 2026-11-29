@@ -6,7 +6,8 @@ use pulldown_cmark::Alignment;
 use ratatui::text::Span;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::inline::{Folded, Piece, fold, plain};
+use super::inline::{Folded, InlinePlacementRef, Piece, fold, plain};
+use super::rich_block;
 use crate::theme;
 
 pub type Cell = Vec<Piece>;
@@ -101,7 +102,28 @@ fn stacked(head: &[Cell], rows: &[Vec<Cell>], width: u16) -> Vec<Folded> {
     out
 }
 
+/// 若单元格仅由单条公式（允许前后空白）组成，返回其原始 LaTeX 源码供多行公式单元格渲染。
+fn pure_math_tex(cell: &Cell) -> Option<&str> {
+    let mut found: Option<&str> = None;
+    for p in cell {
+        if let Some(tex) = p.math_tex.as_deref() {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(tex);
+        } else if !p.text.trim().is_empty() {
+            return None;
+        }
+    }
+    found.filter(|t| !t.trim().is_empty())
+}
+
 fn cell_width(cell: &Cell) -> usize {
+    if let Some(tex) = pure_math_tex(cell)
+        && let Some(w) = rich_block::table_math_natural_width(tex)
+    {
+        return w;
+    }
     let text: String = cell.iter().map(|p| p.text.as_str()).collect();
     text.split('\n')
         .map(UnicodeWidthStr::width)
@@ -115,19 +137,32 @@ fn row_lines(row: &[Cell], widths: &[usize], aligns: &[Alignment], head: bool) -
         .iter()
         .enumerate()
         .map(|(c, w)| {
-            let pieces: Vec<Piece> = row
-                .get(c)
-                .unwrap_or(&empty)
+            let raw_cell = row.get(c).unwrap_or(&empty);
+            // 1. 纯公式单元格按最终列宽渲染为 1~3 行高清透明公式（支持积分/分式/矩阵）
+            if let Some(tex) = pure_math_tex(raw_cell)
+                && let Some(math_rows) = rich_block::render_table_math_rows(tex, *w)
+            {
+                return math_rows;
+            }
+            // 2. 图文混排或普通单元格：夹紧超宽行内公式防止破坏表格列宽，保留完整图形锚点
+            let pieces: Vec<Piece> = raw_cell
                 .iter()
                 .map(|p| {
-                    if head {
+                    let mut cloned = if head {
                         Piece {
                             style: p.style.patch(theme::md_table_head()),
                             ..p.clone()
                         }
                     } else {
                         p.clone()
+                    };
+                    if let Some(g) = &mut cloned.graphic
+                        && usize::from(g.cols) > *w
+                    {
+                        g.cols = u16::try_from((*w).max(1)).unwrap_or(1);
+                        cloned.text = " ".repeat(usize::from(g.cols));
                     }
+                    cloned
                 })
                 .collect();
             let mut folded = fold(&pieces, u16::try_from(*w).unwrap_or(u16::MAX));
@@ -141,6 +176,7 @@ fn row_lines(row: &[Cell], widths: &[usize], aligns: &[Alignment], head: bool) -
         .map(|r| {
             let mut spans = Vec::new();
             let mut links = Vec::new();
+            let mut graphics = Vec::new();
             let mut col = 0u16;
             for (c, w) in widths.iter().enumerate() {
                 let bar = if c == 0 { "│ " } else { " │ " };
@@ -164,6 +200,10 @@ fn row_lines(row: &[Cell], widths: &[usize], aligns: &[Alignment], head: bool) -
                             .iter()
                             .map(|(a, b, u)| (a + col, b + col, u.clone())),
                     );
+                    graphics.extend(f.graphics.iter().map(|g| InlinePlacementRef {
+                        col_start: g.col_start.saturating_add(col),
+                        ..g.clone()
+                    }));
                     spans.extend(f.spans.iter().cloned());
                 }
                 if after > 0 {
@@ -175,6 +215,7 @@ fn row_lines(row: &[Cell], widths: &[usize], aligns: &[Alignment], head: bool) -
             Folded {
                 spans,
                 links,
+                graphics,
                 joined: false,
             }
         })
@@ -182,6 +223,9 @@ fn row_lines(row: &[Cell], widths: &[usize], aligns: &[Alignment], head: bool) -
 }
 
 fn fit(folded: &mut Folded, width: usize) {
+    if !folded.graphics.is_empty() {
+        return;
+    }
     let mut over = plain(folded).width().saturating_sub(width);
     while over > 0 {
         let Some(last) = folded.spans.last_mut() else {
@@ -209,6 +253,7 @@ fn line(spans: Vec<Span<'static>>) -> Folded {
     Folded {
         spans,
         links: Vec::new(),
+        graphics: Vec::new(),
         joined: false,
     }
 }

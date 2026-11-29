@@ -62,7 +62,7 @@ pub(super) fn build_tool(
         _ if name.eq_ignore_ascii_case("ask_question") => "提问",
         _ => name,
     };
-    let clean_title = title.replace('\n', " ");
+    let clean_title = crate::sanitize::sanitize_inline(title);
     let is_read_tool = is_read_tool_call(name, kind);
     let read_path = if is_read_tool {
         extract_read_path(&clean_title, raw_input)

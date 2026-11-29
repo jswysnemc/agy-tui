@@ -337,6 +337,7 @@ impl Canvas {
             out.push(Folded {
                 spans,
                 links: Vec::new(),
+                graphics: Vec::new(),
                 joined: false,
             });
         }

@@ -462,7 +462,7 @@ impl App {
             }
         }
 
-        // 2. 点击正文区域：优先打开链接，其次展开/折叠思考与工具块
+        // 2. 点击正文区域：优先打开链接，其次展开/收起连续读取探索组，最后展开/折叠思考与工具块
         if col >= self.last_hits.body.x && col < self.last_hits.body.right() {
             let rel_col = col.saturating_sub(self.last_hits.body.x);
             if let Some((_, eid, clickable, links)) = self
@@ -478,6 +478,10 @@ impl App {
                 {
                     clipboard::open_target(url);
                     self.toast(format!("已打开 {url}"), false);
+                    return;
+                }
+                if let Some(&group_id) = self.last_hits.read_group_rows.get(&row) {
+                    self.transcript.toggle_read_group(group_id);
                     return;
                 }
                 if clickable {

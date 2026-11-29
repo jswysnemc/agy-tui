@@ -1,0 +1,336 @@
+//! Markdown 排版与富媒体（公式 / Mermaid / SVG）端到端单元测试。
+
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use unicode_width::UnicodeWidthStr;
+
+use crate::app::App;
+use crate::term_image::{self, ImageProtocol, ImageSource, PlacementKind};
+use crate::theme::{self, ThemePreset};
+
+use super::{render, render_rich};
+
+#[test]
+fn complex_report_table_and_code_render_cleanly() {
+    let sample = "## 修复方案输出\n\n\
+        | 字段 | 内容 |\n\
+        | --- | --- |\n\
+        | **方案属性** | 切中根因方案 — 从源头补齐 `OFF -> LOCKSCREEN` 终态输出 |\n\
+        | **改动点** | [OffToLockscreenTransitionViewModel.kt:45-51](file:///D:/Code/Systemui-dev/OffToLockscreenTransitionViewModel.kt) 补充 `onFinish = { 1f }` |\n\n\
+        ```kotlin\n\
+        val alpha = flowOf(1f) // comment\n\
+        ```\n";
+    let lines = render(sample, 72);
+    let texts: Vec<String> = lines
+        .iter()
+        .map(|l| {
+            l.to_spans()
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        })
+        .collect();
+    let table_lines: Vec<&String> = texts
+        .iter()
+        .filter(|l| {
+            l.starts_with('┌')
+                || l.starts_with('│')
+                || l.starts_with('├')
+                || l.starts_with('└')
+        })
+        .collect();
+    assert!(table_lines.len() >= 5, "should render full boxed table: {texts:#?}");
+    let w0 = table_lines[0].width();
+    assert!(
+        table_lines.iter().all(|l| l.width() == w0),
+        "all table borders must align: {table_lines:#?}"
+    );
+    assert!(!texts.iter().any(|l| l.contains("file:///")));
+    assert!(
+        lines.iter().any(|l| l.decorative && l.to_spans().iter().any(|s| s.content.contains("kotlin"))),
+        "missing decorative kotlin header: {texts:#?}"
+    );
+    assert!(!texts.iter().any(|l| l.contains("╭─ code") || l.contains('▎')));
+}
+
+#[test]
+fn mermaid_prefers_unicode_box_and_falls_back_to_image_for_unsupported_charts() {
+    theme::init(ThemePreset::CatppuccinMocha, true);
+    term_image::probe::test_override::set(Some(ImageProtocol::Kitty));
+
+    // 1. 即便在 Kitty 原生图形终端下，flowchart 依然优先走原有清晰 Unicode 框线绘制
+    let flow = "```mermaid\nflowchart LR\n    A[用户输入] --> B[ACP Client]\n    B --> C{响应类型}\n```\n";
+    let flow_rich = render_rich(flow, 80);
+    assert!(
+        flow_rich.images.is_empty(),
+        "supported flowchart should prefer Unicode box diagram over raster image"
+    );
+    let joined: String = flow_rich
+        .lines
+        .iter()
+        .map(|l| l.to_spans().iter().map(|s| s.content.as_ref()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("用户输入"));
+    assert!(joined.contains("ACP Client"));
+    assert!(joined.contains("◇ 响应类型"));
+    assert!(joined.contains('▶'));
+
+    // 2. Unicode 框线不支持的图表（如 pie）自动转为透明高清图片渲染
+    let pie = "```mermaid\npie title Share\n    \"A\" : 60\n    \"B\" : 40\n```\n";
+    let pie_rich = render_rich(pie, 80);
+    assert_eq!(pie_rich.images.len(), 1, "pie chart should render via mermaid-rs-renderer");
+    assert_eq!(pie_rich.images[0].kind_label, "mermaid");
+
+    // 3. 非法 Mermaid 语法平滑回退高亮源码
+    let invalid = "```mermaid\nnot_a_diagram_kind ::: ???\n```\n";
+    let invalid_rich = render_rich(invalid, 80);
+    assert!(invalid_rich.images.is_empty(), "invalid mermaid should fall back to code");
+    let invalid_text: String = invalid_rich
+        .lines
+        .iter()
+        .map(|l| l.to_spans().iter().map(|s| s.content.as_ref()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(invalid_text.contains("not_a_diagram_kind"));
+
+    term_image::probe::test_override::set(None);
+}
+
+#[test]
+fn assistant_markdown_renders_math_mermaid_and_svg_end_to_end() {
+    theme::init(ThemePreset::CatppuccinMocha, true);
+    term_image::probe::test_override::set(Some(ImageProtocol::Kitty));
+
+    let markdown = concat!(
+        "核心公式：\n\n",
+        "$$\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}$$\n\n",
+        "饼图（Unicode 不支持时自动转图）：\n\n",
+        "```mermaid\n",
+        "pie title Share\n",
+        "    \"Math\" : 60\n",
+        "    \"SVG\" : 40\n",
+        "```\n\n",
+        "矢量图：\n\n",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"120\" height=\"48\"><rect width=\"120\" height=\"48\" rx=\"8\" fill=\"#89b4fa\"/></svg>\n"
+    );
+
+    let rich = render_rich(markdown, 80);
+    let kinds: Vec<&str> = rich.images.iter().map(|b| b.kind_label).collect();
+    assert_eq!(kinds, vec!["math", "mermaid", "svg"]);
+
+    let mut app = App::new(None, "/tmp/agy-tui".into(), None, false, false);
+    app.connecting = false;
+    app.transcript.push_user("展示公式、图表和 SVG".into(), Vec::new());
+    app.transcript.append_assistant(markdown);
+
+    let mut term = Terminal::new(TestBackend::new(100, 48)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+
+    let md_placements: Vec<_> = app
+        .last_hits
+        .image_placements
+        .iter()
+        .filter(|p| p.slot_key.starts_with("md:") && p.kind == PlacementKind::ToolInline)
+        .collect();
+    assert_eq!(
+        md_placements.len(),
+        3,
+        "all 3 rich media blocks (math, mermaid, svg) should produce Kitty placements"
+    );
+
+    // 验证 term_image 解码器同样原生支持本地 .svg 文件预览
+    let svg_tmp = std::env::temp_dir().join(format!("agy-tui-test-{}.svg", std::process::id()));
+    std::fs::write(
+        &svg_tmp,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect width="80" height="40" fill="#a6e3a1"/></svg>"##,
+    )
+    .unwrap();
+    let svg_path_str = svg_tmp.to_string_lossy().into_owned();
+    assert!(term_image::is_supported_image_path(&svg_path_str));
+    let svg_src = ImageSource::LocalPath(svg_tmp.clone());
+    assert_eq!(term_image::probe_dimensions(&svg_src), Some((80, 40)));
+    assert!(term_image::tool_image_preview(&svg_src, 16, 4).is_some());
+    let _ = std::fs::remove_file(svg_tmp);
+
+    // 验证正文图形保持原生高分辨率与透明背景（不降采样到 8x16 且边缘 Alpha=0）
+    let sample_rgba = image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(400, 100, |x, y| {
+        if x > 40 && x < 360 && y > 20 && y < 80 {
+            image::Rgba([220, 230, 255, 255])
+        } else {
+            image::Rgba([0, 0, 0, 0])
+        }
+    }));
+    let canvas = term_image::encode::rasterize_inline_rgba(&sample_rgba, 20, 3, (8, 16), false);
+    assert!(canvas.width() >= 400, "should preserve native crisp width, got {}", canvas.width());
+    assert_eq!(canvas.get_pixel(0, 0)[3], 0, "corner pixel must stay transparent");
+
+    term_image::probe::test_override::set(None);
+}
+
+#[test]
+fn inline_math_and_table_math_render_without_breaking_prose_or_table_borders() {
+    theme::init(ThemePreset::CatppuccinMocha, true);
+    term_image::probe::test_override::set(Some(ImageProtocol::Kitty));
+
+    let sample = concat!(
+        "设 $E = mc^2$ 与 $e^{i\\pi} + 1 = 0$，再看一次 $E = mc^2$。\n\n",
+        "| 类别 | 表达式 | 说明 |\n",
+        "| --- | :---: | --- |\n",
+        "| 高斯积分 | $\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}$ | 纯公式多行单元格 |\n",
+        "| 欧拉恒等式 | 满足 $e^{i\\pi}+1=0$ 且 $\\lvert z \\rvert = 1$ | 图文混排单元格 |\n",
+    );
+
+    // 1. Kitty 下：3 处行内公式 + 1 处纯公式表格单元格 + 2 处混排表格行内公式全部产出放置，且文字与框线完整无损
+    let rich = render_rich(sample, 84);
+    assert!(
+        rich.images.len() >= 6,
+        "expected >= 6 inline/table math image blocks, got {}",
+        rich.images.len()
+    );
+    assert!(
+        rich.images.iter().all(|b| !b.clear_halfblocks && b.placement_kind == PlacementKind::InlineGraphic),
+        "inline & table math blocks must never wipe surrounding text or borders"
+    );
+
+    let table_lines: Vec<String> = rich
+        .lines
+        .iter()
+        .map(|l| l.to_spans().iter().map(|s| s.content.as_ref()).collect::<String>())
+        .filter(|s| {
+            s.starts_with('┌') || s.starts_with('│') || s.starts_with('├') || s.starts_with('└')
+        })
+        .collect();
+    assert!(table_lines.len() >= 6, "table should render boxed lines: {table_lines:#?}");
+    let w0 = table_lines[0].width();
+    assert!(
+        table_lines.iter().all(|l| l.width() == w0),
+        "all table rows with math formulas must stay strictly aligned: {table_lines:#?}"
+    );
+
+    // 2. App 端到端渲染：验证所有公式放置均独立生成，且同行文字与表格右侧竖线未被清掉
+    let mut app = App::new(None, "/tmp/agy-tui".into(), None, false, false);
+    app.connecting = false;
+    app.transcript.push_user("测试行内公式和表格公式".into(), Vec::new());
+    app.transcript.append_assistant(sample);
+
+    let mut term = Terminal::new(TestBackend::new(100, 40)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let buf = term.backend().buffer();
+    let mut screen = String::new();
+    for y in 0..40u16 {
+        let mut x = 0u16;
+        while x < 100 {
+            let sym = buf[(x, y)].symbol();
+            screen.push_str(sym);
+            x += u16::try_from(sym.width()).unwrap_or(1).max(1);
+        }
+        screen.push('\n');
+    }
+    assert!(screen.contains("设 "), "prose before inline math missing:\n{screen}");
+    assert!(screen.contains("再看一次"), "prose between inline math missing:\n{screen}");
+    assert!(screen.contains("纯公式多行单元格"), "right-hand table cell missing:\n{screen}");
+    assert!(screen.contains("图文混排单元格"), "mixed table cell text missing:\n{screen}");
+
+    let inline_placements: Vec<_> = app
+        .last_hits
+        .image_placements
+        .iter()
+        .filter(|p| p.kind == PlacementKind::InlineGraphic)
+        .collect();
+    assert_eq!(inline_placements.len(), 6, "expected 6 distinct Kitty inline/table placements");
+
+    // 3. Halfblock 降级环境：保留可读 `$...$` 公式源码而非模糊 2 像素半块
+    term_image::probe::test_override::set(Some(ImageProtocol::Halfblock));
+    let fallback = render_rich(sample, 84);
+    assert!(fallback.images.is_empty(), "halfblock mode should keep readable math source");
+    let fb_text: String = fallback
+        .lines
+        .iter()
+        .map(|l| l.to_spans().iter().map(|s| s.content.as_ref()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(fb_text.contains("$E = mc^2$"));
+
+    term_image::probe::test_override::set(None);
+}
+
+#[test]
+fn partially_scrolled_image_stays_native_cropped_without_halfblock_fallback() {
+    theme::init(ThemePreset::CatppuccinMocha, true);
+    term_image::probe::test_override::set(Some(ImageProtocol::Kitty));
+
+    // 构造足够高的大图（上方 10 行文字 + 10 行高 SVG 图 + 下方 10 行文字），测试顶部与底部边缘裁切
+    let mut md = String::new();
+    for i in 1..=10 {
+        md.push_str(&format!("前置段落第 {i} 行\n\n"));
+    }
+    md.push_str(
+        "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"240\" height=\"240\"><rect width=\"240\" height=\"240\" fill=\"#89b4fa\"/></svg>\n```\n\n",
+    );
+    for i in 1..=10 {
+        md.push_str(&format!("后置段落第 {i} 行\n\n"));
+    }
+
+    let mut app = App::new(None, "/tmp/agy-tui".into(), None, false, false);
+    app.connecting = false;
+    app.auto_follow = false;
+    app.transcript.push_user("测试视口边缘滚动裁切".into(), Vec::new());
+    app.transcript.append_assistant(&md);
+
+    let mut term = Terminal::new(TestBackend::new(90, 24)).unwrap();
+    let read_screen = |term: &Terminal<TestBackend>| -> String {
+        let buf = term.backend().buffer();
+        let mut s = String::new();
+        for y in 0..24u16 {
+            let mut x = 0u16;
+            while x < 90 {
+                let sym = buf[(x, y)].symbol();
+                s.push_str(sym);
+                x += u16::try_from(sym.width()).unwrap_or(1).max(1);
+            }
+            s.push('\n');
+        }
+        s
+    };
+
+    // 1. 逐步滚动查找「底部被视口截断」和「顶部被视口截断」两种边缘态
+    let mut saw_bottom_clipped = false;
+    let mut saw_top_clipped = false;
+    let mut presenter = term_image::TerminalImagePresenter::new();
+
+    for scroll in 0..50usize {
+        app.scroll = scroll;
+        term.draw(|f| app.render(f)).unwrap();
+        let screen = read_screen(&term);
+        assert!(
+            !screen.contains('▀') && !screen.contains('▄'),
+            "scroll={scroll}: Kitty mode must never fall back to halfblock mosaic:\n{screen}"
+        );
+        if let Some(p) = app
+            .last_hits
+            .image_placements
+            .iter()
+            .find(|p| p.slot_key.starts_with("md:svg:") || p.slot_key.contains(":svg:"))
+        {
+            assert!(
+                p.rect.y >= app.last_hits.body.y && p.rect.bottom() <= app.last_hits.body.bottom(),
+                "cropped placement must stay strictly inside body viewport"
+            );
+            let mut out = Vec::new();
+            presenter
+                .present(&mut out, std::slice::from_ref(p), app.last_hits.cursor_pos)
+                .unwrap();
+            if p.crop_top_rows == 0 && p.rect.height < p.total_rows {
+                saw_bottom_clipped = true;
+            }
+            if p.crop_top_rows > 0 && p.rect.height < p.total_rows {
+                saw_top_clipped = true;
+            }
+        }
+    }
+    assert!(saw_bottom_clipped, "expected to exercise bottom-edge cropped HD placement");
+    assert!(saw_top_clipped, "expected to exercise top-edge cropped HD placement");
+
+    term_image::probe::test_override::set(None);
+}

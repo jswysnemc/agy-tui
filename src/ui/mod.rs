@@ -28,13 +28,14 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::widgets::{Block, Paragraph};
+use unicode_width::UnicodeWidthStr;
 
 use crate::acp::{PermissionRequest, SessionSummary};
 use crate::app::{ElicitationState, PendingImage, QueuedMode};
 use crate::background::BackgroundTask;
 use crate::completion::CompletionMenu;
 use crate::input::InputEditor;
-use crate::term_image::{self, ImagePlacement, PlacementKind};
+use crate::term_image::{self, ImagePlacement};
 use crate::theme;
 use crate::transcript::{FoldSection, Transcript};
 
@@ -139,6 +140,7 @@ pub struct FrameHits {
     pub sidebar: SidebarHits,
     pub body_rows: Vec<BodyRowHit>,
     pub fold_rows: HashMap<u16, (u64, FoldSection)>,
+    pub read_group_rows: HashMap<u16, u64>,
     pub inline_buttons: HashMap<u16, (u64, Vec<InlineButton>)>,
     pub total_body_rows: usize,
     pub visible_body_rows: usize,
@@ -212,7 +214,9 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
 
     let is_home = view.transcript.entries.is_empty() && !view.busy;
     if is_home {
-        return home::draw(frame, full, view);
+        let hits = home::draw(frame, full, view);
+        crate::sanitize::sanitize_buffer(frame.buffer_mut());
+        return hits;
     }
 
     // 宽屏双栏拆分（>= 115 列且侧边栏开启）
@@ -349,6 +353,7 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
 
     let mut body_hits = Vec::new();
     let mut fold_rows = HashMap::new();
+    let mut read_group_rows = HashMap::new();
     let mut inline_buttons = HashMap::new();
     let mut row_copy_meta = HashMap::new();
     let mut render_lines = Vec::with_capacity(visible_rows);
@@ -367,15 +372,21 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
             row.links.clone(),
         ));
         row_copy_meta.insert(screen_y, row.copy_meta);
-        if let rows::RowAction::Fold(section) = row.action {
-            fold_rows.insert(screen_y, (row.entry_id, section));
+        match row.action {
+            rows::RowAction::Fold(section) => {
+                fold_rows.insert(screen_y, (row.entry_id, section));
+            }
+            rows::RowAction::ToggleReadGroup => {
+                read_group_rows.insert(screen_y, row.entry_id);
+            }
+            rows::RowAction::None | rows::RowAction::Toggle => {}
         }
         if !row.buttons.is_empty() {
             inline_buttons.insert(screen_y, (row.entry_id, row.buttons.clone()));
         }
         render_lines.push(row_to_line(row));
     }
-    // 1.1 在支持原生图形协议且无模态弹窗遮挡时，将完整落入视口的正文图片升级为高清放置（底层清空半块字符避免透边）
+    // 1.1 在支持原生图形协议且无模态弹窗遮挡时，将所有与视口有交集的正文图片按可见行精确裁切为高清放置
     let mut image_placements: Vec<ImagePlacement> = Vec::new();
     let allow_body_native =
         view.picker.is_none() && term_image::detect_protocol().uses_native_graphics();
@@ -383,23 +394,38 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
         let vis_end = scroll.saturating_add(visible_rows);
         for blk in &built.inline_images {
             let blk_end = blk.row_index.saturating_add(usize::from(blk.rows));
-            if blk.row_index >= scroll && blk_end <= vis_end {
-                let rel_y = blk.row_index - scroll;
+            let vis_start = blk.row_index.max(scroll);
+            let vis_stop = blk_end.min(vis_end);
+            if vis_start < vis_stop {
+                let rel_y = vis_start - scroll;
+                let crop_top_rows = u16::try_from(vis_start - blk.row_index).unwrap_or(0);
+                let slice_rows = u16::try_from(vis_stop - vis_start).unwrap_or(0);
                 let max_cols = text_room.saturating_sub(blk.col_offset);
                 let cols = blk.cols.min(max_cols);
-                if cols > 0 && blk.rows > 0 {
-                    for dr in 0..usize::from(blk.rows) {
-                        if let Some(line) = render_lines.get_mut(rel_y + dr) {
-                            // 保留用户消息左侧 `┃ ` 竖线前缀，只清空右侧半块像素避免原生图边缘透色
-                            let keep_lead = line
-                                .spans
-                                .first()
-                                .filter(|s| s.content == "┃ ")
-                                .cloned();
-                            *line = match keep_lead {
-                                Some(lead) => ratatui::text::Line::from(vec![lead]),
-                                None => ratatui::text::Line::raw(""),
-                            };
+                if cols > 0 && slice_rows > 0 {
+                    if blk.clear_halfblocks {
+                        for dr in 0..usize::from(slice_rows) {
+                            if let Some(line) = render_lines.get_mut(rel_y + dr) {
+                                // 保留图像左侧的前缀跨度（如用户消息 `┃ ` 或引用块 `│ `），仅清空半块像素避免原生图边缘透色
+                                let mut kept = Vec::new();
+                                let mut used = 0u16;
+                                for span in &line.spans {
+                                    let w = u16::try_from(span.content.width()).unwrap_or(0);
+                                    if used.saturating_add(w) <= blk.col_offset
+                                        && !span.content.contains(['▀', '▄'])
+                                    {
+                                        kept.push(span.clone());
+                                        used = used.saturating_add(w);
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                *line = if kept.is_empty() {
+                                    ratatui::text::Line::raw("")
+                                } else {
+                                    ratatui::text::Line::from(kept)
+                                };
+                            }
                         }
                     }
                     image_placements.push(ImagePlacement {
@@ -408,11 +434,13 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
                             body_area.x.saturating_add(blk.col_offset),
                             body_area.y.saturating_add(rel_y as u16),
                             cols,
-                            blk.rows,
+                            slice_rows,
                         ),
                         source: blk.source.clone(),
-                        kind: PlacementKind::ToolInline,
+                        kind: blk.placement_kind,
                         content_hash: blk.content_hash,
+                        crop_top_rows,
+                        total_rows: blk.rows,
                     });
                 }
             }
@@ -560,6 +588,8 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
         overlay_hits.picker = overlay::draw_picker(frame, full, picker, view.hover);
     }
 
+    // 帧缓冲兜底清洗控制字符，防止任何来源的裸 \r / ESC / C0 / C1 造成终端光标错位与残影
+    crate::sanitize::sanitize_buffer(frame.buffer_mut());
     // 抓取扁平屏幕纯文本快照（整屏单块连续内存），再叠加选区反色高亮
     let body_text = Rect::new(
         body_area.x,
@@ -643,6 +673,7 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
         sidebar: sidebar_hits,
         body_rows: body_hits,
         fold_rows,
+        read_group_rows,
         inline_buttons,
         total_body_rows: total_rows,
         visible_body_rows: visible_rows,

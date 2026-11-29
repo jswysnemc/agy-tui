@@ -125,7 +125,8 @@ fn split_read_numbered_line(line: &str) -> Option<(usize, &str)> {
 }
 
 fn parse_read_output_only(output: &str, path: &str, raw_input: Option<&Value>) -> Option<ReadPreview> {
-    let trimmed = output.trim();
+    let normalized = crate::sanitize::normalize_line_endings(output);
+    let trimmed = normalized.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -135,6 +136,7 @@ fn parse_read_output_only(output: &str, path: &str, raw_input: Option<&Value>) -
         && let Ok(val) = serde_json::from_str::<Value>(trimmed)
         && let Some(content) = val["content"].as_str()
     {
+        let content_norm = crate::sanitize::normalize_line_endings(content);
         let p = val["path"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -142,7 +144,7 @@ fn parse_read_output_only(output: &str, path: &str, raw_input: Option<&Value>) -
             .unwrap_or_else(|| path.to_string());
         let offset = val["offset"].as_u64().unwrap_or(1).max(1) as usize;
         let mut lines = Vec::new();
-        for (i, raw_line) in content.lines().enumerate() {
+        for (i, raw_line) in content_norm.lines().enumerate() {
             if let Some((no, rest)) = split_read_numbered_line(raw_line) {
                 lines.push(ReadPreviewLine {
                     line_no: no,
@@ -210,7 +212,7 @@ fn parse_read_output_only(output: &str, path: &str, raw_input: Option<&Value>) -
     // 3. 纯源码文本输出：按起始行号补齐行号并着色
     let (req_start, _) = extract_requested_read_range(raw_input);
     let base = req_start.unwrap_or(1);
-    let lines: Vec<ReadPreviewLine> = output
+    let lines: Vec<ReadPreviewLine> = normalized
         .lines()
         .enumerate()
         .map(|(i, l)| ReadPreviewLine {
@@ -369,7 +371,7 @@ pub(super) fn push_read_preview_rows(
     let mut emitted = 0usize;
     let mut omitted = 0usize;
     for line in &preview.lines {
-        let expanded = linebreak::expand_tabs(&line.text, 4);
+        let expanded = crate::sanitize::sanitize_code_line(&line.text, 4);
         let pieces = hl.line(&expanded);
         let pieces = if pieces.is_empty() {
             vec![markdown::inline::Piece::new("", theme::text())]

@@ -8,6 +8,7 @@ pub mod dollars;
 pub mod inline;
 pub mod mermaid;
 pub mod path_style;
+pub mod rich_block;
 pub mod shell_highlight;
 pub mod table;
 
@@ -17,8 +18,10 @@ use ratatui::text::Span;
 use unicode_width::UnicodeWidthStr;
 
 use crate::linebreak;
+use crate::rich_media::MediaKind;
 use crate::theme;
 use inline::{Folded, Piece, fold};
+pub use rich_block::{MdImageBlock, MdRenderResult};
 use table::Cell;
 
 #[derive(Debug, Clone)]
@@ -58,8 +61,22 @@ impl MdLine {
     }
 }
 
+/// 渲染 Markdown 为文本行列表（供单元测试快捷断言文本行）。
+#[cfg(test)]
 pub fn render(text: &str, width: u16) -> Vec<MdLine> {
-    let expanded = linebreak::expand_tabs(text, 4);
+    render_rich(text, width).lines
+}
+
+/// 渲染 Markdown 为文本行与内联富媒体图像锚点（支持块级 LaTeX 公式、Mermaid 图表与 SVG 渲染）。
+///
+/// 参数:
+/// - `text`: Markdown 原始文本
+/// - `width`: 正文可用列宽
+///
+/// 返回:
+/// - 包含所有文本行与 `MdImageBlock` 的 `MdRenderResult`
+pub fn render_rich(text: &str, width: u16) -> MdRenderResult {
+    let expanded = crate::sanitize::sanitize_multiline(text, 4);
     let processed = dollars::dollars(&expanded);
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
@@ -70,12 +87,14 @@ pub fn render(text: &str, width: u16) -> Vec<MdLine> {
     let mut r = Renderer {
         width: width.max(12),
         out: Vec::new(),
+        images: Vec::new(),
         containers: Vec::new(),
         lists: Vec::new(),
         styles: Vec::new(),
         link_starts: Vec::new(),
         pieces: Vec::new(),
         code: None,
+        html_svg_buf: rich_block::SvgHtmlBuffer::default(),
         table: None,
         fresh_item: false,
     };
@@ -103,18 +122,39 @@ const BULLETS: [&str; 3] = ["•", "◦", "▪"];
 struct Renderer {
     width: u16,
     out: Vec<MdLine>,
+    images: Vec<MdImageBlock>,
     containers: Vec<Container>,
     lists: Vec<Option<u64>>,
     styles: Vec<Style>,
     link_starts: Vec<(String, usize)>,
     pieces: Vec<Piece>,
     code: Option<(String, String)>,
+    html_svg_buf: rich_block::SvgHtmlBuffer,
     table: Option<TableState>,
     fresh_item: bool,
 }
 
 impl Renderer {
     fn event(&mut self, event: Event) {
+        // 0. 正在缓冲裸 `<svg>...</svg>` 片段时，将后续 Html / InlineHtml / Text / 换行归并至闭合标签
+        if self.html_svg_buf.is_active() {
+            match &event {
+                Event::Html(s) | Event::InlineHtml(s) | Event::Text(s) => {
+                    if let Some(raw) = self.html_svg_buf.push(s) {
+                        self.flush();
+                        self.gap();
+                        let _ = self.emit_rich_media(MediaKind::Svg, &raw, true);
+                    }
+                    return;
+                }
+                Event::SoftBreak | Event::HardBreak => {
+                    let _ = self.html_svg_buf.push("\n");
+                    return;
+                }
+                Event::End(TagEnd::Paragraph) => return,
+                _ => self.html_svg_buf.clear(),
+            }
+        }
         match event {
             Event::Start(tag) => self.start(tag),
             Event::End(tag) => self.end(tag),
@@ -150,25 +190,30 @@ impl Renderer {
                     *marker = if done { "☑ " } else { "☐ " }.to_string();
                 }
             }
-            Event::InlineMath(tex) => self.push(&format!("${tex}$"), theme::md_math()),
+            Event::InlineMath(tex) => {
+                let piece = rich_block::build_inline_math_piece(&tex, self.room());
+                self.pieces.push(piece);
+            }
             Event::DisplayMath(tex) => {
+                let tex = tex.trim_matches('\n');
+                if self.table.is_some() {
+                    let piece = rich_block::build_inline_math_piece(tex, self.room());
+                    self.pieces.push(piece);
+                    return;
+                }
                 self.flush();
                 self.gap();
-                let tex = tex.trim_matches('\n');
-                let text = if tex.contains('\n') {
-                    format!("$$\n{tex}\n$$")
-                } else {
-                    format!("$${tex}$$")
-                };
-                self.emit(vec![Piece::new(text, theme::md_math())], true);
-            }
-            Event::FootnoteReference(name) => self.push(&format!("[{name}]"), theme::dim()),
-            Event::Html(html) | Event::InlineHtml(html) => {
-                let h = html.trim();
-                if h.eq_ignore_ascii_case("<br>") || h.eq_ignore_ascii_case("<br/>") || h.eq_ignore_ascii_case("<br />") {
-                    self.push("\n", Style::new());
+                if !self.emit_rich_media(MediaKind::Math, tex, false) {
+                    let text = if tex.contains('\n') {
+                        format!("$$\n{tex}\n$$")
+                    } else {
+                        format!("$${tex}$$")
+                    };
+                    self.emit(vec![Piece::new(text, theme::md_math())], true);
                 }
             }
+            Event::FootnoteReference(name) => self.push(&format!("[{name}]"), theme::dim()),
+            Event::Html(html) | Event::InlineHtml(html) => self.handle_html_fragment(&html),
         }
     }
 
@@ -331,10 +376,8 @@ impl Renderer {
             }
             TagEnd::Table => {
                 if let Some(t) = self.table.take() {
-                    let lines = table::render(&t.head, &t.rows, &t.aligns, self.room());
-                    for folded in lines {
-                        let lead = self.lead(true);
-                        self.out.push(MdLine::plain(lead, folded));
+                    for folded in table::render(&t.head, &t.rows, &t.aligns, self.room()) {
+                        self.push_plain_line(folded, true);
                     }
                 }
             }
@@ -378,6 +421,8 @@ impl Renderer {
             text: text.to_string(),
             style,
             link,
+            graphic: None,
+            math_tex: None,
         });
     }
 
@@ -413,8 +458,21 @@ impl Renderer {
             .max(2);
         let bg_style = Style::new().bg(code_bg);
 
-        let mut is_first_row = true;
         let lang_trimmed = lang.trim();
+
+        // 0. 公式与 SVG 代码块优先光栅化为透明底高清图形；解析失败则平滑回退源码
+        if rich_block::is_math_lang(lang_trimmed)
+            && self.emit_rich_media(MediaKind::Math, &body, true)
+        {
+            return;
+        }
+        if rich_block::is_svg_lang(lang_trimmed)
+            && self.emit_rich_media(MediaKind::Svg, &body, true)
+        {
+            return;
+        }
+
+        let mut is_first_row = true;
         if !lang_trimmed.is_empty() {
             let tag = linebreak::clip(lang_trimmed, code_w as u16);
             let pad = card_w.saturating_sub(inner_pad_left + tag.width());
@@ -435,6 +493,7 @@ impl Renderer {
                 folded: Folded {
                     spans,
                     links: Vec::new(),
+                    graphics: Vec::new(),
                     joined: false,
                 },
                 content_offset: u16::try_from(lead_w + left_inset + inner_pad_left)
@@ -470,6 +529,7 @@ impl Renderer {
                     folded: Folded {
                         spans,
                         links: Vec::new(),
+                        graphics: Vec::new(),
                         joined: false,
                     },
                     content_offset: u16::try_from(lead_w + left_inset + inner_pad_left)
@@ -478,6 +538,22 @@ impl Renderer {
                 });
             }
             return;
+        }
+        // 1.5 原有 Unicode 框线暂不支持的 Mermaid 图表类型（如 pie / gantt / erDiagram / mindmap）
+        //     统一转为透明底高清图片渲染；仅解析失败时回退高亮源码
+        if mermaid::is_mermaid_lang(lang_trimmed) {
+            let saved_header = self
+                .out
+                .last()
+                .is_some_and(|l| l.decorative)
+                .then(|| self.out.pop())
+                .flatten();
+            if self.emit_rich_media(MediaKind::Mermaid, &body, true) {
+                return;
+            }
+            if let Some(hdr) = saved_header {
+                self.out.push(hdr);
+            }
         }
 
         let is_shell_block = matches!(
@@ -525,6 +601,7 @@ impl Renderer {
                     folded: Folded {
                         spans,
                         links: Vec::new(),
+                        graphics: Vec::new(),
                         joined: folded_line.joined,
                     },
                     content_offset: u16::try_from(lead_w + left_inset + inner_pad_left)
@@ -552,32 +629,56 @@ impl Renderer {
     fn emit(&mut self, pieces: Vec<Piece>, first: bool) {
         let room = self.room();
         for (i, folded) in fold(&pieces, room).into_iter().enumerate() {
-            let lead = self.lead(first && i == 0);
-            self.out.push(MdLine::plain(lead, folded));
+            self.push_plain_line(folded, first && i == 0);
+        }
+    }
+
+    fn push_plain_line(&mut self, folded: Folded, first: bool) {
+        let lead = self.lead(first);
+        let lead_w: u16 = lead
+            .iter()
+            .map(|s| u16::try_from(s.content.width()).unwrap_or(0))
+            .sum();
+        let row_idx = self.out.len();
+        rich_block::collect_inline_graphics(&folded, row_idx, lead_w, &mut self.images);
+        self.out.push(MdLine::plain(lead, folded));
+    }
+
+    fn emit_rich_media(&mut self, kind: MediaKind, source: &str, show_header: bool) -> bool {
+        let room = self.room();
+        let containers = &mut self.containers;
+        let out = &mut self.out;
+        let images = &mut self.images;
+        rich_block::try_push_rich_media(
+            kind,
+            source,
+            room,
+            show_header,
+            |first| build_lead(containers, first),
+            out,
+            images,
+        )
+    }
+
+    /// 捕获裸 `<svg>...</svg>` HTML 片段与 `<br>` 换行标签。
+    fn handle_html_fragment(&mut self, html: &str) {
+        let trimmed = html.trim();
+        if trimmed.eq_ignore_ascii_case("<br>")
+            || trimmed.eq_ignore_ascii_case("<br/>")
+            || trimmed.eq_ignore_ascii_case("<br />")
+        {
+            self.push("\n", Style::new());
+            return;
+        }
+        if let Some(raw) = self.html_svg_buf.start_or_complete(html) {
+            self.flush();
+            self.gap();
+            let _ = self.emit_rich_media(MediaKind::Svg, &raw, true);
         }
     }
 
     fn lead(&mut self, first: bool) -> Vec<Span<'static>> {
-        let mut spans = Vec::new();
-        for container in &mut self.containers {
-            match container {
-                Container::Quote => {
-                    spans.push(Span::styled("│ ", theme::faint()));
-                }
-                Container::Item { marker, used } => {
-                    let text = if first && !*used {
-                        marker.clone()
-                    } else {
-                        " ".repeat(marker.width())
-                    };
-                    spans.push(Span::styled(text, theme::md_list()));
-                    if first {
-                        *used = true;
-                    }
-                }
-            }
-        }
-        spans
+        build_lead(&mut self.containers, first)
     }
 
     fn room(&self) -> u16 {
@@ -601,104 +702,46 @@ impl Renderer {
         self.out.push(MdLine::plain(Vec::new(), Folded::default()));
     }
 
-    fn finish(mut self) -> Vec<MdLine> {
+    fn finish(mut self) -> MdRenderResult {
+        if let Some(raw) = self.html_svg_buf.take_if_valid() {
+            self.flush();
+            self.gap();
+            let _ = self.emit_rich_media(MediaKind::Svg, &raw, true);
+        }
         self.flush();
         while self.out.last().is_some_and(MdLine::is_blank) {
             self.out.pop();
         }
-        self.out
+        MdRenderResult {
+            lines: self.out,
+            images: self.images,
+        }
     }
+}
+
+fn build_lead(containers: &mut [Container], first: bool) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    for container in containers {
+        match container {
+            Container::Quote => {
+                spans.push(Span::styled("│ ", theme::faint()));
+            }
+            Container::Item { marker, used } => {
+                let text = if first && !*used {
+                    marker.clone()
+                } else {
+                    " ".repeat(marker.width())
+                };
+                spans.push(Span::styled(text, theme::md_list()));
+                if first {
+                    *used = true;
+                }
+            }
+        }
+    }
+    spans
 }
 
 #[cfg(test)]
-mod tests {
-    use super::render;
-    use unicode_width::UnicodeWidthStr;
-
-    #[test]
-    fn complex_report_table_and_code_render_cleanly() {
-        let sample = "## 修复方案输出\n\n\
-            | 字段 | 内容 |\n\
-            | --- | --- |\n\
-            | **方案属性** | 切中根因方案 — 从源头补齐 `OFF -> LOCKSCREEN` 终态输出 |\n\
-            | **改动点** | [OffToLockscreenTransitionViewModel.kt:45-51](file:///D:/Code/Systemui-dev/OffToLockscreenTransitionViewModel.kt) 补充 `onFinish = { 1f }` |\n\n\
-            ```kotlin\n\
-            val alpha = flowOf(1f) // comment\n\
-            ```\n";
-        let lines = render(sample, 72);
-        let texts: Vec<String> = lines
-            .iter()
-            .map(|l| {
-                l.to_spans()
-                    .iter()
-                    .map(|s| s.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect();
-        let table_lines: Vec<&String> = texts
-            .iter()
-            .filter(|l| {
-                l.starts_with('┌')
-                    || l.starts_with('│')
-                    || l.starts_with('├')
-                    || l.starts_with('└')
-            })
-            .collect();
-        assert!(table_lines.len() >= 5, "should render full boxed table: {texts:#?}");
-        let w0 = table_lines[0].width();
-        assert!(
-            table_lines.iter().all(|l| l.width() == w0),
-            "all table borders must align: {table_lines:#?}"
-        );
-        // 确认 file:/// 超长 URL 不会裸露撑爆表格
-        assert!(!texts.iter().any(|l| l.contains("file:///")));
-        // 新版 sai 风格代码块：无框线、无 `▎` 装饰符，语言标签行标记为 decorative
-        assert!(
-            lines.iter().any(|l| l.decorative && l.to_spans().iter().any(|s| s.content.contains("kotlin"))),
-            "missing decorative kotlin header: {texts:#?}"
-        );
-        assert!(!texts.iter().any(|l| l.contains("╭─ code") || l.contains('▎')));
-    }
-
-    #[test]
-    fn mermaid_code_block_renders_box_diagram_and_falls_back_gracefully() {
-        let sample = "```mermaid\nflowchart LR\n    A[用户输入] --> B[ACP Client]\n    B --> C{响应类型}\n```\n";
-        let lines = render(sample, 80);
-        let texts: Vec<String> = lines
-            .iter()
-            .map(|l| {
-                l.to_spans()
-                    .iter()
-                    .map(|s| s.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect();
-        let joined = texts.join("\n");
-        assert!(joined.contains("用户输入"));
-        assert!(joined.contains("ACP Client"));
-        assert!(joined.contains("◇ 响应类型"));
-        assert!(joined.contains('▶'));
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.decorative && l.to_spans().iter().any(|s| s.content.contains("mermaid"))),
-            "should retain decorative mermaid tag"
-        );
-
-        // 暂未图形化的 Mermaid 类型（如 pie）平滑回退到高亮代码块
-        let fallback_sample = "```mermaid\npie title 占比\n    \"A\" : 60\n    \"B\" : 40\n```\n";
-        let fallback_lines = render(fallback_sample, 80);
-        let fallback_text: String = fallback_lines
-            .iter()
-            .map(|l| {
-                l.to_spans()
-                    .iter()
-                    .map(|s| s.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(fallback_text.contains("pie title 占比"));
-    }
-}
+mod tests;
 

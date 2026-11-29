@@ -1,4 +1,5 @@
-//! 行内样式片段与按显示宽度折行（参考 LiteMiyu `markdown/inline.rs`）。
+//! 行内样式片段、原子图形占位与按显示宽度折行（参考 LiteMiyu `markdown/inline.rs`）。
+//! 支持在普通段落与表格单元格内无缝混排行内公式图像，折行时作为不可拆分原子宽度块处理。
 
 use ratatui::style::Style;
 use ratatui::text::Span;
@@ -6,12 +7,38 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::linebreak;
+use crate::term_image::ImageSource;
+
+/// 挂载在单个 `Piece` 上的原子行内图形载荷（如单行 `$E=mc^2$` 或表格公式单元格）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineGraphic {
+    pub kind_label: &'static str,
+    pub cols: u16,
+    pub rows: u16,
+    pub content_hash: u64,
+    pub source: ImageSource,
+}
+
+/// 折行完成后的单行内联图形放置引用（坐标相对当前 `Folded` 行起点）。
+#[derive(Debug, Clone)]
+pub struct InlinePlacementRef {
+    pub kind_label: &'static str,
+    pub col_start: u16,
+    pub cols: u16,
+    pub rows: u16,
+    pub content_hash: u64,
+    pub source: ImageSource,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Piece {
     pub text: String,
     pub style: Style,
     pub link: Option<String>,
+    /// 行内原子图形载荷（存在时折行绝不拆分，按 `cols` 预留透明空格占位）
+    pub graphic: Option<InlineGraphic>,
+    /// 原始 LaTeX 公式源码（用于表格纯公式单元格按最终列宽重新排版为 1~3 行高清图）
+    pub math_tex: Option<String>,
 }
 
 impl Piece {
@@ -20,6 +47,8 @@ impl Piece {
             text: text.into(),
             style,
             link: None,
+            graphic: None,
+            math_tex: None,
         }
     }
 
@@ -28,6 +57,35 @@ impl Piece {
             text: text.into(),
             style,
             link: Some(url.to_string()),
+            graphic: None,
+            math_tex: None,
+        }
+    }
+
+    /// 构造带原始 LaTeX 源码的行内文本公式片段（用于非原生图形终端降级或表格纯公式识别）。
+    pub fn math_text(text: impl Into<String>, style: Style, tex: String) -> Self {
+        Self {
+            text: text.into(),
+            style,
+            link: None,
+            graphic: None,
+            math_tex: Some(tex),
+        }
+    }
+
+    /// 构造占据固定 `graphic.cols` 列透明空格的行内原子图形片段。
+    pub fn with_graphic(
+        graphic: InlineGraphic,
+        link: Option<String>,
+        math_tex: Option<String>,
+    ) -> Self {
+        let placeholder = " ".repeat(usize::from(graphic.cols.max(1)));
+        Self {
+            text: placeholder,
+            style: Style::new(),
+            link,
+            graphic: Some(graphic),
+            math_tex,
         }
     }
 }
@@ -36,6 +94,7 @@ impl Piece {
 pub struct Folded {
     pub spans: Vec<Span<'static>>,
     pub links: Vec<(u16, u16, String)>,
+    pub graphics: Vec<InlinePlacementRef>,
     #[allow(dead_code)]
     pub joined: bool,
 }
@@ -47,6 +106,24 @@ impl Folded {
 
     fn push(&mut self, text: &str, piece: &Piece) {
         let start = u16::try_from(self.width()).unwrap_or(u16::MAX);
+        if let Some(g) = &piece.graphic {
+            let cols = g.cols.max(1);
+            let end = start.saturating_add(cols);
+            self.spans.push(Span::raw(" ".repeat(usize::from(cols))));
+            self.graphics.push(InlinePlacementRef {
+                kind_label: g.kind_label,
+                col_start: start,
+                cols,
+                rows: g.rows.max(1),
+                content_hash: g.content_hash,
+                source: g.source.clone(),
+            });
+            if let Some(url) = &piece.link {
+                self.links.push((start, end, url.clone()));
+            }
+            return;
+        }
+
         let end = start.saturating_add(u16::try_from(text.width()).unwrap_or(0));
         match self.spans.last_mut() {
             Some(last) if last.style == piece.style => last.content.to_mut().push_str(text),
@@ -65,6 +142,11 @@ pub fn fold(pieces: &[Piece], width: u16) -> Vec<Folded> {
     let mut out = Vec::new();
     let mut para: Vec<(&str, usize)> = Vec::new();
     for (index, piece) in pieces.iter().enumerate() {
+        // 原子行内图形作为一个整体单元格送入折行器，绝不被拆分成两半
+        if piece.graphic.is_some() {
+            para.push((piece.text.as_str(), index));
+            continue;
+        }
         for g in piece.text.graphemes(true) {
             if g == "\n" {
                 lay(&mut out, &para, pieces, width);

@@ -10,12 +10,16 @@ use unicode_width::UnicodeWidthStr;
 use crate::acp::ToolDiff;
 use crate::diff;
 use crate::linebreak;
-use crate::markdown::{self, MdLine};
+use crate::markdown::{self, MdRenderResult};
+use crate::term_image::{self, ImageProtocol};
 use crate::theme;
-use crate::transcript::{Entry, EntryKind, FoldSection, Transcript, format_duration, format_short};
+use crate::transcript::{
+    Entry, EntryKind, FoldSection, ThoughtDisplay, Transcript, format_duration, format_short,
+};
 
 mod fold;
 mod plan;
+mod read_group;
 mod read_preview;
 mod subagent;
 mod tool;
@@ -52,6 +56,7 @@ pub struct RenderRow {
 pub enum RowAction {
     None,
     Toggle,
+    ToggleReadGroup,
     Fold(FoldSection),
 }
 
@@ -60,6 +65,7 @@ struct CacheKey {
     entry_id: u64,
     width: u16,
     theme_revision: u64,
+    protocol: ImageProtocol,
 }
 
 #[derive(Hash, PartialEq, Eq)]
@@ -69,7 +75,7 @@ struct ThoughtCacheKey {
 }
 
 pub struct MdCache {
-    entries: HashMap<CacheKey, (usize, Vec<MdLine>)>,
+    entries: HashMap<CacheKey, (usize, MdRenderResult)>,
     thoughts: HashMap<ThoughtCacheKey, (usize, Vec<String>)>,
     diffs: HashMap<(u64, usize), (usize, usize, diff::ComputedDiff)>,
     read_files: HashMap<String, Option<Arc<Vec<String>>>>,
@@ -103,7 +109,10 @@ impl MdCache {
             .ok()
             .filter(|m| m.is_file() && m.len() <= 2 * 1024 * 1024)
             .and_then(|_| std::fs::read_to_string(path).ok())
-            .map(|content| Arc::new(content.lines().map(String::from).collect()));
+            .map(|content| {
+                let norm = crate::sanitize::normalize_line_endings(&content);
+                Arc::new(norm.lines().map(String::from).collect())
+            });
         self.read_files.insert(path.to_string(), loaded.clone());
         loaded
     }
@@ -117,11 +126,12 @@ impl MdCache {
     ///
     /// 返回:
     /// - 已渲染的 `MdLine` 切片
-    pub fn render(&mut self, entry_id: u64, text: &str, width: u16) -> &[MdLine] {
+    pub fn render(&mut self, entry_id: u64, text: &str, width: u16) -> &MdRenderResult {
         let key = CacheKey {
             entry_id,
             width,
             theme_revision: theme::revision(),
+            protocol: term_image::detect_protocol(),
         };
         if self.entries.len() > 512 && !self.entries.contains_key(&key) {
             self.entries.clear();
@@ -130,10 +140,10 @@ impl MdCache {
         let slot = self
             .entries
             .entry(key)
-            .or_insert_with(|| (usize::MAX, Vec::new()));
+            .or_insert_with(|| (usize::MAX, MdRenderResult::default()));
         if slot.0 != text_len {
             slot.0 = text_len;
-            slot.1 = markdown::render(text, width);
+            slot.1 = markdown::render_rich(text, width);
         }
         &slot.1
     }
@@ -161,8 +171,9 @@ impl MdCache {
             .entry(key)
             .or_insert_with(|| (usize::MAX, Vec::new()));
         if slot.0 != text_len {
+            let clean = crate::sanitize::sanitize_multiline(trimmed, 4);
             let mut wrapped = Vec::new();
-            for raw_line in trimmed.lines() {
+            for raw_line in clean.lines() {
                 let cells: Vec<&str> = raw_line.graphemes(true).collect();
                 for range in linebreak::lines(&cells, inner_w) {
                     wrapped.push(cells[range].concat());
@@ -217,6 +228,9 @@ pub struct BodyImageBlock {
     pub rows: u16,
     pub content_hash: u64,
     pub source: crate::term_image::ImageSource,
+    /// 为 `true` 时在原生图形叠绘前清空该行半块占位像素；行内/表格公式本身已用透明空格占位，置 `false` 保护同行文本与表格竖线
+    pub clear_halfblocks: bool,
+    pub placement_kind: crate::term_image::PlacementKind,
 }
 
 pub struct BuiltBody {
@@ -238,16 +252,83 @@ pub fn build_body(
     let mut entry_starts = HashMap::new();
     let mut inline_images = Vec::new();
 
-    for (idx, entry) in transcript.entries.iter().enumerate() {
+    let entries = &transcript.entries;
+    let mut idx = 0usize;
+    while idx < entries.len() {
         if idx > 0 {
             let need_gap = !matches!(
-                (&transcript.entries[idx - 1].kind, &entry.kind),
+                (&entries[idx - 1].kind, &entries[idx].kind),
                 (EntryKind::Tool { .. }, EntryKind::Tool { .. })
             );
             if need_gap {
-                rows.push(blank_row(entry.id));
+                rows.push(blank_row(entries[idx].id));
             }
         }
+
+        // 连续 2 条及以上纯文本读取归并为紧凑「探索 aa bb cc」；展开后原地展示逐条「读取 ...」
+        if read_group::is_groupable_read_entry(&entries[idx], subagents) {
+            let mut end = idx + 1;
+            while end < entries.len()
+                && read_group::is_groupable_read_entry(&entries[end], subagents)
+            {
+                end += 1;
+            }
+            if end - idx >= 2 {
+                let group = &entries[idx..end];
+                let group_id = group[0].id;
+                if !transcript.is_read_group_expanded(group_id) {
+                    let row_start = rows.len();
+                    for e in group {
+                        entry_starts.insert(e.id, row_start);
+                    }
+                    read_group::build_collapsed_read_group(group, width, tick, &mut rows);
+                    idx = end;
+                    continue;
+                }
+                read_group::build_expanded_read_group_header(group, width, tick, &mut rows);
+                for entry in group {
+                    entry_starts.insert(entry.id, rows.len());
+                    if let EntryKind::Tool {
+                        name,
+                        title,
+                        kind,
+                        status,
+                        raw_input,
+                        output,
+                        diffs,
+                        images,
+                        expanded,
+                        image_collapsed,
+                        ..
+                    } = &entry.kind
+                    {
+                        build_tool(
+                            entry.id,
+                            transcript,
+                            name,
+                            title,
+                            kind,
+                            status,
+                            raw_input.as_ref(),
+                            output,
+                            diffs,
+                            images,
+                            *expanded,
+                            *image_collapsed,
+                            width,
+                            tick,
+                            cache,
+                            &mut rows,
+                            &mut inline_images,
+                        );
+                    }
+                }
+                idx = end;
+                continue;
+            }
+        }
+
+        let entry = &entries[idx];
         entry_starts.insert(entry.id, rows.len());
         match &entry.kind {
             EntryKind::User { images } => {
@@ -256,13 +337,15 @@ pub fn build_body(
             EntryKind::Thought {
                 started,
                 elapsed,
-                expanded,
+                display,
             } => build_thought(
                 entry,
-                transcript.fold_reveal(entry.id, FoldSection::Thought).effective_limit(3),
+                transcript
+                    .fold_reveal(entry.id, FoldSection::Thought)
+                    .effective_limit(3),
                 *started,
                 *elapsed,
-                *expanded,
+                *display,
                 width,
                 tick,
                 cache,
@@ -304,13 +387,21 @@ pub fn build_body(
                 &mut inline_images,
             ),
             EntryKind::Assistant { done_line } => {
-                build_assistant(entry, done_line.as_deref(), width, cache, &mut rows)
+                build_assistant(
+                    entry,
+                    done_line.as_deref(),
+                    width,
+                    cache,
+                    &mut rows,
+                    &mut inline_images,
+                )
             }
             EntryKind::Plan { items, expanded } => {
                 plan::build_plan(entry.id, items, *expanded, width, busy, tick, &mut rows)
             }
             EntryKind::Notice { is_error } => build_notice(entry, *is_error, width, &mut rows),
         }
+        idx += 1;
     }
 
     BuiltBody {
@@ -354,7 +445,8 @@ fn build_user(
         .as_deref()
         .unwrap_or_else(|| entry.text.trim_matches('\n'));
 
-    for raw_line in display_text.split('\n') {
+    let clean_display = crate::sanitize::sanitize_multiline(display_text, 4);
+    for raw_line in clean_display.split('\n') {
         let cells: Vec<&str> = raw_line.graphemes(true).collect();
         for (wrap_idx, range) in linebreak::lines(&cells, inner_w).into_iter().enumerate() {
             let text = cells[range].concat();
@@ -399,13 +491,14 @@ fn build_user(
     });
 }
 
+/// 构建思考块渲染行：常态展示末尾 3 行，支持点击完全收起为单行或展开全部正文。
 #[allow(clippy::too_many_arguments)]
 fn build_thought(
     entry: &Entry,
     preview_limit: usize,
     started: std::time::Instant,
     elapsed: Option<std::time::Duration>,
-    expanded: bool,
+    display: ThoughtDisplay,
     width: u16,
     tick: usize,
     cache: &mut MdCache,
@@ -419,47 +512,80 @@ fn build_thought(
         "◇"
     };
     let word = if busy { "思考中" } else { "思考" };
-    let est_tokens = entry.text.trim().chars().count() as u64 / 3;
+    let trimmed = entry.text.trim();
+    let has_body = !trimmed.is_empty();
+    let is_collapsed = display == ThoughtDisplay::Collapsed;
+    let is_expanded = display == ThoughtDisplay::Expanded;
+    let est_tokens = trimmed.chars().count() as u64 / 3;
     let mut header = format!("{icon} {word} · {}", format_duration(dur));
     if est_tokens > 0 {
         header.push_str(&format!(" · {}", format_short(est_tokens)));
     }
-    let hint = if expanded || preview_limit > 3 { " ▾" } else { " ▸" };
+    let hint = if !has_body {
+        ""
+    } else if is_collapsed {
+        " ▸"
+    } else {
+        " ▾"
+    };
     let header_style = if busy { theme::accent() } else { theme::dim() };
+
+    // 1. 拼装单行标题；思考中且被手动完全收起时，在同行剩余列宽内保留最新一句暗色摘要
+    let hint_w = hint.width();
+    let max_header_w = usize::from(width).saturating_sub(hint_w).max(6);
+    let header_clipped = linebreak::clip(&header, u16::try_from(max_header_w).unwrap_or(u16::MAX));
+    let mut header_spans = vec![Span::styled(header_clipped.clone(), header_style)];
+    if is_collapsed && busy && has_body {
+        let used_w = header_clipped.width();
+        let preview_room = max_header_w.saturating_sub(used_w + 3);
+        if preview_room >= 8
+            && let Some(tail) = trimmed
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+        {
+            let clean_tail = linebreak::clip(tail, u16::try_from(preview_room).unwrap_or(u16::MAX));
+            if !clean_tail.is_empty() {
+                header_spans.push(Span::styled(" · ", theme::faint()));
+                header_spans.push(Span::styled(clean_tail, theme::thought()));
+            }
+        }
+    }
+    if !hint.is_empty() {
+        header_spans.push(Span::styled(hint, theme::faint()));
+    }
 
     out.push(RenderRow {
         entry_id: entry.id,
-        spans: vec![
-            Span::styled(linebreak::clip(&header, width.saturating_sub(3)), header_style),
-            Span::styled(hint, theme::faint()),
-        ],
+        spans: header_spans,
         links: Vec::new(),
         buttons: Vec::new(),
-        action: RowAction::Toggle,
+        action: if has_body { RowAction::Toggle } else { RowAction::None },
         copy_meta: RowCopyMeta::default(),
     });
 
-    let trimmed = entry.text.trim();
-    if trimmed.is_empty() {
+    // 2. 完全收起态或无正文时到此结束，严格只占 1 行
+    if is_collapsed || !has_body {
         return;
     }
 
+    // 3. 常态预览末尾 3 行（支持步进展开），展开态展示完整正文
     let inner_w = usize::from(width.saturating_sub(2)).max(1);
     let wrapped = cache.wrap_thought(entry.id, trimmed, inner_w);
-
-    let shown: &[String] = if expanded || wrapped.len() <= preview_limit {
+    let shown: &[String] = if is_expanded || wrapped.len() <= preview_limit {
         wrapped
     } else {
         &wrapped[wrapped.len() - preview_limit..]
     };
 
-    if !expanded && wrapped.len() > preview_limit {
+    if !is_expanded && wrapped.len() > preview_limit {
         if let Some(bar) = fold::action_bar(
             entry.id,
             fold::ActionBarOptions {
                 fold: Some((FoldSection::Thought, wrapped.len() - preview_limit)),
                 show_full_file: false,
-                show_collapse: false,
+                show_collapse: true,
             },
         ) {
             out.push(bar);
@@ -484,8 +610,8 @@ fn build_thought(
         });
     }
 
-    // 思考块处于展开状态且超过默认 3 行折叠预览时，在底部提供统一收起按钮
-    if (expanded || preview_limit > 3) && wrapped.len() > 3 {
+    // 展开态或已步进展开超过默认 3 行时，在底部提供收起按钮（点击直接缩回单行）
+    if is_expanded || preview_limit > 3 {
         out.push(fold::collapse_bar(entry.id));
     }
 }
@@ -496,9 +622,11 @@ fn build_assistant(
     width: u16,
     cache: &mut MdCache,
     out: &mut Vec<RenderRow>,
+    inline_images: &mut Vec<BodyImageBlock>,
 ) {
-    let md_lines = cache.render(entry.id, &entry.text, width);
-    for line in md_lines {
+    let base_row = out.len();
+    let md = cache.render(entry.id, &entry.text, width);
+    for line in &md.lines {
         let lead_w: u16 = line
             .lead
             .iter()
@@ -521,6 +649,19 @@ fn build_assistant(
                 decorative: line.decorative,
                 join_previous: line.folded.joined,
             },
+        });
+    }
+    for (idx, img) in md.images.iter().enumerate() {
+        inline_images.push(BodyImageBlock {
+            slot_key: format!("md:{}:{}:{idx}", entry.id, img.kind_label),
+            row_index: base_row.saturating_add(img.row_index),
+            col_offset: img.col_offset,
+            cols: img.cols,
+            rows: img.rows,
+            content_hash: img.content_hash,
+            source: img.source.clone(),
+            clear_halfblocks: img.clear_halfblocks,
+            placement_kind: img.placement_kind,
         });
     }
 
@@ -546,7 +687,8 @@ fn build_notice(entry: &Entry, is_error: bool, width: u16, out: &mut Vec<RenderR
     let style = if is_error { theme::error() } else { theme::dim() };
     let prefix = if is_error { "✕ " } else { "• " };
     let inner_w = usize::from(width.saturating_sub(2)).max(1);
-    for (i, raw) in entry.text.lines().enumerate() {
+    let clean = crate::sanitize::sanitize_multiline(&entry.text, 4);
+    for (i, raw) in clean.lines().enumerate() {
         let cells: Vec<&str> = raw.graphemes(true).collect();
         for (j, r) in linebreak::lines(&cells, inner_w).into_iter().enumerate() {
             let lead = if i == 0 && j == 0 { prefix } else { "  " };

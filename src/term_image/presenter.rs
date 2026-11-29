@@ -16,6 +16,8 @@ use super::{ImagePlacement, encode_placement_cached};
 struct ActivePlacement {
     rect: Rect,
     content_hash: u64,
+    crop_top_rows: u16,
+    total_rows: u16,
     graphic: Arc<EncodedGraphic>,
 }
 
@@ -71,6 +73,8 @@ impl TerminalImagePresenter {
                     cur.slot_key == *k
                         && cur.rect == prev.rect
                         && cur.content_hash == prev.content_hash
+                        && cur.crop_top_rows == prev.crop_top_rows
+                        && cur.total_rows == prev.total_rows
                 });
                 (!unchanged || !next_keys.contains(k.as_str())).then(|| k.clone())
             })
@@ -87,7 +91,10 @@ impl TerminalImagePresenter {
         // 2. 放置新增、位移或 iTerm2/Sixel 需要每帧补绘的图片（Kitty 未变放置跳过零重传）
         for p in placements {
             let already_active = self.active.get(&p.slot_key).is_some_and(|prev| {
-                prev.rect == p.rect && prev.content_hash == p.content_hash
+                prev.rect == p.rect
+                    && prev.content_hash == p.content_hash
+                    && prev.crop_top_rows == p.crop_top_rows
+                    && prev.total_rows == p.total_rows
             });
             if already_active && protocol == ImageProtocol::Kitty {
                 continue;
@@ -112,6 +119,8 @@ impl TerminalImagePresenter {
                 ActivePlacement {
                     rect: p.rect,
                     content_hash: p.content_hash,
+                    crop_top_rows: p.crop_top_rows,
+                    total_rows: p.total_rows,
                     graphic,
                 },
             );

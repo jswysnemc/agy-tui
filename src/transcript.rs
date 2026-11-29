@@ -10,7 +10,7 @@ use crate::acp::{PlanItem, ToolDiff, ToolImage, TurnUsage};
 
 mod fold;
 mod format;
-pub use fold::{FoldReveal, FoldSection};
+pub use fold::{FoldReveal, FoldSection, ThoughtDisplay};
 pub use format::{format_duration, format_short, short_id};
 use format::{format_latency, format_token_speed, generated_tokens};
 
@@ -42,7 +42,7 @@ pub enum EntryKind {
     Thought {
         started: Instant,
         elapsed: Option<Duration>,
-        expanded: bool,
+        display: ThoughtDisplay,
     },
     Tool {
         call_id: String,
@@ -92,6 +92,7 @@ pub struct Transcript {
     turn_stream_chunks: usize,
     fold_reveals: HashMap<(u64, FoldSection), FoldReveal>,
     full_file_reads: HashSet<u64>,
+    expanded_read_groups: HashSet<u64>,
     next_id: u64,
 }
 
@@ -113,6 +114,7 @@ impl Transcript {
             turn_stream_chunks: 0,
             fold_reveals: HashMap::new(),
             full_file_reads: HashSet::new(),
+            expanded_read_groups: HashSet::new(),
             next_id: 1,
         }
     }
@@ -131,6 +133,7 @@ impl Transcript {
         self.turn_stream_chunks = 0;
         self.fold_reveals.clear();
         self.full_file_reads.clear();
+        self.expanded_read_groups.clear();
     }
 
     /// 标记新回合开始，重置首字延迟与流式输出块计数。
@@ -215,7 +218,7 @@ impl Transcript {
             kind: EntryKind::Thought {
                 started: Instant::now(),
                 elapsed: None,
-                expanded: false,
+                display: ThoughtDisplay::Preview,
             },
         });
     }
@@ -518,7 +521,15 @@ impl Transcript {
         for e in &mut self.entries {
             if e.id == id {
                 match &mut e.kind {
-                    EntryKind::Thought { expanded, .. } | EntryKind::Plan { expanded, .. } => {
+                    EntryKind::Thought { display, .. } => {
+                        *display = if expand {
+                            ThoughtDisplay::Expanded
+                        } else {
+                            ThoughtDisplay::Collapsed
+                        };
+                        matched = true;
+                    }
+                    EntryKind::Plan { expanded, .. } => {
                         *expanded = expand;
                         matched = true;
                     }
@@ -576,15 +587,20 @@ impl Transcript {
     }
 
     pub fn toggle_entry(&mut self, id: u64) -> bool {
-        let partial_thought = self.fold_reveal(id, FoldSection::Thought).effective_limit(3) > 3;
         let mut collapsed = false;
         let mut matched = false;
         for e in &mut self.entries {
             if e.id == id {
                 match &mut e.kind {
-                    EntryKind::Thought { expanded, .. } => {
-                        *expanded = !*expanded && !partial_thought;
-                        collapsed = !*expanded;
+                    EntryKind::Thought { display, .. } => {
+                        // 常态 3 行预览或展开态点击即完全收起为单行；单行收起态点击恢复常态 3 行预览
+                        *display = match *display {
+                            ThoughtDisplay::Collapsed => ThoughtDisplay::Preview,
+                            ThoughtDisplay::Preview | ThoughtDisplay::Expanded => {
+                                ThoughtDisplay::Collapsed
+                            }
+                        };
+                        collapsed = *display == ThoughtDisplay::Collapsed;
                         matched = true;
                         break;
                     }
@@ -693,12 +709,32 @@ impl Transcript {
         })
     }
 
+    /// 判断以 `group_id` 为首条的连续读取探索组是否已展开为逐条 `读取 ...` 明细。
+    pub fn is_read_group_expanded(&self, group_id: u64) -> bool {
+        self.expanded_read_groups.contains(&group_id)
+    }
+
+    /// 切换指定连续读取探索组的展开/收起状态。
+    pub fn toggle_read_group(&mut self, group_id: u64) -> bool {
+        if !self.expanded_read_groups.remove(&group_id) {
+            self.expanded_read_groups.insert(group_id);
+        }
+        true
+    }
+
     pub fn toggle_all_details(&mut self, expand: bool) {
         self.fold_reveals.clear();
         self.full_file_reads.clear();
+        self.expanded_read_groups.clear();
         for e in &mut self.entries {
             match &mut e.kind {
-                EntryKind::Thought { expanded, .. } => *expanded = expand,
+                EntryKind::Thought { display, .. } => {
+                    *display = if expand {
+                        ThoughtDisplay::Expanded
+                    } else {
+                        ThoughtDisplay::Collapsed
+                    };
+                }
                 EntryKind::Tool {
                     expanded,
                     image_collapsed,
@@ -706,6 +742,9 @@ impl Transcript {
                 } => {
                     *expanded = expand;
                     *image_collapsed = !expand;
+                    if expand {
+                        self.expanded_read_groups.insert(e.id);
+                    }
                 }
                 EntryKind::User { images } => {
                     for img in images {

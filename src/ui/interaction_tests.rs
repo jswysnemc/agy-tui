@@ -45,18 +45,19 @@ fn numbered(count: usize) -> String {
         .join("\n")
 }
 
-/// 验证真实终端行内按钮热区、纯前景悬停高亮（无背景色）、左键步进展开与右键全部展开。
+/// 验证思考块常态保留 3 行预览、支持步进/全展且点击标题或「▴ 收起」可完全缩回 1 行。
 #[test]
 fn fold_marker_hover_left_right_and_reset() {
     use crate::ui::rows::InlineAction;
 
-    let (mut app, mut terminal) = screen(84, 50);
+    let (mut app, mut terminal) = screen(84, 58);
     app.transcript.append_thought(&numbered(48));
     let entry = app.transcript.entries[0].id;
     terminal.draw(|frame| app.render(frame)).unwrap();
     let row = marker(&app, entry, FoldSection::Thought).unwrap();
     let base_x = app.last_hits.body.x;
-    let initial = app.last_hits.total_body_rows;
+    // 常态：1 标题 + 1 折叠操作条 + 3 行预览 = 5 行
+    assert_eq!(app.last_hits.total_body_rows, 5);
     let bar_text = app
         .last_hits
         .screen_snapshot
@@ -64,7 +65,8 @@ fn fold_marker_hover_left_right_and_reset() {
     assert!(
         bar_text.contains("前面还有 45 行")
             && bar_text.contains("+20 行")
-            && bar_text.contains("展开全部"),
+            && bar_text.contains("展开全部")
+            && bar_text.contains("▴ 收起"),
         "unexpected thought action bar: {bar_text}"
     );
 
@@ -103,8 +105,8 @@ fn fold_marker_hover_left_right_and_reset() {
     mouse(&mut app, MouseEventKind::Down(MouseButton::Left), step_col, row);
     mouse(&mut app, MouseEventKind::Up(MouseButton::Left), step_col, row);
     terminal.draw(|frame| app.render(frame)).unwrap();
-    // 展开后底部会追加 1 行「▴ 收起」
-    assert_eq!(app.last_hits.total_body_rows, initial + 20 + 1);
+    // 展开后底部追加 1 行「▴ 收起」
+    assert_eq!(app.last_hits.total_body_rows, 5 + 20 + 1);
 
     let row2 = marker(&app, entry, FoldSection::Thought).unwrap();
     let step_btn2 = app.last_hits.inline_buttons[&row2]
@@ -129,7 +131,7 @@ fn fold_marker_hover_left_right_and_reset() {
         "small remainder must not show +20 button: {bar_last}"
     );
 
-    // 3. 右键整行依然兼容一键展开全部，收起后重置为初始行数
+    // 3. 右键整行一键展开全部，收起为 1 行后再次点击标题恢复常态 3 行预览（5 行），再点回 1 行
     assert!(!mouse(
         &mut app,
         MouseEventKind::Down(MouseButton::Right),
@@ -146,9 +148,22 @@ fn fold_marker_hover_left_right_and_reset() {
     assert!(marker(&app, entry, FoldSection::Thought).is_none());
     // 1 标题 + 48 正文 + 1 底部收起
     assert_eq!(app.last_hits.total_body_rows, 50);
+
     app.transcript.toggle_all_details(false);
     terminal.draw(|frame| app.render(frame)).unwrap();
-    assert_eq!(app.last_hits.total_body_rows, initial);
+    assert_eq!(app.last_hits.total_body_rows, 1);
+
+    let header_row = app.last_hits.body_rows[0].0;
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), base_x + 2, header_row);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), base_x + 2, header_row);
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    assert_eq!(app.last_hits.total_body_rows, 5);
+    assert!(marker(&app, entry, FoldSection::Thought).is_some());
+
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), base_x + 2, header_row);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), base_x + 2, header_row);
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    assert_eq!(app.last_hits.total_body_rows, 1);
 }
 
 /// 验证命令、输出、文件读取（24 行起）和不同文件的 Diff 各自保留独立展开上限与步长。

@@ -81,8 +81,10 @@ pub fn clip(text: &str, max_width: u16) -> String {
     if room == 0 {
         return String::new();
     }
+    let clean = crate::sanitize::sanitize_inline(text);
+    let text = clean.as_str();
     if text.width() <= room {
-        return text.to_string();
+        return clean;
     }
     if room == 1 {
         return "…".to_string();
@@ -98,32 +100,6 @@ pub fn clip(text: &str, max_width: u16) -> String {
         used += w;
     }
     out.push('…');
-    out
-}
-
-/// 展开制表符为空格，防止终端列宽计算错位。
-pub fn expand_tabs(text: &str, tab: usize) -> String {
-    if !text.contains('\t') {
-        return text.to_string();
-    }
-    let tab = tab.max(1);
-    let mut out = String::with_capacity(text.len());
-    let mut col = 0;
-    for ch in text.chars() {
-        if ch == '\n' {
-            out.push('\n');
-            col = 0;
-        } else if ch == '\t' {
-            let spaces = tab - (col % tab);
-            for _ in 0..spaces {
-                out.push(' ');
-            }
-            col += spaces;
-        } else {
-            out.push(ch);
-            col += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        }
-    }
     out
 }
 

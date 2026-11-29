@@ -6,8 +6,8 @@ use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::linebreak;
 use crate::markdown;
+use crate::sanitize;
 use crate::theme;
 use crate::transcript::FoldSection;
 
@@ -50,7 +50,8 @@ pub(super) fn clip_highlighted_shell(cmd: &str, max_width: usize) -> Vec<Span<'s
     if max_width == 0 {
         return Vec::new();
     }
-    let pieces = markdown::code::highlight_shell_line(cmd, None);
+    let clean = sanitize::sanitize_inline(cmd);
+    let pieces = markdown::code::highlight_shell_line(&clean, None);
     let total_w: usize = pieces.iter().map(|p| p.text.width()).sum();
     if total_w <= max_width {
         return pieces
@@ -91,12 +92,12 @@ pub(super) fn push_highlighted_command_lines(
     include_collapse: bool,
     out: &mut Vec<RenderRow>,
 ) {
-    let lang = markdown::code::detect_shell_language(cmd);
+    let clean_cmd = sanitize::sanitize_multiline(cmd, 4);
+    let lang = markdown::code::detect_shell_language(&clean_cmd);
     let body_w = inner_w.saturating_sub(2).max(4);
     let mut rendered_rows: Vec<Vec<Span<'static>>> = Vec::new();
-    for (line_idx, raw_line) in cmd.lines().enumerate() {
-        let expanded = linebreak::expand_tabs(raw_line, 4);
-        let pieces = markdown::code::highlight_shell_line(&expanded, Some(lang));
+    for (line_idx, raw_line) in clean_cmd.lines().enumerate() {
+        let pieces = markdown::code::highlight_shell_line(raw_line, Some(lang));
         let folded = markdown::inline::fold(&pieces, body_w as u16);
         for (wrap_idx, fl) in folded.into_iter().enumerate() {
             let mut spans = vec![Span::styled("│ ", theme::faint())];
@@ -146,10 +147,10 @@ pub(super) fn push_detail_lines(
     include_collapse: bool,
     out: &mut Vec<RenderRow>,
 ) {
+    let clean_text = sanitize::sanitize_multiline(text, 4);
     let mut rendered_rows: Vec<(Vec<Span<'static>>, Vec<(u16, u16, String)>)> = Vec::new();
-    for raw in text.lines() {
-        let expanded = linebreak::expand_tabs(raw, 4);
-        let pieces = style_detail_line(&expanded, style);
+    for raw in clean_text.lines() {
+        let pieces = style_detail_line(raw, style);
         let folded = markdown::inline::fold(&pieces, inner_w.max(4) as u16);
         for fl in folded {
             let mut spans = Vec::with_capacity(1 + fl.spans.len());

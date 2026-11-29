@@ -338,6 +338,8 @@ pub(super) fn push_tool_image_rows(
                 rows,
                 content_hash: item.source.cache_key(),
                 source: item.source.clone(),
+                clear_halfblocks: true,
+                placement_kind: crate::term_image::PlacementKind::ToolInline,
             });
 
             // 3. 完整展开态附带图片分辨率与打开提示；紧凑小图态附带「▾ 收起小图」与打开入口

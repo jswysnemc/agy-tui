@@ -2,6 +2,18 @@
 
 use super::Transcript;
 
+/// 思考块的展示形态：常态展示末尾 3 行，支持完全收起为单行或展开全文。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThoughtDisplay {
+    /// 完全收起为单行标题
+    Collapsed,
+    /// 常态预览：展示末尾 3 行（超出时上方提供步进展开与收起入口）
+    #[default]
+    Preview,
+    /// 展开全部思考正文
+    Expanded,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FoldSection {
     Thought,

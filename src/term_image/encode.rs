@@ -6,13 +6,14 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::Result;
 use base64::Engine;
-use image::{DynamicImage, ImageEncoder, Rgb, RgbImage};
+use image::{DynamicImage, ImageEncoder, Rgb, RgbImage, Rgba, RgbaImage};
 use ratatui::style::{Color, Style};
 use ratatui::text::Span;
 
 use super::probe::ImageProtocol;
 
 const KITTY_CHUNK_SIZE: usize = 4096;
+const MAX_INLINE_NATIVE_EDGE: u32 = 1600;
 const SIXEL_COLOR_STEPS: [u8; 6] = [0, 51, 102, 153, 204, 255];
 
 /// 删除当前终端全部 Kitty 图片放置（保留或清理图库，用于退出或切换外置编辑器）。
@@ -28,16 +29,7 @@ pub struct EncodedGraphic {
     pub cleanup: String,
 }
 
-/// 将 RGB 画布编码为指定原生图形协议载荷。
-///
-/// 参数:
-/// - `canvas`: 目标像素画布
-/// - `cols`: 声明占用的终端列数
-/// - `rows`: 声明占用的终端行数
-/// - `protocol`: 目标图形协议
-///
-/// 返回:
-/// - 编码后的 `EncodedGraphic`
+/// 将不透明 RGB 画布（如输入框 `6x3` 带边框缩略图）编码为指定原生图形协议载荷。
 pub fn encode_native_graphic(
     canvas: &RgbImage,
     cols: usize,
@@ -49,80 +41,192 @@ pub fn encode_native_graphic(
     match protocol {
         ImageProtocol::Kitty => {
             let png = encode_rgb_png(canvas)?;
-            let image_id = kitty_image_id(&png);
-            let placement_id = next_kitty_placement_id();
-            let transmission = kitty_transmission_payload(image_id, &png);
-            let payload = format!(
-                "\x1b_Ga=p,q=2,C=1,i={image_id},p={placement_id},c={cols},r={rows}\x1b\\"
-            );
-            let cleanup = format!("\x1b_Ga=d,d=i,q=2,i={image_id},p={placement_id}\x1b\\");
-            Ok(EncodedGraphic {
-                protocol,
-                image_id,
-                transmission: Some(transmission),
-                payload,
-                cleanup,
-            })
+            Ok(build_kitty_graphic(&png, cols, rows))
         }
         ImageProtocol::Iterm => {
             let png = encode_rgb_png(canvas)?;
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
-            let payload = format!(
-                "\x1b]1337;File=inline=1;width={cols};height={rows};preserveAspectRatio=1:{b64}\x07"
-            );
-            Ok(EncodedGraphic {
-                protocol,
-                image_id: 0,
-                transmission: None,
-                payload,
-                cleanup: String::new(),
-            })
+            Ok(build_iterm_graphic(&png, cols, rows))
         }
-        ImageProtocol::Sixel => {
-            let payload = encode_sixel_rgb(canvas);
-            Ok(EncodedGraphic {
-                protocol,
-                image_id: 0,
-                transmission: None,
-                payload,
-                cleanup: String::new(),
-            })
-        }
-        ImageProtocol::Halfblock => Ok(EncodedGraphic {
+        ImageProtocol::Sixel => Ok(EncodedGraphic {
             protocol,
             image_id: 0,
             transmission: None,
-            payload: String::new(),
+            payload: encode_sixel_rgb(canvas),
             cleanup: String::new(),
         }),
+        ImageProtocol::Halfblock => Ok(empty_graphic(protocol)),
     }
 }
 
-/// 将任意 `DynamicImage` 转为适合原生图形显示的整格 RGB 画布（透明区域混合至底色）。
+/// 将透明底 RGBA 画布编码为原生图形协议载荷（Kitty/iTerm2 完整保留 Alpha 透明背景；Sixel 按需混底）。
+///
+/// 参数:
+/// - `canvas`: 带透明通道的高清 RGBA 画布
+/// - `cols`: 声明占用的终端列数
+/// - `rows`: 声明占用的终端行数
+/// - `protocol`: 目标图形协议
+/// - `sixel_bg`: 仅 Sixel 协议无透明通道时使用的混底 RGB
+///
+/// 返回:
+/// - 编码后的 `EncodedGraphic`
+pub fn encode_native_rgba_graphic(
+    canvas: &RgbaImage,
+    cols: usize,
+    rows: usize,
+    protocol: ImageProtocol,
+    sixel_bg: [u8; 3],
+) -> Result<EncodedGraphic> {
+    let cols = cols.max(1);
+    let rows = rows.max(1);
+    match protocol {
+        ImageProtocol::Kitty => {
+            let png = encode_rgba_png(canvas)?;
+            Ok(build_kitty_graphic(&png, cols, rows))
+        }
+        ImageProtocol::Iterm => {
+            let png = encode_rgba_png(canvas)?;
+            Ok(build_iterm_graphic(&png, cols, rows))
+        }
+        ImageProtocol::Sixel => {
+            let flat = flatten_rgba_to_rgb(canvas, sixel_bg);
+            Ok(EncodedGraphic {
+                protocol,
+                image_id: 0,
+                transmission: None,
+                payload: encode_sixel_rgb(&flat),
+                cleanup: String::new(),
+            })
+        }
+        ImageProtocol::Halfblock => Ok(empty_graphic(protocol)),
+    }
+}
+
+fn build_kitty_graphic(png: &[u8], cols: usize, rows: usize) -> EncodedGraphic {
+    let image_id = kitty_image_id(png);
+    let placement_id = next_kitty_placement_id();
+    let transmission = kitty_transmission_payload(image_id, png);
+    let payload =
+        format!("\x1b_Ga=p,q=2,C=1,i={image_id},p={placement_id},c={cols},r={rows}\x1b\\");
+    let cleanup = format!("\x1b_Ga=d,d=i,q=2,i={image_id},p={placement_id}\x1b\\");
+    EncodedGraphic {
+        protocol: ImageProtocol::Kitty,
+        image_id,
+        transmission: Some(transmission),
+        payload,
+        cleanup,
+    }
+}
+
+fn build_iterm_graphic(png: &[u8], cols: usize, rows: usize) -> EncodedGraphic {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(png);
+    let payload = format!(
+        "\x1b]1337;File=inline=1;width={cols};height={rows};preserveAspectRatio=1:{b64}\x07"
+    );
+    EncodedGraphic {
+        protocol: ImageProtocol::Iterm,
+        image_id: 0,
+        transmission: None,
+        payload,
+        cleanup: String::new(),
+    }
+}
+
+fn empty_graphic(protocol: ImageProtocol) -> EncodedGraphic {
+    EncodedGraphic {
+        protocol,
+        image_id: 0,
+        transmission: None,
+        payload: String::new(),
+        cleanup: String::new(),
+    }
+}
+
+/// 将任意 `DynamicImage` 转为保留原生高分辨率与透明背景的整格 RGBA 画布（避免 HiDPI 下压糊并去掉实色底框）。
 ///
 /// 参数:
 /// - `img`: 已解码图片
 /// - `cols`: 目标终端列数
 /// - `rows`: 目标终端行数
 /// - `cell_px`: 终端单元格像素 `(pw, ph)`
-/// - `bg_rgb`: 透明混合底色
+/// - `center_x`: 为 `true` 时水平居中（适合行内与表格公式），否则水平左对齐
 ///
 /// 返回:
-/// - 与 `(cols * pw, rows * ph)` 精确对齐的 `RgbImage`
-pub fn rasterize_inline_rgb(
+/// - 宽高比与 `(cols * pw, rows * ph)` 严格一致的透明底高清 `RgbaImage`
+pub fn rasterize_inline_rgba(
     img: &DynamicImage,
     cols: usize,
     rows: usize,
     cell_px: (usize, usize),
-    bg_rgb: [u8; 3],
-) -> RgbImage {
-    let target_w = (cols.saturating_mul(cell_px.0)).clamp(8, 1280) as u32;
-    let target_h = (rows.saturating_mul(cell_px.1)).clamp(8, 960) as u32;
-    let fitted = img.thumbnail(target_w, target_h).to_rgba8();
-    let mut canvas = RgbImage::from_pixel(target_w, target_h, Rgb(bg_rgb));
-    let left = (target_w.saturating_sub(fitted.width())) / 2;
-    let top = (target_h.saturating_sub(fitted.height())) / 2;
+    center_x: bool,
+) -> RgbaImage {
+    let grid_w = (cols.saturating_mul(cell_px.0)).max(1) as f64;
+    let grid_h = (rows.saturating_mul(cell_px.1)).max(1) as f64;
+    let src_w = img.width().max(1) as f64;
+    let src_h = img.height().max(1) as f64;
+
+    // 1. 保持原图原生像素清晰度（不强行降采样到 8×16 逻辑像素），仅在超出上限时按 Lanczos3 收缩
+    let max_edge = f64::from(MAX_INLINE_NATIVE_EDGE);
+    let desired_scale = (src_w / grid_w).max(src_h / grid_h).max(1.0);
+    let max_scale = (max_edge / grid_w).min(max_edge / grid_h);
+    let scale = desired_scale.min(max_scale).max(1.0);
+    let canvas_w = (grid_w * scale).round().clamp(8.0, max_edge) as u32;
+    let canvas_h = (grid_h * scale).round().clamp(8.0, max_edge) as u32;
+
+    let fitted = if img.width() > canvas_w || img.height() > canvas_h {
+        img.resize(canvas_w, canvas_h, image::imageops::FilterType::Lanczos3)
+            .to_rgba8()
+    } else {
+        img.to_rgba8()
+    };
+
+    // 2. 贴到全透明画布（块级图左对齐贴合正文，行内/表格公式水平居中更协调）
+    let mut canvas = RgbaImage::from_pixel(canvas_w, canvas_h, Rgba([0, 0, 0, 0]));
+    let left = if center_x {
+        (canvas_w.saturating_sub(fitted.width())) / 2
+    } else {
+        0
+    };
+    let top = (canvas_h.saturating_sub(fitted.height())) / 2;
     for (x, y, px) in fitted.enumerate_pixels() {
+        if left + x < canvas_w && top + y < canvas_h {
+            canvas.put_pixel(left + x, top + y, *px);
+        }
+    }
+    canvas
+}
+
+/// 按可见行切片垂直裁切高清透明 RGBA 画布，供图片滚动超出视口上/下边缘时保持高清不回退半块。
+///
+/// 参数:
+/// - `canvas`: 完整整图的高清 RGBA 画布（对应 `total_rows` 行）
+/// - `crop_top_rows`: 顶部滚出视口的行数
+/// - `visible_rows`: 当前落入视口内的可见行数
+/// - `total_rows`: 图片原始总行数
+///
+/// 返回:
+/// - 仅包含可见行区域的透明底 RGBA 切片画布
+pub fn crop_rgba_rows(
+    canvas: &RgbaImage,
+    crop_top_rows: u16,
+    visible_rows: u16,
+    total_rows: u16,
+) -> RgbaImage {
+    let total = u64::from(total_rows.max(1));
+    let top = u64::from(crop_top_rows).min(total.saturating_sub(1));
+    let vis = u64::from(visible_rows.max(1)).min(total.saturating_sub(top));
+    if top == 0 && vis == total {
+        return canvas.clone();
+    }
+    let h = u64::from(canvas.height().max(1));
+    let y0 = ((top * h) / total).min(h.saturating_sub(1)) as u32;
+    let y1 = (((top + vis) * h).div_ceil(total)).clamp(u64::from(y0) + 1, h) as u32;
+    let slice_h = (y1 - y0).max(1);
+    image::imageops::crop_imm(canvas, 0, y0, canvas.width(), slice_h).to_image()
+}
+
+fn flatten_rgba_to_rgb(rgba: &RgbaImage, bg_rgb: [u8; 3]) -> RgbImage {
+    let mut canvas = RgbImage::from_pixel(rgba.width(), rgba.height(), Rgb(bg_rgb));
+    for (x, y, px) in rgba.enumerate_pixels() {
         let a = u32::from(px[3]);
         let inv = 255 - a;
         let blended = [
@@ -130,9 +234,7 @@ pub fn rasterize_inline_rgb(
             ((u32::from(px[1]) * a + u32::from(bg_rgb[1]) * inv + 127) / 255) as u8,
             ((u32::from(px[2]) * a + u32::from(bg_rgb[2]) * inv + 127) / 255) as u8,
         ];
-        if left + x < target_w && top + y < target_h {
-            canvas.put_pixel(left + x, top + y, Rgb(blended));
-        }
+        canvas.put_pixel(x, y, Rgb(blended));
     }
     canvas
 }
@@ -163,17 +265,20 @@ pub fn encode_halfblock_rows(
             image::imageops::FilterType::Triangle,
         )
         .to_rgba8();
-    let blend = |px: &image::Rgba<u8>| -> Color {
+    let blend = |px: &image::Rgba<u8>| -> Option<Color> {
         let a = u32::from(px[3]);
+        if a < 16 {
+            return None;
+        }
         if a >= 250 {
-            return Color::Rgb(px[0], px[1], px[2]);
+            return Some(Color::Rgb(px[0], px[1], px[2]));
         }
         let inv = 255 - a;
-        Color::Rgb(
+        Some(Color::Rgb(
             ((u32::from(px[0]) * a + u32::from(bg_rgb[0]) * inv + 127) / 255) as u8,
             ((u32::from(px[1]) * a + u32::from(bg_rgb[1]) * inv + 127) / 255) as u8,
             ((u32::from(px[2]) * a + u32::from(bg_rgb[2]) * inv + 127) / 255) as u8,
-        )
+        ))
     };
 
     let mut out = Vec::with_capacity(rows);
@@ -182,9 +287,14 @@ pub fn encode_halfblock_rows(
         let y_bot = y_top + 1;
         let mut spans = Vec::with_capacity(cols);
         for x in 0..cols as u32 {
-            let fg = blend(resized.get_pixel(x, y_top));
-            let bg = blend(resized.get_pixel(x, y_bot));
-            spans.push(Span::styled("▀", Style::new().fg(fg).bg(bg)));
+            let top = blend(resized.get_pixel(x, y_top));
+            let bot = blend(resized.get_pixel(x, y_bot));
+            match (top, bot) {
+                (None, None) => spans.push(Span::raw(" ")),
+                (Some(fg), None) => spans.push(Span::styled("▀", Style::new().fg(fg))),
+                (None, Some(fg)) => spans.push(Span::styled("▄", Style::new().fg(fg))),
+                (Some(fg), Some(bg)) => spans.push(Span::styled("▀", Style::new().fg(fg).bg(bg))),
+            }
         }
         out.push(spans);
     }
@@ -198,6 +308,17 @@ fn encode_rgb_png(canvas: &RgbImage) -> Result<Vec<u8>> {
         canvas.width(),
         canvas.height(),
         image::ExtendedColorType::Rgb8,
+    )?;
+    Ok(png)
+}
+
+fn encode_rgba_png(canvas: &RgbaImage) -> Result<Vec<u8>> {
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png).write_image(
+        canvas.as_raw(),
+        canvas.width(),
+        canvas.height(),
+        image::ExtendedColorType::Rgba8,
     )?;
     Ok(png)
 }

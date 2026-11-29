@@ -107,7 +107,8 @@ pub(super) fn build_plan(
         let status = todo::parse_status(&item.status);
         let animate = busy && status == TodoStatus::InProgress;
         let (sym, sym_style, text_style) = todo::status_visual(status, animate, tick);
-        let cells: Vec<&str> = item.content.graphemes(true).collect();
+        let clean_content = crate::sanitize::sanitize_inline(&item.content);
+        let cells: Vec<&str> = clean_content.graphemes(true).collect();
         let wrapped = linebreak::lines(&cells, inner_w);
         for (wrap_idx, range) in wrapped.into_iter().enumerate() {
             let seg = cells[range].concat();

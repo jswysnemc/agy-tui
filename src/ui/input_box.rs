@@ -193,6 +193,8 @@ pub(super) fn draw_input_box(
                         content_hash: source.cache_key(),
                         source,
                         kind: PlacementKind::ComposerTile,
+                        crop_top_rows: 0,
+                        total_rows: tile_rect.height,
                     });
                 } else {
                     draw_fallback_tile_box(frame, tile_rect);

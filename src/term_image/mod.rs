@@ -26,11 +26,12 @@ pub use probe::{ImageProtocol, detect_protocol};
 const PREVIEW_CACHE_MAX: usize = 48;
 const GRAPHIC_CACHE_MAX: usize = 48;
 
-/// 图片放置种类（区分输入框 `6x3` 带边框缩略图与工具条内联预览图）。
+/// 图片放置种类（区分输入框 `6x3` 带边框缩略图、正文/工具块级图与行内/表格居中透明图）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlacementKind {
     ComposerTile,
     ToolInline,
+    InlineGraphic,
 }
 
 /// 单帧待叠绘的高清图片放置描述（由 UI 层收集，由 `TerminalImagePresenter` 统一提交）。
@@ -41,6 +42,10 @@ pub struct ImagePlacement {
     pub source: ImageSource,
     pub kind: PlacementKind,
     pub content_hash: u64,
+    /// 顶部滚出视口的裁切行数（完整可见时为 0）
+    pub crop_top_rows: u16,
+    /// 图片原始占用的总行数（完整可见时等于 `rect.height`）
+    pub total_rows: u16,
 }
 
 /// 缓存后的工具条图片预览元数据与真彩半块行。
@@ -178,6 +183,8 @@ pub fn encode_placement_cached(
     placement.kind.hash(&mut h);
     placement.rect.width.hash(&mut h);
     placement.rect.height.hash(&mut h);
+    placement.crop_top_rows.hash(&mut h);
+    placement.total_rows.hash(&mut h);
     protocol.hash(&mut h);
     cell_px.hash(&mut h);
     bg.hash(&mut h);
@@ -193,14 +200,33 @@ pub fn encode_placement_cached(
 
     let built = decode::decode_image(&placement.source).ok().and_then(|img| {
         let cols = usize::from(placement.rect.width.max(1));
-        let rows = usize::from(placement.rect.height.max(1));
-        let canvas = match placement.kind {
-            PlacementKind::ComposerTile => decode::compose_composer_tile(&img, cell_px, bg, border),
-            PlacementKind::ToolInline => encode::rasterize_inline_rgb(&img, cols, rows, cell_px, bg),
+        let vis_rows_u16 = placement.rect.height.max(1);
+        let vis_rows = usize::from(vis_rows_u16);
+        let total_rows_u16 = placement.total_rows.max(vis_rows_u16);
+        let total_rows = usize::from(total_rows_u16);
+        let encoded = match placement.kind {
+            PlacementKind::ComposerTile => {
+                let canvas = decode::compose_composer_tile(&img, cell_px, bg, border);
+                encode::encode_native_graphic(&canvas, cols, vis_rows, protocol)
+            }
+            PlacementKind::ToolInline | PlacementKind::InlineGraphic => {
+                let center_x = placement.kind == PlacementKind::InlineGraphic;
+                let full_canvas =
+                    encode::rasterize_inline_rgba(&img, cols, total_rows, cell_px, center_x);
+                let final_canvas = if placement.crop_top_rows > 0 || vis_rows_u16 < total_rows_u16 {
+                    encode::crop_rgba_rows(
+                        &full_canvas,
+                        placement.crop_top_rows,
+                        vis_rows_u16,
+                        total_rows_u16,
+                    )
+                } else {
+                    full_canvas
+                };
+                encode::encode_native_rgba_graphic(&final_canvas, cols, vis_rows, protocol, bg)
+            }
         };
-        encode::encode_native_graphic(&canvas, cols, rows, protocol)
-            .ok()
-            .map(Arc::new)
+        encoded.ok().map(Arc::new)
     });
 
     if let Ok(mut guard) = lock.lock() {
@@ -302,6 +328,8 @@ mod tests {
             source: src,
             kind: PlacementKind::ComposerTile,
             content_hash: 42,
+            crop_top_rows: 0,
+            total_rows: 3,
         };
         let kitty = encode_placement_cached(&placement, ImageProtocol::Kitty).unwrap();
         assert!(kitty.transmission.as_deref().unwrap().starts_with("\x1b_Ga=t,t=d,f=100,q=2,i="));
@@ -331,6 +359,8 @@ mod tests {
             content_hash: src.cache_key(),
             source: src,
             kind: PlacementKind::ComposerTile,
+            crop_top_rows: 0,
+            total_rows: 3,
         };
 
         let mut frame1 = Vec::new();

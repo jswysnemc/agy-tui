@@ -61,10 +61,10 @@ struct IntralinePair {
 
 /// 基于旧文本与新文本计算带 3 行上下文分组的 Unified Diff。
 pub fn compute(old_text: &str, new_text: &str) -> ComputedDiff {
-    // 统一去除 \r 避免 Windows CRLF 造成整文件假 diff
-    let old_norm = old_text.replace("\r\n", "\n");
-    let new_norm = new_text.replace("\r\n", "\n");
-    let diff = TextDiff::from_lines(&old_norm, &new_norm);
+    // 统一规范 \r\n / \r\r\n / \r，避免跨平台换行造成假 diff 或控制符漏入终端
+    let old_norm = crate::sanitize::normalize_line_endings(old_text);
+    let new_norm = crate::sanitize::normalize_line_endings(new_text);
+    let diff = TextDiff::from_lines(old_norm.as_ref(), new_norm.as_ref());
 
     let mut added = 0usize;
     let mut removed = 0usize;
@@ -170,7 +170,7 @@ pub fn render_lines_with_cap(
             DiffRowKind::HunkSep => String::new(),
             DiffRowKind::Context { text, .. }
             | DiffRowKind::Removed { text, .. }
-            | DiffRowKind::Added { text, .. } => linebreak::expand_tabs(text, 4),
+            | DiffRowKind::Added { text, .. } => crate::sanitize::sanitize_code_line(text, 4),
         })
         .collect();
     let emphases = compute_block_emphases(&diff.rows, &expanded_texts);

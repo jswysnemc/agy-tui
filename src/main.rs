@@ -16,6 +16,8 @@ mod linebreak;
 mod markdown;
 mod paste;
 mod paths;
+mod rich_media;
+mod sanitize;
 mod subagent;
 mod term_image;
 mod theme;

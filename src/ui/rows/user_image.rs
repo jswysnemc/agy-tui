@@ -240,6 +240,8 @@ pub(super) fn push_user_image_controls_and_previews(
             rows,
             content_hash: source.cache_key(),
             source: source.clone(),
+            clear_halfblocks: true,
+            placement_kind: crate::term_image::PlacementKind::ToolInline,
         });
         return;
     }
@@ -333,6 +335,8 @@ pub(super) fn push_user_image_controls_and_previews(
                 rows: h,
                 content_hash: source.cache_key(),
                 source: source.clone(),
+                clear_halfblocks: true,
+                placement_kind: crate::term_image::PlacementKind::ToolInline,
             });
             cur_col = cur_col.saturating_add(w);
         }

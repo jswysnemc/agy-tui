@@ -501,6 +501,7 @@ fn append_extra_edges(
         rows.push(Folded {
             spans: vec![ratatui::text::Span::styled(clipped, theme::dim())],
             links: Vec::new(),
+            graphics: Vec::new(),
             joined: false,
         });
     }
