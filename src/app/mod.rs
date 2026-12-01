@@ -29,7 +29,7 @@ use crate::paste::WindowsPasteState;
 use crate::theme::{self, ThemePreset};
 use crate::transcript::Transcript;
 use crate::ui::overlay::PickerState;
-use crate::ui::rows::MdCache;
+use crate::ui::rows::{MdCache, ToolLabelStyle};
 use crate::ui::{FrameHits, HoverTarget, TextSelection, ViewState};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,6 +42,8 @@ pub struct UserPrefs {
     pub show_sidebar: bool,
     #[serde(default)]
     pub queued_mode: QueuedMode,
+    #[serde(default)]
+    pub tool_labels: ToolLabelStyle,
 }
 
 fn default_theme_id() -> String {
@@ -59,6 +61,7 @@ impl Default for UserPrefs {
             paint_bg: true,
             show_sidebar: true,
             queued_mode: QueuedMode::default(),
+            tool_labels: ToolLabelStyle::default(),
         }
     }
 }
@@ -89,6 +92,9 @@ impl UserPrefs {
     }
 
     pub fn save(&self) {
+        if cfg!(test) {
+            return;
+        }
         if let Some(p) = crate::paths::prefs_path() {
             if let Some(parent) = p.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -110,6 +116,7 @@ const LOCAL_COMMANDS: &[(&str, &str)] = &[
     ("clear", "清空并开启新会话"),
     ("image", "粘贴剪贴板图片或附加本地图片路径 (/image [路径])"),
     ("theme", "切换配色主题（支持 /theme reload | export [名] | dir）"),
+    ("tools", "切换工具描述风格 (zh 中文 / en 语义英文如 Ran·Read·Edited)"),
     ("bg", "切换铺底色 / 透明继承终端背景"),
     ("sidebar", "显示 / 隐藏右侧边栏 (Ctrl+B)"),
     ("todo", "展开 / 收起任务清单 (Ctrl+T)"),
@@ -155,6 +162,7 @@ pub struct App {
     pub scroll: usize,
     pub auto_follow: bool,
     pub show_sidebar: bool,
+    pub tool_labels: ToolLabelStyle,
     pub mouse_capture: bool,
     pub mouse_toggle_pending: Option<bool>,
     pub external_editor_pending: bool,
@@ -228,6 +236,7 @@ impl App {
             scroll: 0,
             auto_follow: true,
             show_sidebar,
+            tool_labels: ToolLabelStyle::default(),
             mouse_capture: true,
             mouse_toggle_pending: None,
             external_editor_pending: false,
@@ -650,6 +659,7 @@ impl App {
             auto_follow: self.auto_follow,
             show_sidebar: self.show_sidebar,
             todo_bar_expanded: self.todo_bar_expanded,
+            tool_labels: self.tool_labels,
             tick: self.tick,
             started_at: self.started_at,
             toast,
@@ -688,6 +698,7 @@ impl App {
             paint_bg: theme::paint_bg(),
             show_sidebar: self.show_sidebar,
             queued_mode: self.queued_mode,
+            tool_labels: self.tool_labels,
         };
         prefs.save();
     }

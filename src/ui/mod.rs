@@ -54,7 +54,10 @@ pub fn input_text_width(box_w: u16) -> u16 {
 }
 
 use overlay::PickerState;
-use rows::{InlineAction, InlineButton, MdCache, RenderRow, RowCopyMeta, build_body, row_to_line};
+use rows::{
+    InlineAction, InlineButton, MdCache, RenderRow, RowCopyMeta, ToolLabelStyle, build_body,
+    row_to_line,
+};
 use input_box::{
     InputBoxLayout, InputBoxStatus, draw_input_box, draw_pulse_line, draw_scrollbar,
     image_strip_height,
@@ -181,6 +184,7 @@ pub struct ViewState<'a> {
     pub auto_follow: bool,
     pub show_sidebar: bool,
     pub todo_bar_expanded: bool,
+    pub tool_labels: ToolLabelStyle,
     pub tick: usize,
     pub started_at: Instant,
     pub toast: Option<(&'a str, bool)>,
@@ -310,6 +314,7 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
         text_room,
         view.busy,
         view.tick,
+        view.tool_labels,
         cache,
     );
     let total_rows = built.rows.len();

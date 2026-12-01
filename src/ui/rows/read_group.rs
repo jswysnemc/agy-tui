@@ -10,7 +10,7 @@ use crate::transcript::{Entry, EntryKind};
 
 use super::read_preview::{extract_read_path, file_basename, is_read_tool_call};
 use super::tool_image::resolve_tool_images;
-use super::{RenderRow, RowAction, RowCopyMeta, SPINNER};
+use super::{RenderRow, RowAction, RowCopyMeta, SPINNER, ToolLabelStyle};
 
 /// 判断单条时间线记录是否可并入连续读取「探索」分组。
 ///
@@ -53,8 +53,11 @@ pub(super) fn is_groupable_read_entry(
     resolve_tool_images(images, read_path.as_deref(), output, raw_input.as_ref()).is_empty()
 }
 
-/// 聚合连续读取组的状态图标与样式（任意执行中展示转圈，任意失败标红，其余已完成打勾）。
-fn aggregate_status(entries: &[Entry], tick: usize) -> (&'static str, ratatui::style::Style, bool) {
+/// 聚合连续读取组的状态图标、样式与运行态标志（任意执行中展示转圈，任意失败标红，其余已完成打勾）。
+fn aggregate_status(
+    entries: &[Entry],
+    tick: usize,
+) -> (&'static str, ratatui::style::Style, bool, bool) {
     let mut any_running = false;
     let mut any_failed = false;
     let mut any_pending = false;
@@ -69,13 +72,13 @@ fn aggregate_status(entries: &[Entry], tick: usize) -> (&'static str, ratatui::s
         }
     }
     if any_running {
-        (SPINNER[tick % SPINNER.len()], theme::accent(), false)
+        (SPINNER[tick % SPINNER.len()], theme::accent(), false, true)
     } else if any_failed {
-        ("✕", theme::error(), true)
+        ("✕", theme::error(), true, false)
     } else if any_pending {
-        ("◈", theme::warn(), false)
+        ("◈", theme::warn(), false, true)
     } else {
-        ("✓", theme::good(), false)
+        ("✓", theme::good(), false, false)
     }
 }
 
@@ -105,23 +108,25 @@ fn read_entry_label(entry: &Entry) -> String {
         })
 }
 
-/// 将连续读取组渲染为收起态单行摘要：`✓ 探索 aa bb cc ▸`。
+/// 将连续读取组渲染为收起态单行摘要：`✓ 探索 aa bb cc ▸` 或 `✓ Explored aa bb cc ▸`。
 ///
 /// 参数:
 /// - `entries`: 连续可归并的读取条目切片（长度 >= 2）
 /// - `width`: 正文可用列宽
 /// - `tick`: 动效帧计数
+/// - `tool_labels`: 当前工具标签语言风格
 /// - `out`: 正文渲染行向量
 pub(super) fn build_collapsed_read_group(
     entries: &[Entry],
     width: u16,
     tick: usize,
+    tool_labels: ToolLabelStyle,
     out: &mut Vec<RenderRow>,
 ) {
     let Some(first) = entries.first() else {
         return;
     };
-    let (icon, icon_style, has_err) = aggregate_status(entries, tick);
+    let (icon, icon_style, has_err, any_running) = aggregate_status(entries, tick);
     let text_style = if has_err { theme::error() } else { theme::dim() };
 
     // 1. 收集展示文件名（保持首次出现顺序去重，避免分段读同一文件时刷屏重复文件名）
@@ -134,13 +139,13 @@ pub(super) fn build_collapsed_read_group(
     }
     let total_reads = entries.len();
     let count_suffix = if names.len() < total_reads {
-        format!(" · {total_reads} 次")
+        tool_labels.read_group_count_suffix(total_reads)
     } else {
         String::new()
     };
 
-    // 2. 在可用宽度内尽量按完整文件名拼装「探索 aa bb cc」，超出时优雅截断为 `… (+N)`
-    let prefix = "探索 ";
+    // 2. 在可用宽度内尽量按完整文件名拼装分组摘要，超出时优雅截断为 `… (+N)`
+    let prefix = tool_labels.read_group_prefix(any_running);
     let fold_mark = " ▸";
     let fixed_w = 2 + prefix.width() + count_suffix.width() + fold_mark.width();
     let names_budget = usize::from(width).saturating_sub(fixed_w).max(6);
@@ -202,25 +207,27 @@ pub(super) fn build_collapsed_read_group(
     });
 }
 
-/// 为已展开的连续读取组输出顶部折叠控制行：`✓ 探索 · N 次读取 ▾`（再次点击整组收起）。
+/// 为已展开的连续读取组输出顶部折叠控制行：`✓ 探索 · N 次读取 ▾` 或 `✓ Explored · N reads ▾`（再次点击整组收起）。
 ///
 /// 参数:
 /// - `entries`: 连续读取条目切片
 /// - `width`: 正文可用列宽
 /// - `tick`: 动效帧计数
+/// - `tool_labels`: 当前工具标签语言风格
 /// - `out`: 正文渲染行向量
 pub(super) fn build_expanded_read_group_header(
     entries: &[Entry],
     width: u16,
     tick: usize,
+    tool_labels: ToolLabelStyle,
     out: &mut Vec<RenderRow>,
 ) {
     let Some(first) = entries.first() else {
         return;
     };
-    let (icon, icon_style, has_err) = aggregate_status(entries, tick);
+    let (icon, icon_style, has_err, any_running) = aggregate_status(entries, tick);
     let text_style = if has_err { theme::error() } else { theme::dim() };
-    let label = format!("探索 · {} 次读取", entries.len());
+    let label = tool_labels.read_group_expanded_header(entries.len(), any_running);
     let clipped = linebreak::clip(&label, width.saturating_sub(4).max(6));
     out.push(RenderRow {
         entry_id: first.id,

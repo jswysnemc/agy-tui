@@ -54,6 +54,7 @@ pub enum PickerKind {
     Effort,
     Mode,
     Queue,
+    ToolLabels,
     Resume,
     Theme,
     Status,
@@ -242,10 +243,10 @@ pub fn draw_picker(
         return hits;
     }
 
-    // 搜索栏（Help / Status / Queue 不需要搜索栏）
+    // 搜索栏（Help / Status / Queue / ToolLabels 不需要搜索栏）
     let no_search = matches!(
         picker.kind,
-        PickerKind::Help | PickerKind::Status | PickerKind::Queue
+        PickerKind::Help | PickerKind::Status | PickerKind::Queue | PickerKind::ToolLabels
     );
     let list_area = if !no_search {
         let search_line = if picker.query.is_empty() {

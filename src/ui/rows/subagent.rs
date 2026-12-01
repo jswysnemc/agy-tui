@@ -2,7 +2,7 @@
 
 use ratatui::text::Span;
 
-use super::{fold, RenderRow, RowAction, RowCopyMeta};
+use super::{fold, RenderRow, RowAction, RowCopyMeta, ToolLabelStyle};
 use crate::subagent::{Agent, Phase};
 use crate::{linebreak, theme};
 
@@ -12,13 +12,15 @@ pub(super) fn append(
     agents: &[Agent],
     expanded: bool,
     width: u16,
+    tool_labels: ToolLabelStyle,
     rows: &mut Vec<RenderRow>,
 ) {
     let mut rendered_any = false;
+    let prefix = tool_labels.subagent_label();
     for agent in agents.iter().filter(|agent| agent.entry_id == entry_id) {
         rendered_any = true;
         let mark = if expanded { "▾" } else { "▸" };
-        let title = format!("{mark} 子代理 · {}", agent.headline());
+        let title = format!("{mark} {prefix} · {}", agent.headline());
         let style = match agent.phase {
             Phase::Failed => theme::error(),
             Phase::Completed => theme::good(),

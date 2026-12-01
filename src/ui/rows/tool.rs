@@ -22,7 +22,7 @@ use super::tool_meta::{
     clip_highlighted_shell, extract_command_text, push_detail_lines,
     push_highlighted_command_lines,
 };
-use super::{BodyImageBlock, MdCache, RenderRow, RowAction, RowCopyMeta, SPINNER};
+use super::{BodyImageBlock, MdCache, RenderRow, RowAction, RowCopyMeta, SPINNER, ToolLabelStyle};
 
 /// 读取工具首次点击展开时的默认预览视觉行数。
 pub(super) const READ_PREVIEW_INITIAL_LINES: usize = 24;
@@ -43,6 +43,7 @@ pub(super) fn build_tool(
     image_collapsed: bool,
     width: u16,
     tick: usize,
+    tool_labels: ToolLabelStyle,
     cache: &mut MdCache,
     out: &mut Vec<RenderRow>,
     inline_images: &mut Vec<BodyImageBlock>,
@@ -53,15 +54,7 @@ pub(super) fn build_tool(
         "pending" => ("◈", theme::warn()),
         _ => (SPINNER[tick % SPINNER.len()], theme::accent()),
     };
-    let kind_label = match kind {
-        "read" => "读取",
-        "edit" => "编辑",
-        "execute" => "执行",
-        "search" => "搜索",
-        "fetch" => "网络",
-        _ if name.eq_ignore_ascii_case("ask_question") => "提问",
-        _ => name,
-    };
+    let kind_label = tool_labels.tool_verb(kind, name, status);
     let clean_title = crate::sanitize::sanitize_inline(title);
     let is_read_tool = is_read_tool_call(name, kind);
     let read_path = if is_read_tool {
@@ -179,7 +172,10 @@ pub(super) fn build_tool(
             ];
             if line_count > 1 {
                 spans.push(Span::styled(" · ", theme::faint()));
-                spans.push(Span::styled(format!("{line_count} 行命令"), theme::dim()));
+                spans.push(Span::styled(
+                    tool_labels.multiline_command_meta(line_count),
+                    theme::dim(),
+                ));
             }
             spans
         } else {

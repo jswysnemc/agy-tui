@@ -210,7 +210,15 @@ fn tool_folds_are_independent_and_count_visual_lines() {
     app.transcript.toggle_all_details(true);
     let mut cache = MdCache::new();
     let mut markers = |app: &App| {
-        build_body(&app.transcript, &[], 90, false, 0, &mut cache)
+        build_body(
+            &app.transcript,
+            &[],
+            90,
+            false,
+            0,
+            crate::ui::rows::ToolLabelStyle::Zh,
+            &mut cache,
+        )
             .rows
             .into_iter()
             .filter_map(|row| {
