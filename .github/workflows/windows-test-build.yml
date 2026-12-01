@@ -1,0 +1,105 @@
+name: Windows Test Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Optional branch, tag, or commit to build (empty = selected workflow branch)"
+        required: false
+        type: string
+        default: ""
+      run_tests:
+        description: "Run cargo test before building Windows release binary"
+        required: false
+        type: boolean
+        default: true
+      retention_days:
+        description: "Artifact retention period in days (1-90)"
+        required: false
+        type: number
+        default: 14
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+concurrency:
+  group: windows-test-build-${{ inputs.ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Build Windows (x86_64)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Resolve build metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse --short HEAD)"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "asset=agy-tui-windows-x86_64-$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-test-x86_64-pc-windows-msvc
+          cache-on-failure: true
+
+      - name: Run unit tests
+        if: ${{ inputs.run_tests }}
+        run: cargo test
+
+      - name: Build Windows release binary
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Smoke test binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/x86_64-pc-windows-msvc/release/agy-tui.exe"
+          test -f "$bin"
+          "$bin" --version
+          help_out="$("$bin" --help)"
+          echo "$help_out" >/dev/null
+          if printf '%s' "$help_out" | grep -q "wechat"; then
+            "$bin" wechat --help >/dev/null
+          fi
+
+      - name: Package Windows test archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          asset="${{ steps.meta.outputs.asset }}"
+          stage="dist/$asset"
+          mkdir -p "$stage"
+          cp "target/x86_64-pc-windows-msvc/release/agy-tui.exe" "$stage/agy-tui.exe"
+          cp README.md LICENSE "$stage/"
+          pwsh -NoProfile -Command "Compress-Archive -Path '$stage/*' -DestinationPath 'dist/$asset.zip' -Force"
+          rm -rf "$stage"
+          (cd dist && sha256sum "$asset.zip" > "$asset.zip.sha256")
+
+      - name: Upload Windows test artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.asset }}
+          path: |
+            dist/${{ steps.meta.outputs.asset }}.zip
+            dist/${{ steps.meta.outputs.asset }}.zip.sha256
+          retention-days: ${{ inputs.retention_days }}
+          if-no-files-found: error
