@@ -10,6 +10,7 @@ use crate::ui::overlay::{
     PickerItem, PickerKind, PickerState, ResumeScope, format_relative_time, parse_timestamp_secs,
     same_directory,
 };
+use crate::ui::rows::ToolLabelStyle;
 
 use super::{App, QueuedMode};
 
@@ -104,7 +105,10 @@ impl App {
             KeyCode::Backspace
                 if !matches!(
                     picker.kind,
-                    PickerKind::Help | PickerKind::Status | PickerKind::Queue
+                    PickerKind::Help
+                        | PickerKind::Status
+                        | PickerKind::Queue
+                        | PickerKind::ToolLabels
                 ) =>
             {
                 picker.query.pop();
@@ -114,7 +118,10 @@ impl App {
             KeyCode::Char(c)
                 if !matches!(
                     picker.kind,
-                    PickerKind::Help | PickerKind::Status | PickerKind::Queue
+                    PickerKind::Help
+                        | PickerKind::Status
+                        | PickerKind::Queue
+                        | PickerKind::ToolLabels
                 )
                     && !key.modifiers.contains(KeyModifiers::CONTROL)
                     && !key.modifiers.contains(KeyModifiers::ALT) =>
@@ -225,6 +232,11 @@ impl App {
                 }
                 _ => {}
             },
+            PickerKind::ToolLabels => {
+                if let Some(style) = ToolLabelStyle::parse(&item.id) {
+                    self.set_tool_labels_style(style);
+                }
+            }
             PickerKind::Help => {}
         }
     }
@@ -441,6 +453,31 @@ impl App {
     }
 
 
+    /// 打开工具描述风格选择弹窗（中文标签 vs 语义英文动词）。
+    pub(super) fn open_tool_labels_picker(&mut self) {
+        let items = vec![
+            PickerItem::simple(
+                ToolLabelStyle::Zh.id(),
+                ToolLabelStyle::Zh.label(),
+                "执行 · 读取 · 编辑 · 搜索 · 探索",
+                self.tool_labels == ToolLabelStyle::Zh,
+            ),
+            PickerItem::simple(
+                ToolLabelStyle::Semantic.id(),
+                ToolLabelStyle::Semantic.label(),
+                "Ran / Running · Read / Reading · Edited · Explored",
+                self.tool_labels == ToolLabelStyle::Semantic,
+            ),
+        ];
+        let selected = items.iter().position(|i| i.active).unwrap_or(0);
+        self.picker = Some(PickerState::new(
+            PickerKind::ToolLabels,
+            "工具描述风格 (/tools)",
+            items,
+            selected,
+        ));
+    }
+
     pub(super) fn open_help_picker(&mut self) {
         let rows = [
             ("Enter / Shift+Enter", "发送消息 / 输入换行（亦支持 Ctrl+J、Alt+Enter）"),
@@ -459,6 +496,7 @@ impl App {
             ("/model · /effort · /mode", "交互式切换模型、思考等级、执行模式"),
             ("/resume · /new", "按当前目录/全部与最近时间搜索恢复会话（Tab 切换范围）"),
             ("/theme · /bg", "14 套内置配色 + 自定义 JSON (/theme export|reload|dir) / 透明背景"),
+            ("/tools [zh|en|toggle]", "切换工具描述风格：中文标签 / 语义英文 (Ran · Read · Edited · Explored)"),
             ("/copy [n|all] · /mouse", "复制回答原文 / 开关鼠标捕获；直接左键拖选松手自动复制"),
             ("鼠标拖拽 / 点击", "左键拖选正文或侧边栏松手即复制（不串栏）；点击展开或开链接"),
         ];

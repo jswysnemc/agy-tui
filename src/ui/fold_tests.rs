@@ -324,7 +324,15 @@ fn execute_tool_expanded_never_duplicates_command_first_line() {
     app.transcript.set_entry_expanded(multi_id, true);
 
     let mut cache = MdCache::new();
-    let built = build_body(&app.transcript, &[], 96, false, 0, &mut cache);
+    let built = build_body(
+        &app.transcript,
+        &[],
+        96,
+        false,
+        0,
+        crate::ui::rows::ToolLabelStyle::Zh,
+        &mut cache,
+    );
     let rendered: String = built
         .rows
         .iter()

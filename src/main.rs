@@ -49,6 +49,7 @@ use tokio::sync::mpsc;
 
 use crate::acp::{AcpClient, AcpEvent};
 use crate::app::{App, UserPrefs};
+use crate::ui::rows::ToolLabelStyle;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -80,6 +81,10 @@ struct Cli {
     /// 启动时隐藏右侧边栏
     #[arg(long)]
     no_sidebar: bool,
+
+    /// 工具调用描述风格（zh 中文标签 / en 语义英文，如 Ran / Read / Edited / Explored）
+    #[arg(long = "tool-labels")]
+    tool_labels: Option<String>,
 
     /// 离线预览渲染效果（不启动后端，直接展示复杂表格/代码块/思考折叠样例）
     #[arg(long)]
@@ -119,6 +124,11 @@ async fn main() -> Result<()> {
     };
     let mut app = App::new(client, cwd, cli.resume, show_sidebar, cli.demo);
     app.queued_mode = prefs.queued_mode;
+    app.tool_labels = cli
+        .tool_labels
+        .as_deref()
+        .and_then(ToolLabelStyle::parse)
+        .unwrap_or(prefs.tool_labels);
     if local_agy && let Some(root) = paths::agy_brain_dir() { app.subagents.enable_local(root); }
 
     // 终端初始化与 panic 还原保护

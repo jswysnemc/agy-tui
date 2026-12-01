@@ -24,10 +24,12 @@ mod read_preview;
 mod subagent;
 mod tool;
 mod tool_image;
+pub mod tool_labels;
 mod tool_meta;
 mod user_image;
 
 pub use fold::{InlineAction, InlineButton};
+pub use tool_labels::ToolLabelStyle;
 use tool::build_tool;
 
 pub(super) const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -245,6 +247,7 @@ pub fn build_body(
     width: u16,
     busy: bool,
     tick: usize,
+    tool_labels: ToolLabelStyle,
     cache: &mut MdCache,
 ) -> BuiltBody {
     let width = width.max(16);
@@ -281,11 +284,11 @@ pub fn build_body(
                     for e in group {
                         entry_starts.insert(e.id, row_start);
                     }
-                    read_group::build_collapsed_read_group(group, width, tick, &mut rows);
+                    read_group::build_collapsed_read_group(group, width, tick, tool_labels, &mut rows);
                     idx = end;
                     continue;
                 }
-                read_group::build_expanded_read_group_header(group, width, tick, &mut rows);
+                read_group::build_expanded_read_group_header(group, width, tick, tool_labels, &mut rows);
                 for entry in group {
                     entry_starts.insert(entry.id, rows.len());
                     if let EntryKind::Tool {
@@ -317,6 +320,7 @@ pub fn build_body(
                             *image_collapsed,
                             width,
                             tick,
+                            tool_labels,
                             cache,
                             &mut rows,
                             &mut inline_images,
@@ -353,7 +357,7 @@ pub fn build_body(
             ),
             EntryKind::Tool { expanded, name, .. } if crate::subagent::is_subagent_family_tool(name)
                 && subagents.iter().any(|agent| agent.entry_id == entry.id) => {
-                subagent::append(entry.id, subagents, *expanded, width, &mut rows);
+                subagent::append(entry.id, subagents, *expanded, width, tool_labels, &mut rows);
             }
             EntryKind::Tool {
                 name,
@@ -382,6 +386,7 @@ pub fn build_body(
                 *image_collapsed,
                 width,
                 tick,
+                tool_labels,
                 cache,
                 &mut rows,
                 &mut inline_images,

@@ -5,6 +5,7 @@ use crate::clipboard;
 use crate::theme;
 
 use crate::ui::overlay::PickerKind;
+use crate::ui::rows::ToolLabelStyle;
 
 use super::{App, PendingImage, QueuedMessage, QueuedMode};
 
@@ -133,6 +134,10 @@ impl App {
             }
             "theme" => {
                 self.handle_theme_command(arg);
+                true
+            }
+            "tools" | "tool-labels" => {
+                self.handle_tool_labels_command(arg);
                 true
             }
             "bg" => {
@@ -267,6 +272,40 @@ impl App {
         }
     }
 
+
+    /// 处理 `/tools` 及其子参数，在中英文工具动词描述风格之间切换并持久化。
+    ///
+    /// 参数:
+    /// - `arg`: `/tools` 后的可选子参数（空参数打开选择器，支持 `zh` / `en` / `semantic` / `toggle`）
+    fn handle_tool_labels_command(&mut self, arg: &str) {
+        let trimmed = arg.trim();
+        // 1. 无参数时打开交互式选择器
+        if trimmed.is_empty() {
+            self.open_tool_labels_picker();
+            return;
+        }
+        // 2. 支持 toggle 快捷翻转或显式指定风格
+        if trimmed.eq_ignore_ascii_case("toggle") {
+            let next = self.tool_labels.toggled();
+            self.set_tool_labels_style(next);
+            return;
+        }
+        if let Some(style) = ToolLabelStyle::parse(trimmed) {
+            self.set_tool_labels_style(style);
+        } else {
+            self.toast("用法: /tools [zh|en|semantic|toggle]", true);
+        }
+    }
+
+    /// 切换工具描述风格、持久化用户偏好并提示生效。
+    ///
+    /// 参数:
+    /// - `style`: 目标工具描述风格
+    pub(super) fn set_tool_labels_style(&mut self, style: ToolLabelStyle) {
+        self.tool_labels = style;
+        self.save_prefs();
+        self.toast(format!("工具描述风格已切换为：{}", style.label()), false);
+    }
 
     pub(super) fn set_config_option(&mut self, config_id: &str, value: &str) {
         let Some(sid) = self.transcript.session_id.clone() else {
