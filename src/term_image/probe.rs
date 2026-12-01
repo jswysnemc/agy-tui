@@ -2,22 +2,33 @@
 //! 支持启动时对未知终端（如 Herdr 等带虚拟终端的复用器/工作区管理器）执行有界 Kitty `a=q` 与
 //! CSI 16 t 格像素主动探测，并兼容 Kitty Graphics、iTerm2 Inline Image、Sixel 与通用真彩半块降级。
 
+#[cfg(not(windows))]
 use std::io::{self, IsTerminal, Write};
 use std::sync::OnceLock;
+#[cfg(not(windows))]
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event};
+#[cfg(not(windows))]
+use crossterm::event;
+use crossterm::event::Event;
+#[cfg(not(windows))]
 use crossterm::terminal;
 
+#[cfg(not(windows))]
 use super::probe_response::{ProbeReply, ProbeResponse};
 
 const DEFAULT_CELL_WIDTH_PX: usize = 8;
 const DEFAULT_CELL_HEIGHT_PX: usize = 16;
 
+#[cfg(not(windows))]
 const KITTY_QUERY_ID: u32 = 314_159_265;
+#[cfg(not(windows))]
 const KITTY_QUERY: &[u8] = b"\x1b_Gi=314159265,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\";
+#[cfg(not(windows))]
 const CELL_SIZE_QUERY: &[u8] = b"\x1b[16t";
+#[cfg(not(windows))]
 const PROBE_TIMEOUT: Duration = Duration::from_millis(200);
+#[cfg(not(windows))]
 const CELL_PROBE_TIMEOUT: Duration = Duration::from_millis(120);
 
 /// 启动探针缓存的终端图形能力与格像素尺寸。
@@ -66,48 +77,77 @@ pub mod test_override {
     }
 }
 
+/// 判断当前平台是否允许发送主动 VT 探针序列并通过 crossterm 事件流回收应答。
+///
+/// Windows 控制台通过 Win32 `ReadConsoleInputW` 读取事件，ConPTY 透传未知 CSI/APC 应答
+/// （如 `\x1b[6;<h>;<w>t`、`\x1b_Gi=...;OK\x1b\\`）时，crossterm 会丢弃 `wVirtualKeyCode == 0`
+/// 的 `ESC (0x1b)` 字节并将剩余可见字符上报为普通按键，导致启动时向输入框写入乱码。
+///
+/// 参数:
+/// - `is_windows`: 当前是否为 Windows 平台
+///
+/// 返回:
+/// - 非 Windows 平台返回 `true`，Windows 平台返回 `false`
+pub const fn supports_active_vt_probe(is_windows: bool) -> bool {
+    !is_windows
+}
+
 /// 在进入主事件循环和启动后台输入线程之前执行一次有界终端图形能力探测。
 ///
 /// 对于剥离宿主环境变量（如 `TERM_PROGRAM=herdr`、`TERM=xterm-256color`）但支持 Kitty 图形协议的终端，
-/// 主动发送 Kitty `a=q` 探针确认真实支持，并在 `ioctl(TIOCGWINSZ)` 未上报像素尺寸时补查 CSI 16 t。
+/// 在 Unix 平台上主动发送 Kitty `a=q` 探针确认真实支持，并在 `ioctl(TIOCGWINSZ)` 未上报像素尺寸时补查 CSI 16 t；
+/// Windows 平台统一走环境变量识别与默认格尺寸，避免 ConPTY 应答被拆成普通字符落入输入框。
 ///
 /// 返回:
 /// - 探测窗口内用户提前输入的普通终端事件（交由调用方回放给事件循环）
 pub fn initialize_terminal_graphics() -> Vec<Event> {
-    // 1. 已初始化、非交互 TTY、处于传统不透传复用器或已命中 iTerm2 时跳过主动探测
-    if PROBED.get().is_some()
-        || !io::stdin().is_terminal()
-        || !io::stdout().is_terminal()
-        || in_legacy_multiplexer()
-        || supports_iterm_inline_image()
-    {
-        return Vec::new();
-    }
-
-    let need_kitty_probe = !known_kitty_graphics_env() && !supports_sixel_env();
-    let need_cell_probe = ioctl_cell_pixel_size().is_none();
-    if !need_kitty_probe && !need_cell_probe {
+    // 1. Windows 平台跳过主动 VT 探针，避免 ConPTY 应答被 crossterm 丢弃 ESC 后作为普通字符输入
+    if !supports_active_vt_probe(cfg!(windows)) {
         let _ = PROBED.set(ProbedCapabilities::default());
         return Vec::new();
     }
+    #[cfg(not(windows))]
+    {
+        // 2. 已初始化、非交互 TTY、处于传统不透传复用器或已命中 iTerm2 时跳过主动探测
+        if PROBED.get().is_some()
+            || !io::stdin().is_terminal()
+            || !io::stdout().is_terminal()
+            || in_legacy_multiplexer()
+            || supports_iterm_inline_image()
+        {
+            return Vec::new();
+        }
 
-    // 2. 在 raw mode 下同步完成有界探测（仅 120~200ms 上限），避免与后台读线程竞争 /dev/tty
-    let mut response = ProbeResponse::new(KITTY_QUERY_ID);
-    let mut caps = ProbedCapabilities::default();
-    if let Ok(_guard) = RawModeGuard::enable() {
-        if need_kitty_probe {
-            caps.kitty = Some(run_kitty_query(&mut response).unwrap_or(false));
-            response.finish_query();
+        let need_kitty_probe = !known_kitty_graphics_env() && !supports_sixel_env();
+        let need_cell_probe = ioctl_cell_pixel_size().is_none();
+        if !need_kitty_probe && !need_cell_probe {
+            let _ = PROBED.set(ProbedCapabilities::default());
+            return Vec::new();
         }
-        if need_cell_probe {
-            caps.cell_size = run_cell_size_query(&mut response).ok().flatten();
-            response.finish_query();
+
+        // 3. 在 raw mode 下同步完成有界探测（仅 120~200ms 上限），避免与后台读线程竞争 /dev/tty
+        let mut response = ProbeResponse::new(KITTY_QUERY_ID);
+        let mut caps = ProbedCapabilities::default();
+        if let Ok(_guard) = RawModeGuard::enable() {
+            if need_kitty_probe {
+                caps.kitty = Some(run_kitty_query(&mut response).unwrap_or(false));
+                response.finish_query();
+            }
+            if need_cell_probe {
+                caps.cell_size = run_cell_size_query(&mut response).ok().flatten();
+                response.finish_query();
+            }
         }
+        let _ = PROBED.set(caps);
+        response.into_input()
     }
-    let _ = PROBED.set(caps);
-    response.into_input()
+    #[cfg(windows)]
+    {
+        Vec::new()
+    }
 }
 
+#[cfg(not(windows))]
 fn run_kitty_query(response: &mut ProbeResponse) -> io::Result<bool> {
     let mut out = io::stdout();
     out.write_all(KITTY_QUERY)?;
@@ -126,6 +166,7 @@ fn run_kitty_query(response: &mut ProbeResponse) -> io::Result<bool> {
     Ok(false)
 }
 
+#[cfg(not(windows))]
 fn run_cell_size_query(response: &mut ProbeResponse) -> io::Result<Option<(usize, usize)>> {
     let mut out = io::stdout();
     out.write_all(CELL_SIZE_QUERY)?;
@@ -142,8 +183,10 @@ fn run_cell_size_query(response: &mut ProbeResponse) -> io::Result<Option<(usize
     Ok(None)
 }
 
+#[cfg(not(windows))]
 struct RawModeGuard(bool);
 
+#[cfg(not(windows))]
 impl RawModeGuard {
     fn enable() -> io::Result<Self> {
         let changed = !terminal::is_raw_mode_enabled()?;
@@ -154,6 +197,7 @@ impl RawModeGuard {
     }
 }
 
+#[cfg(not(windows))]
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
         if self.0 {
@@ -319,6 +363,7 @@ pub fn cell_pixel_size() -> (usize, usize) {
 }
 
 /// 校正异常的单元格高宽比（正常等宽字体约 2:1，超出 1.4~2.6 时钳位回 2:1 避免图片拉伸）。
+#[cfg(not(windows))]
 pub fn normalize_mono_cell_pixels(cell_pw: usize, cell_ph: usize) -> (usize, usize) {
     let cw = cell_pw.max(1);
     let ch = cell_ph.max(1);

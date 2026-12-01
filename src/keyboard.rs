@@ -5,7 +5,6 @@
 //! 本模块在进入备用屏后按需探测并压入 `DISAMBIGUATE_ESCAPE_CODES`，退出备用屏前成对弹出。
 
 use std::io::Write;
-#[cfg(any(not(windows), test))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(not(windows))]
@@ -21,6 +20,9 @@ use crossterm::execute;
 #[cfg(any(not(windows), test))]
 static ENHANCEMENT_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+#[cfg(windows)]
+static RESTORE_WINDOWS_VT_INPUT: AtomicBool = AtomicBool::new(false);
+
 /// 探测当前终端是否支持 Kitty 键盘增强协议（进程内仅探测一次）。
 ///
 /// 返回:
@@ -34,7 +36,65 @@ fn supports_enhancement() -> bool {
     *SUPPORTED.get_or_init(|| crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false))
 }
 
-/// 在已开启 raw mode 且进入备用屏后，按需压入 Kitty 键盘增强协议。
+/// 清除 Windows 控制台输入句柄上继承自父 Shell 的 `ENABLE_VIRTUAL_TERMINAL_INPUT` 标志位。
+///
+/// `crossterm` 在 Windows 下通过 `ReadConsoleInputW` 解析按键，不会解析 VT 字节流；
+/// 若输入句柄开启了该标志，焦点通知（`\x1b[I`）或方向键等序列会被剥离 ESC 后作为普通字符输入。
+#[cfg(windows)]
+fn disable_windows_vt_input() {
+    use std::fs::OpenOptions;
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::System::Console::{
+        ENABLE_VIRTUAL_TERMINAL_INPUT, GetConsoleMode, SetConsoleMode,
+    };
+
+    if cfg!(test) {
+        return;
+    }
+    // 1. 打开活动控制台输入句柄并读取当前模式
+    let Ok(console) = OpenOptions::new().read(true).write(true).open("CONIN$") else {
+        return;
+    };
+    let handle = console.as_raw_handle();
+    let mut mode = 0u32;
+    if unsafe { GetConsoleMode(handle, &mut mode) } == 0 {
+        return;
+    }
+    // 2. 若继承了 VT 输入位则关闭并记录，退出时还原给宿主 Shell
+    if (mode & ENABLE_VIRTUAL_TERMINAL_INPUT) != 0 {
+        let next_mode = mode & !ENABLE_VIRTUAL_TERMINAL_INPUT;
+        if unsafe { SetConsoleMode(handle, next_mode) } != 0 {
+            RESTORE_WINDOWS_VT_INPUT.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// 还原退出前曾由本进程临时关闭的 Windows `ENABLE_VIRTUAL_TERMINAL_INPUT` 标志位。
+#[cfg(windows)]
+fn restore_windows_vt_input() {
+    use std::fs::OpenOptions;
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::System::Console::{
+        ENABLE_VIRTUAL_TERMINAL_INPUT, GetConsoleMode, SetConsoleMode,
+    };
+
+    if cfg!(test) || !RESTORE_WINDOWS_VT_INPUT.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    // 1. 打开活动控制台输入句柄并补回原始 VT 输入位
+    let Ok(console) = OpenOptions::new().read(true).write(true).open("CONIN$") else {
+        return;
+    };
+    let handle = console.as_raw_handle();
+    let mut mode = 0u32;
+    if unsafe { GetConsoleMode(handle, &mut mode) } != 0 {
+        let _ = unsafe { SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_INPUT) };
+    }
+}
+
+/// 在已开启 raw mode 且进入备用屏后，按需压入 Kitty 键盘增强协议（Windows 下同步关闭残留 VT 输入模式）。
 ///
 /// 参数:
 /// - `writer`: 终端输出流（通常为 stdout）
@@ -44,8 +104,9 @@ fn supports_enhancement() -> bool {
 pub fn enable<W: Write>(writer: &mut W) -> bool {
     #[cfg(windows)]
     {
-        // Windows 控制台事件原生区分 Shift+Enter，无需压入 Kitty 协议序列
+        // 1. Windows 控制台原生区分 Shift+Enter，无需压入 Kitty 协议，仅需确保关闭残留 VT 输入位
         let _ = writer;
+        disable_windows_vt_input();
         false
     }
     #[cfg(not(windows))]
@@ -68,7 +129,7 @@ pub fn enable<W: Write>(writer: &mut W) -> bool {
     }
 }
 
-/// 在离开备用屏前弹出已压入的 Kitty 键盘增强协议，避免残留到主屏影响 Shell。
+/// 在离开备用屏前弹出已压入的 Kitty 键盘增强协议（Windows 下同步还原原始 VT 输入模式），避免残留到主屏影响 Shell。
 ///
 /// 参数:
 /// - `writer`: 终端输出流（通常为 stdout）
@@ -79,6 +140,7 @@ pub fn disable<W: Write>(writer: &mut W) {
     #[cfg(windows)]
     {
         let _ = writer;
+        restore_windows_vt_input();
     }
     #[cfg(not(windows))]
     {

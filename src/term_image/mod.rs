@@ -4,6 +4,7 @@ pub mod decode;
 pub mod encode;
 pub mod presenter;
 pub mod probe;
+#[cfg(any(not(windows), test))]
 mod probe_response;
 
 use std::collections::VecDeque;
@@ -274,6 +275,12 @@ pub fn generate_demo_png_base64() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_vt_probe_is_disabled_on_windows_to_prevent_startup_garbage() {
+        assert!(!probe::supports_active_vt_probe(true));
+        assert!(probe::supports_active_vt_probe(false));
+    }
 
     #[test]
     fn recognizes_kitty_hosts_and_respects_multiplexer_guard() {
