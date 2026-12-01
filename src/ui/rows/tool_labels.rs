@@ -222,7 +222,7 @@ impl ToolLabelStyle {
         }
     }
 
-    /// 返回子代理正文卡片前缀标签。
+    /// 返回子代理正文卡片与状态栏前缀标签。
     ///
     /// 返回:
     /// - `"子代理"` 或 `"Subagent"`
@@ -232,6 +232,192 @@ impl ToolLabelStyle {
             Self::Semantic => "Subagent",
         }
     }
+
+    /// 返回思考块标题动词标签（按进行中与已完成区分时态）。
+    ///
+    /// 参数:
+    /// - `busy`: 当前思考块是否仍在流式生成中
+    ///
+    /// 返回:
+    /// - `"思考中"` / `"思考"` 或 `"Thinking"` / `"Thought"`
+    pub const fn thought_label(self, busy: bool) -> &'static str {
+        match self {
+            Self::Zh => {
+                if busy {
+                    "思考中"
+                } else {
+                    "思考"
+                }
+            }
+            Self::Semantic => {
+                if busy {
+                    "Thinking"
+                } else {
+                    "Thought"
+                }
+            }
+        }
+    }
+
+    /// 返回时间线任务卡片与侧边栏任务区标题标签。
+    ///
+    /// 返回:
+    /// - `"任务清单"` 或 `"Tasks"`
+    pub const fn plan_title(self) -> &'static str {
+        match self {
+            Self::Zh => "任务清单",
+            Self::Semantic => "Tasks",
+        }
+    }
+
+    /// 返回底部停靠任务条左侧计数徽标（如 `任务 2/3` / `Tasks 2/3`）。
+    ///
+    /// 参数:
+    /// - `finished`: 已完成任务条数
+    /// - `total`: 任务总条数
+    ///
+    /// 返回:
+    /// - 格式化后的任务进度徽标
+    pub fn todo_bar_badge(self, finished: usize, total: usize) -> String {
+        match self {
+            Self::Zh => format!("任务 {finished}/{total}"),
+            Self::Semantic => format!("Tasks {finished}/{total}"),
+        }
+    }
+
+    /// 返回底部停靠任务条右侧快捷键展开/收起提示。
+    ///
+    /// 参数:
+    /// - `expanded`: 当前是否处于展开态
+    ///
+    /// 返回:
+    /// - 快捷键提示文案
+    pub const fn todo_bar_toggle_hint(self, expanded: bool) -> &'static str {
+        match (self, expanded) {
+            (Self::Zh, true) => "▾ Ctrl+T 收起",
+            (Self::Zh, false) => "▸ Ctrl+T 展开",
+            (Self::Semantic, true) => "▾ Ctrl+T Hide",
+            (Self::Semantic, false) => "▸ Ctrl+T Show",
+        }
+    }
+
+    /// 返回任务清单上方省略条数提示。
+    ///
+    /// 参数:
+    /// - `count`: 上方被折叠的任务数
+    /// - `compact`: 是否为窄侧边栏紧凑文案
+    ///
+    /// 返回:
+    /// - 格式化后的省略提示行
+    pub fn todo_omitted_above(self, count: usize, compact: bool) -> String {
+        match self {
+            Self::Zh => {
+                if compact {
+                    format!("  … 上方 {count} 项")
+                } else {
+                    format!("  … 上方还有 {count} 项")
+                }
+            }
+            Self::Semantic => format!("  … {count} more above"),
+        }
+    }
+
+    /// 返回任务清单下方省略条数提示。
+    ///
+    /// 参数:
+    /// - `count`: 其余被折叠的任务数
+    ///
+    /// 返回:
+    /// - 格式化后的省略提示行
+    pub fn todo_omitted_below(self, count: usize) -> String {
+        match self {
+            Self::Zh => format!("  … 其余 {count} 项"),
+            Self::Semantic => format!("  … {count} more"),
+        }
+    }
+
+    /// 返回后台任务标题标签（供侧边栏与空闲态状态行使用）。
+    ///
+    /// 返回:
+    /// - `"后台任务"` 或 `"Background"`
+    pub const fn background_tasks_label(self) -> &'static str {
+        match self {
+            Self::Zh => "后台任务",
+            Self::Semantic => "Background",
+        }
+    }
+
+    /// 返回运行中底行紧凑后台任务前缀标签。
+    ///
+    /// 返回:
+    /// - `"后台"` 或 `"Bg"`
+    pub const fn background_short_label(self) -> &'static str {
+        match self {
+            Self::Zh => "后台",
+            Self::Semantic => "Bg",
+        }
+    }
+
+    /// 返回侧边栏超出 3 项后台任务时的省略提示。
+    ///
+    /// 参数:
+    /// - `more`: 超出的后台任务数
+    ///
+    /// 返回:
+    /// - 格式化后的省略提示
+    pub fn background_more_label(self, more: usize) -> String {
+        match self {
+            Self::Zh => format!("  +{more} 项后台运行中"),
+            Self::Semantic => format!("  +{more} more running"),
+        }
+    }
+
+    /// 返回底部状态行在空闲或生成态的语义工作状态文案。
+    ///
+    /// 参数:
+    /// - `state`: 抽象工作状态类别
+    ///
+    /// 返回:
+    /// - 对应语言的简短状态标签
+    pub const fn work_status_label(self, state: WorkStatusKind) -> &'static str {
+        match (self, state) {
+            (Self::Zh, WorkStatusKind::Thinking) => "思考中",
+            (Self::Zh, WorkStatusKind::Generating) => "正在生成",
+            (Self::Zh, WorkStatusKind::Waiting) => "等待响应",
+            (Self::Zh, WorkStatusKind::Compacting) => "压缩上下文",
+            (Self::Zh, WorkStatusKind::Editing) => "等待写入",
+            (Self::Zh, WorkStatusKind::Reading) => "正在读取",
+            (Self::Zh, WorkStatusKind::Running) => "正在执行",
+            (Self::Zh, WorkStatusKind::Searching) => "正在搜索",
+            (Self::Zh, WorkStatusKind::Fetching) => "正在获取",
+            (Self::Zh, WorkStatusKind::Working) => "等待运行",
+            (Self::Semantic, WorkStatusKind::Thinking) => "Thinking",
+            (Self::Semantic, WorkStatusKind::Generating) => "Generating",
+            (Self::Semantic, WorkStatusKind::Waiting) => "Waiting",
+            (Self::Semantic, WorkStatusKind::Compacting) => "Compacting",
+            (Self::Semantic, WorkStatusKind::Editing) => "Editing",
+            (Self::Semantic, WorkStatusKind::Reading) => "Reading",
+            (Self::Semantic, WorkStatusKind::Running) => "Running",
+            (Self::Semantic, WorkStatusKind::Searching) => "Searching",
+            (Self::Semantic, WorkStatusKind::Fetching) => "Fetching",
+            (Self::Semantic, WorkStatusKind::Working) => "Working",
+        }
+    }
+}
+
+/// 底部实时状态行对应的抽象工作状态类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkStatusKind {
+    Thinking,
+    Generating,
+    Waiting,
+    Compacting,
+    Editing,
+    Reading,
+    Running,
+    Searching,
+    Fetching,
+    Working,
 }
 
 /// 判断工具状态是否属于未完成/进行中态（用于语义英文选择进行时动词）。
@@ -291,6 +477,87 @@ mod tests {
         assert_eq!(s.read_group_prefix(true), "Exploring ");
         assert_eq!(s.read_group_prefix(false), "Explored ");
         assert_eq!(s.read_group_expanded_header(3, false), "Explored · 3 reads");
+        assert_eq!(s.thought_label(true), "Thinking");
+        assert_eq!(s.thought_label(false), "Thought");
+        assert_eq!(s.plan_title(), "Tasks");
+        assert_eq!(s.todo_bar_badge(2, 3), "Tasks 2/3");
+        assert_eq!(s.todo_bar_toggle_hint(true), "▾ Ctrl+T Hide");
+        assert_eq!(s.todo_bar_toggle_hint(false), "▸ Ctrl+T Show");
+        assert_eq!(s.work_status_label(WorkStatusKind::Thinking), "Thinking");
+        assert_eq!(s.work_status_label(WorkStatusKind::Running), "Running");
+        assert_eq!(s.work_status_label(WorkStatusKind::Generating), "Generating");
+    }
+
+    #[test]
+    fn switching_tool_labels_updates_thought_bottom_pulse_and_tasks_live() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use unicode_width::UnicodeWidthStr;
+
+        use crate::acp::PlanItem;
+        use crate::app::App;
+        use crate::theme::{self, ThemePreset};
+
+        fn screen_text(term: &Terminal<TestBackend>) -> String {
+            let buf = term.backend().buffer();
+            let mut out = String::new();
+            for y in 0..buf.area.height {
+                let mut x = 0u16;
+                while x < buf.area.width {
+                    let sym = buf[(x, y)].symbol();
+                    out.push_str(sym);
+                    x += u16::try_from(sym.width()).unwrap_or(1).max(1);
+                }
+                out.push('\n');
+            }
+            out
+        }
+
+        theme::init(ThemePreset::CatppuccinMocha, true);
+        let mut app = App::new(None, "/tmp/agy-tui".into(), None, true, false);
+        app.connecting = false;
+        app.busy = true;
+        app.transcript.push_user("分析并推进任务".into(), Vec::new());
+        app.transcript.update_plan(vec![
+            PlanItem {
+                content: "检查思考渲染".into(),
+                status: "completed".into(),
+            },
+            PlanItem {
+                content: "检查任务条渲染".into(),
+                status: "in_progress".into(),
+            },
+        ]);
+        // 保持一个正在流式生成的思考块在末尾，同时触发正文思考标题与底部流光「思考中 / Thinking」动效
+        app.transcript.append_thought("正在排查标签状态");
+
+        let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
+
+        // 1. 中文风格下应显示「思考中」「任务清单」「任务 1/2」
+        term.draw(|f| app.render(f)).unwrap();
+        let zh = screen_text(&term);
+        assert!(zh.contains("思考中"), "expected zh thought/pulse:\n{zh}");
+        assert!(zh.contains("任务清单"), "expected zh plan/sidebar tasks:\n{zh}");
+        assert!(zh.contains("任务 1/2"), "expected zh bottom todo bar:\n{zh}");
+
+        // 2. 切换 /tools en 后，思考块、底部流光动效、时间线任务卡、底部任务条与侧边栏同步切换为英文
+        app.submit_text("/tools en".into());
+        term.draw(|f| app.render(f)).unwrap();
+        let en = screen_text(&term);
+        assert!(en.contains("Thinking"), "expected en Thinking thought & pulse:\n{en}");
+        assert!(!en.contains("思考中"), "unexpected zh 思考中 in en mode:\n{en}");
+        assert!(en.contains("Tasks · 1/2"), "expected en timeline plan card:\n{en}");
+        assert!(en.contains("Tasks 1/2"), "expected en bottom todo bar:\n{en}");
+        assert!(en.contains("Ctrl+T Hide"), "expected en todo bar toggle hint:\n{en}");
+        assert!(en.contains("Tasks (1/2)"), "expected en sidebar tasks:\n{en}");
+        assert!(!en.contains("任务清单"), "unexpected zh 任务清单 in en mode:\n{en}");
+
+        // 3. 思考完成后应由 Thinking 切换为 Thought
+        app.transcript.append_assistant("已完成排查。");
+        app.busy = false;
+        term.draw(|f| app.render(f)).unwrap();
+        let done_en = screen_text(&term);
+        assert!(done_en.contains("Thought"), "expected completed en Thought:\n{done_en}");
     }
 
     #[test]

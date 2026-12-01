@@ -352,6 +352,7 @@ pub fn build_body(
                 *display,
                 width,
                 tick,
+                tool_labels,
                 cache,
                 &mut rows,
             ),
@@ -402,7 +403,16 @@ pub fn build_body(
                 )
             }
             EntryKind::Plan { items, expanded } => {
-                plan::build_plan(entry.id, items, *expanded, width, busy, tick, &mut rows)
+                plan::build_plan(
+                    entry.id,
+                    items,
+                    *expanded,
+                    width,
+                    busy,
+                    tick,
+                    tool_labels,
+                    &mut rows,
+                )
             }
             EntryKind::Notice { is_error } => build_notice(entry, *is_error, width, &mut rows),
         }
@@ -506,6 +516,7 @@ fn build_thought(
     display: ThoughtDisplay,
     width: u16,
     tick: usize,
+    tool_labels: ToolLabelStyle,
     cache: &mut MdCache,
     out: &mut Vec<RenderRow>,
 ) {
@@ -516,7 +527,7 @@ fn build_thought(
     } else {
         "◇"
     };
-    let word = if busy { "思考中" } else { "思考" };
+    let word = tool_labels.thought_label(busy);
     let trimmed = entry.text.trim();
     let has_body = !trimmed.is_empty();
     let is_collapsed = display == ThoughtDisplay::Collapsed;

@@ -10,7 +10,7 @@ use crate::linebreak;
 use crate::theme;
 use crate::todo::{self, TodoStatus};
 
-use super::{fold, RenderRow, RowAction, RowCopyMeta};
+use super::{fold, RenderRow, RowAction, RowCopyMeta, ToolLabelStyle};
 
 /// 【正文】【绘制任务卡片】将任务清单渲染为默认单行、可点击展开/折叠的紧凑进度摘要。
 ///
@@ -21,7 +21,9 @@ use super::{fold, RenderRow, RowAction, RowCopyMeta};
 /// - `width`: 正文可用列宽
 /// - `busy`: 当前会话是否处于生成活跃态
 /// - `tick`: 动效节拍（驱动进行中旋转符号）
+/// - `tool_labels`: 工具与状态描述语言风格
 /// - `out`: 输出渲染行集合
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_plan(
     entry_id: u64,
     items: &[PlanItem],
@@ -29,6 +31,7 @@ pub(super) fn build_plan(
     width: u16,
     busy: bool,
     tick: usize,
+    tool_labels: ToolLabelStyle,
     out: &mut Vec<RenderRow>,
 ) {
     if items.is_empty() {
@@ -51,13 +54,14 @@ pub(super) fn build_plan(
     };
     let count_text = format!(" · {}/{}", counts.finished(), counts.total);
     let fold_mark = if expanded { " ▾" } else { " ▸" };
+    let plan_title = tool_labels.plan_title();
 
     let mut header_spans = vec![
         Span::styled(lead_icon, lead_style),
-        Span::styled("任务清单", lead_style),
+        Span::styled(plan_title, lead_style),
         Span::styled(count_text.clone(), if all_done { theme::good() } else { theme::dim() }),
     ];
-    let mut header_used = lead_icon.width() + "任务清单".width() + count_text.width() + fold_mark.width();
+    let mut header_used = lead_icon.width() + plan_title.width() + count_text.width() + fold_mark.width();
 
     if bar_w > 0 {
         header_spans.push(Span::raw("  "));

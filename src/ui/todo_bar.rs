@@ -12,6 +12,7 @@ use crate::linebreak;
 use crate::theme;
 use crate::todo::{self, TodoStatus};
 
+use super::rows::ToolLabelStyle;
 use super::HoverTarget;
 
 /// 展开态停靠清单最多展示的步骤行数。
@@ -118,10 +119,12 @@ pub(super) fn measure_height(items: &[PlanItem], expanded: bool, main_height: u1
 /// - `expanded`: 是否处于展开态
 /// - `busy`: 当前会话是否处于生成活跃态
 /// - `tick`: 动效节拍
+/// - `tool_labels`: 工具与状态描述语言风格
 /// - `hover`: 当前鼠标悬停目标
 ///
 /// 返回:
 /// - 用于点击切换展开/收起的热区 `Rect`
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     frame: &mut Frame,
     area: Rect,
@@ -129,6 +132,7 @@ pub(super) fn draw(
     expanded: bool,
     busy: bool,
     tick: usize,
+    tool_labels: ToolLabelStyle,
     hover: &HoverTarget,
 ) -> Rect {
     if area.width < 12 || area.height == 0 || items.is_empty() {
@@ -145,11 +149,7 @@ pub(super) fn draw(
     };
 
     // 1. 构造首行标题栏（折叠态带当前进行中步骤摘要，展开态带进度条与收起提示）
-    let right_hint = if expanded {
-        "▾ Ctrl+T 收起"
-    } else {
-        "▸ Ctrl+T 展开"
-    };
+    let right_hint = tool_labels.todo_bar_toggle_hint(expanded);
     let right_w = right_hint.width();
     let lead_icon = if all_done { "✓ " } else { "◈ " };
     let lead_style = if all_done {
@@ -159,7 +159,7 @@ pub(super) fn draw(
     } else {
         theme::accent_bold().patch(row_bg)
     };
-    let badge = format!("任务 {}/{}", counts.finished(), counts.total);
+    let badge = tool_labels.todo_bar_badge(counts.finished(), counts.total);
 
     let mut header_spans = vec![
         Span::styled(lead_icon, lead_style),
@@ -234,7 +234,7 @@ pub(super) fn draw(
         let text_room = area.width.saturating_sub(4).max(4);
         if win.show_above {
             lines.push(Line::styled(
-                format!("  … 上方还有 {} 项", win.above),
+                tool_labels.todo_omitted_above(win.above, false),
                 theme::faint(),
             ));
         }
@@ -255,7 +255,7 @@ pub(super) fn draw(
                 win.below
             };
             lines.push(Line::styled(
-                format!("  … 其余 {omitted} 项"),
+                tool_labels.todo_omitted_below(omitted),
                 theme::faint(),
             ));
         }
