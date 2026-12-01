@@ -170,49 +170,72 @@ pub fn render_status_line(label: &str, detail: &str, frame: usize) -> Line<'stat
     Line::from(spans)
 }
 
-/// 根据当前会话时间线的最新活跃节点推导工作状态文案（借鉴 `sai` 的 `WorkStatus`）。
-pub fn infer_work_status(transcript: &Transcript) -> &'static str {
-    let Some(last) = transcript.entries.last() else {
-        return "等待响应";
+/// 根据当前会话时间线的最新活跃节点与语言风格推导底部流光工作状态文案。
+///
+/// 参数:
+/// - `transcript`: 当前会话记录
+/// - `tool_labels`: 工具与状态描述语言风格
+///
+/// 返回:
+/// - 对应语言的实时工作状态文案
+pub fn infer_work_status_styled(
+    transcript: &Transcript,
+    tool_labels: crate::ui::rows::ToolLabelStyle,
+) -> &'static str {
+    use crate::ui::rows::tool_labels::WorkStatusKind;
+
+    let kind = match transcript.entries.last() {
+        None => WorkStatusKind::Waiting,
+        Some(last) => match &last.kind {
+            EntryKind::Thought { elapsed: None, .. } => WorkStatusKind::Thinking,
+            EntryKind::Tool {
+                status, kind, name, ..
+            } if !matches!(
+                status.as_str(),
+                "completed" | "failed" | "error" | "cancelled"
+            ) =>
+            {
+                status_kind_for_tool(kind, name)
+            }
+            EntryKind::Assistant { done_line: None } if !last.text.trim().is_empty() => {
+                WorkStatusKind::Generating
+            }
+            _ => WorkStatusKind::Waiting,
+        },
     };
-    match &last.kind {
-        EntryKind::Thought { elapsed: None, .. } => "思考中",
-        EntryKind::Tool {
-            status, kind, name, ..
-        } if !matches!(
-            status.as_str(),
-            "completed" | "failed" | "error" | "cancelled"
-        ) =>
-        {
-            status_for_tool(kind, name)
-        }
-        EntryKind::Assistant { done_line: None } if !last.text.trim().is_empty() => "正在生成",
-        _ => "等待响应",
-    }
+    tool_labels.work_status_label(kind)
 }
 
-fn status_for_tool(kind: &str, name: &str) -> &'static str {
+/// 根据当前会话时间线的最新活跃节点推导中文工作状态文案（供默认兼容与测试使用）。
+#[cfg(test)]
+pub fn infer_work_status(transcript: &Transcript) -> &'static str {
+    infer_work_status_styled(transcript, crate::ui::rows::ToolLabelStyle::Zh)
+}
+
+fn status_kind_for_tool(kind: &str, name: &str) -> crate::ui::rows::tool_labels::WorkStatusKind {
+    use crate::ui::rows::tool_labels::WorkStatusKind;
+
     let lower = name.to_ascii_lowercase();
     if lower.contains("compact") || lower.contains("compress") {
-        return "压缩上下文";
+        return WorkStatusKind::Compacting;
     }
     match kind {
-        "edit" => "等待写入",
-        "read" => "正在读取",
-        "execute" => "正在执行",
-        "search" => "正在搜索",
-        "fetch" => "正在获取",
+        "edit" => WorkStatusKind::Editing,
+        "read" => WorkStatusKind::Reading,
+        "execute" => WorkStatusKind::Running,
+        "search" => WorkStatusKind::Searching,
+        "fetch" => WorkStatusKind::Fetching,
         _ => {
             if lower.contains("write")
                 || lower.contains("edit")
                 || lower.contains("replace")
                 || lower.contains("patch")
             {
-                "等待写入"
+                WorkStatusKind::Editing
             } else if lower.contains("read") || lower.contains("view") {
-                "正在读取"
+                WorkStatusKind::Reading
             } else {
-                "等待运行"
+                WorkStatusKind::Working
             }
         }
     }

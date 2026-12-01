@@ -491,6 +491,7 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
             view.todo_bar_expanded,
             view.busy,
             view.tick,
+            view.tool_labels,
             view.hover,
         )
     } else {
@@ -568,6 +569,7 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
                 subagents: view.subagents,
                 started_at: view.started_at,
                 recent_sessions: view.recent_sessions,
+                tool_labels: view.tool_labels,
                 hover: view.hover,
             },
         )

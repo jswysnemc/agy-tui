@@ -20,6 +20,7 @@ use crate::transcript::{Transcript, format_short, short_id};
 use crate::ui::HoverTarget;
 use crate::ui::activity;
 use crate::ui::overlay::format_compact_time;
+use crate::ui::rows::ToolLabelStyle;
 
 /// 后台任务旋转指示符（4 帧顺时针几何圆点，避免 Emoji）。
 const BG_SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
@@ -48,6 +49,7 @@ pub struct SidebarData<'a> {
     pub subagents: &'a [crate::subagent::Agent],
     pub started_at: Instant,
     pub recent_sessions: &'a [SessionSummary],
+    pub tool_labels: ToolLabelStyle,
     pub hover: &'a HoverTarget,
 }
 
@@ -110,7 +112,10 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
     let hover_bg = theme::palette().row_focus_bg;
     if !data.subagents.is_empty() {
         lines.push(Line::default());
-        lines.push(Line::styled(format!("子代理 ({})", data.subagents.len()), theme::side_title()));
+        lines.push(Line::styled(
+            format!("{} ({})", data.tool_labels.subagent_label(), data.subagents.len()),
+            theme::side_title(),
+        ));
         let mut recent: Vec<_> = data.subagents.iter().rev().collect();
         recent.sort_by_key(|agent| matches!(agent.phase, crate::subagent::Phase::Completed | crate::subagent::Phase::Failed));
         for agent in recent.into_iter().take(3) {
@@ -124,7 +129,7 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
     if !data.background_tasks.is_empty() {
         lines.push(Line::default());
         lines.push(Line::from(vec![
-            Span::styled("后台任务", theme::side_title()),
+            Span::styled(data.tool_labels.background_tasks_label(), theme::side_title()),
             Span::styled(
                 format!(" ({})", data.background_tasks.len()),
                 theme::accent(),
@@ -178,7 +183,8 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
         }
         if data.background_tasks.len() > 3 {
             lines.push(Line::styled(
-                format!("  +{} 项后台运行中", data.background_tasks.len() - 3),
+                data.tool_labels
+                    .background_more_label(data.background_tasks.len() - 3),
                 theme::faint(),
             ));
         }
@@ -213,7 +219,7 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
         };
         lines.push(pad_hover_line(
             vec![
-                Span::styled("任务清单", title_style),
+                Span::styled(data.tool_labels.plan_title(), title_style),
                 Span::styled(
                     format!(" ({}/{})", counts.finished(), counts.total),
                     count_style,
@@ -228,7 +234,7 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
         if above > 0 {
             lines.push(pad_hover_line(
                 vec![Span::styled(
-                    format!("  … 上方 {above} 项"),
+                    data.tool_labels.todo_omitted_above(above, true),
                     theme::faint().patch(row_bg),
                 )],
                 w,
@@ -259,7 +265,7 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
         if below > 0 {
             lines.push(pad_hover_line(
                 vec![Span::styled(
-                    format!("  … 其余 {below} 项"),
+                    data.tool_labels.todo_omitted_below(below),
                     theme::faint().patch(row_bg),
                 )],
                 w,

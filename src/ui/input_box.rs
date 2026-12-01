@@ -426,14 +426,18 @@ pub(super) fn draw_pulse_line(
             if !detail.is_empty() {
                 detail.push_str(" · ");
             }
-            detail.push_str(&format!("后台 {}", view.background_tasks.len()));
+            detail.push_str(&format!(
+                "{} {}",
+                view.tool_labels.background_short_label(),
+                view.background_tasks.len()
+            ));
         }
         if active_agents > 0 {
             if !detail.is_empty() { detail.push_str(" · "); }
-            detail.push_str(&format!("子代理 {active_agents}"));
+            detail.push_str(&format!("{} {active_agents}", view.tool_labels.subagent_label()));
         }
         let anim_frame = activity::frame_at(view.started_at.elapsed());
-        let label = activity::infer_work_status(view.transcript);
+        let label = activity::infer_work_status_styled(view.transcript, view.tool_labels);
         let status_line = activity::render_status_line(label, &detail, anim_frame);
 
         let btn_hovered = matches!(view.hover, HoverTarget::BottomButton);
@@ -506,11 +510,18 @@ pub(super) fn draw_pulse_line(
             let line = render_background_badge_line(
                 view.background_tasks,
                 view.started_at.elapsed(),
+                view.tool_labels,
                 left_w,
             );
             frame.render_widget(Paragraph::new(line), left_area);
         } else if active_agents > 0 {
-            frame.render_widget(Paragraph::new(Line::styled(format!("子代理 {active_agents}"), theme::accent())), left_area);
+            frame.render_widget(
+                Paragraph::new(Line::styled(
+                    format!("{} {active_agents}", view.tool_labels.subagent_label()),
+                    theme::accent(),
+                )),
+                left_area,
+            );
         }
     }
     btn_hit
@@ -521,6 +532,7 @@ pub(super) fn draw_pulse_line(
 /// 参数:
 /// - `tasks`: 当前运行中的后台任务列表
 /// - `app_elapsed`: 应用启动至今时长（用于驱动 250ms 旋转指示符）
+/// - `tool_labels`: 工具与状态描述语言风格
 /// - `max_w`: 左侧可用列宽
 ///
 /// 返回:
@@ -528,12 +540,13 @@ pub(super) fn draw_pulse_line(
 fn render_background_badge_line(
     tasks: &[BackgroundTask],
     app_elapsed: std::time::Duration,
+    tool_labels: crate::ui::rows::ToolLabelStyle,
     max_w: u16,
 ) -> Line<'static> {
     const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
     let spin = SPINNER[((app_elapsed.as_millis() / 250) as usize) % SPINNER.len()];
     let count = tasks.len();
-    let head_badge = format!("{spin} 后台任务 {count}");
+    let head_badge = format!("{spin} {} {count}", tool_labels.background_tasks_label());
     let Some(first) = tasks.first() else {
         return Line::styled(linebreak::clip(&head_badge, max_w), theme::accent());
     };
