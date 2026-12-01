@@ -8,9 +8,13 @@ mod mouse;
 mod mouse_overlay;
 mod picker;
 mod queue;
+mod wechat;
+#[cfg(test)]
+mod wechat_tests;
 
 pub use elicitation::ElicitationState;
 pub use queue::{InFlightPrompt, QueuedMessage, QueuedMode};
+pub use wechat::{WechatLoginOverlay, WechatRuntime};
 
 use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -44,6 +48,8 @@ pub struct UserPrefs {
     pub queued_mode: QueuedMode,
     #[serde(default)]
     pub tool_labels: ToolLabelStyle,
+    #[serde(default)]
+    pub wechat_enabled: bool,
 }
 
 fn default_theme_id() -> String {
@@ -62,6 +68,7 @@ impl Default for UserPrefs {
             show_sidebar: true,
             queued_mode: QueuedMode::default(),
             tool_labels: ToolLabelStyle::default(),
+            wechat_enabled: false,
         }
     }
 }
@@ -117,6 +124,7 @@ const LOCAL_COMMANDS: &[(&str, &str)] = &[
     ("image", "粘贴剪贴板图片或附加本地图片路径 (/image [路径])"),
     ("theme", "切换配色主题（支持 /theme reload | export [名] | dir）"),
     ("tools", "切换工具描述风格 (zh 中文 / en 语义英文如 Ran·Read·Edited)"),
+    ("wechat", "配置微信接入（扫码登录 / 开关守护 / 查看状态）"),
     ("bg", "切换铺底色 / 透明继承终端背景"),
     ("sidebar", "显示 / 隐藏右侧边栏 (Ctrl+B)"),
     ("todo", "展开 / 收起任务清单 (Ctrl+T)"),
@@ -184,6 +192,7 @@ pub struct App {
     pub theme_preview_origin: Option<(String, bool)>,
     pub permission: Option<(PermissionRequest, usize)>,
     pub elicitation: Option<ElicitationState>,
+    pub wechat: WechatRuntime,
     pub last_ctrl_c: Option<Instant>,
     pub should_quit: bool,
     pub md_cache: MdCache,
@@ -258,6 +267,7 @@ impl App {
             theme_preview_origin: None,
             permission: None,
             elicitation: None,
+            wechat: WechatRuntime::default(),
             last_ctrl_c: None,
             should_quit: false,
             md_cache: MdCache::new(),
@@ -499,7 +509,8 @@ impl App {
         if self.busy || self.connecting {
             return;
         }
-        if self.async_turn_last_event.is_none() {
+        let was_idle = self.async_turn_last_event.is_none();
+        if was_idle {
             self.transcript.begin_turn();
             // 若当前展示的是非错误提示（如“后台任务已完成”），让位于实时流光状态行
             if self.toast.as_ref().is_some_and(|(_, is_err, _)| !*is_err) {
@@ -508,6 +519,9 @@ impl App {
         }
         self.async_turn_last_event = Some(Instant::now());
         self.async_turn_saw_usage = false;
+        if was_idle {
+            self.sync_wechat_state();
+        }
     }
 
     /// 结束当前异步续答回合，闭合未结束的思考块并写入 `▣` 轮次结束行。
@@ -518,6 +532,8 @@ impl App {
         self.async_turn_saw_usage = false;
         let label = self.turn_done_model_label();
         self.transcript.finish_turn(&label, "end_turn", None);
+        self.notify_wechat_turn_finished();
+        self.sync_wechat_state();
         self.flush_next_queued_message();
     }
 
@@ -677,6 +693,7 @@ impl App {
             picker: self.picker.as_ref(),
             permission,
             elicitation: self.elicitation.as_ref(),
+            wechat_login: self.wechat.login_overlay.as_ref(),
         };
         let hits = crate::ui::draw(frame, &view, &mut self.md_cache);
         if self.auto_follow {
@@ -699,6 +716,7 @@ impl App {
             show_sidebar: self.show_sidebar,
             queued_mode: self.queued_mode,
             tool_labels: self.tool_labels,
+            wechat_enabled: self.wechat.persisted_enabled,
         };
         prefs.save();
     }

@@ -564,5 +564,6 @@ impl App {
                 content,
             });
         }
+        self.sync_wechat_state();
     }
 }

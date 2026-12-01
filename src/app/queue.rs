@@ -176,6 +176,7 @@ impl App {
                 was_concurrent,
             });
             self.busy = true;
+            self.sync_wechat_state();
             client.send(AcpCommand::Prompt {
                 prompt_id,
                 session_id: sid,
@@ -302,6 +303,7 @@ impl App {
             .finish_turn(&label, &stop_reason, usage.as_ref());
 
         if stop_reason == "cancelled" {
+            self.sync_wechat_state();
             let remaining = self.queued_messages.len();
             if remaining > 0 {
                 self.toast(
@@ -312,6 +314,8 @@ impl App {
                 );
             }
         } else {
+            self.notify_wechat_turn_finished();
+            self.sync_wechat_state();
             self.flush_next_queued_message();
         }
     }
@@ -358,6 +362,7 @@ impl App {
         self.transcript.finish_turn(&label, "error", None);
         self.transcript.push_notice(message.clone(), true);
         self.toast(message, true);
+        self.sync_wechat_state();
     }
 
     /// 打开 `/queue` 交互选择器，便于切换排队/插话模式及管理当前队列。

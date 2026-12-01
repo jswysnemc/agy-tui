@@ -24,6 +24,7 @@ mod theme;
 mod todo;
 mod transcript;
 mod ui;
+mod wechat;
 
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
@@ -32,7 +33,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use crossterm::cursor;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
@@ -50,6 +51,13 @@ use tokio::sync::mpsc;
 use crate::acp::{AcpClient, AcpEvent};
 use crate::app::{App, UserPrefs};
 use crate::ui::rows::ToolLabelStyle;
+use crate::wechat::{WechatEvent, cli::WechatCliArgs};
+
+#[derive(Subcommand, Debug)]
+enum RootCommand {
+    /// 微信接入管理与发文件子命令（login / send-file / send-text / status）
+    Wechat(WechatCliArgs),
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -58,6 +66,9 @@ use crate::ui::rows::ToolLabelStyle;
     about = "面向 Antigravity CLI (agy) 的高颜值轻量终端前端（附带兼容其他 ACP v1 后端）"
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<RootCommand>,
+
     /// ACP 后端命令（默认："agy acp"；支持附带参数如 "agy acp --sandbox"）
     #[arg(long, default_value = "agy acp")]
     cmd: String,
@@ -86,6 +97,14 @@ struct Cli {
     #[arg(long = "tool-labels")]
     tool_labels: Option<String>,
 
+    /// 启动时强制启用微信接入异步守护（覆盖配置）
+    #[arg(long, conflicts_with = "no_wechat")]
+    wechat: bool,
+
+    /// 启动时禁用微信接入异步守护（覆盖配置）
+    #[arg(long = "no-wechat", conflicts_with = "wechat")]
+    no_wechat: bool,
+
     /// 离线预览渲染效果（不启动后端，直接展示复杂表格/代码块/思考折叠样例）
     #[arg(long)]
     demo: bool,
@@ -94,6 +113,10 @@ struct Cli {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    // 1. 若指定了 wechat 子命令，执行一次性 CLI 操作后直接退出，不进入 TUI 备用屏
+    if let Some(RootCommand::Wechat(wx_args)) = cli.command {
+        return wechat::cli::run_cli(wx_args).await;
+    }
     let prefs = UserPrefs::load();
 
     let requested_theme = cli.theme.as_deref().unwrap_or(&prefs.theme);
@@ -131,6 +154,17 @@ async fn main() -> Result<()> {
         .unwrap_or(prefs.tool_labels);
     if local_agy && let Some(root) = paths::agy_brain_dir() { app.subagents.enable_local(root); }
 
+    // 2. 按配置异步启动微信接入守护（不阻塞终端初始化与首帧渲染）
+    let (wechat_tx, mut wechat_rx) = mpsc::unbounded_channel::<WechatEvent>();
+    let wechat_enabled = if cli.wechat {
+        true
+    } else if cli.no_wechat {
+        false
+    } else {
+        prefs.wechat_enabled
+    };
+    app.init_wechat(wechat_tx, !cli.demo && wechat_enabled, prefs.wechat_enabled);
+
     // 终端初始化与 panic 还原保护
     let orig_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -151,8 +185,16 @@ async fn main() -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    let result = run_loop(&mut terminal, &mut app, &mut event_rx, initial_events).await;
+    let result = run_loop(
+        &mut terminal,
+        &mut app,
+        &mut event_rx,
+        &mut wechat_rx,
+        initial_events,
+    )
+    .await;
 
+    app.shutdown_wechat();
     if let Some(client) = &app.client {
         client.shutdown().await;
     }
@@ -339,6 +381,7 @@ async fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<BufWriter<io::Stdout>>>,
     app: &mut App,
     event_rx: &mut mpsc::UnboundedReceiver<AcpEvent>,
+    wechat_rx: &mut mpsc::UnboundedReceiver<WechatEvent>,
     initial_events: Vec<Event>,
 ) -> Result<()> {
     let mut term_input = TerminalInputReader::spawn();
@@ -391,9 +434,13 @@ async fn run_loop(
             dirty = true;
         }
 
-        // 先非阻塞清空全部已到的 ACP 事件
+        // 先非阻塞清空全部已到的 ACP 与微信事件
         while let Ok(ev) = event_rx.try_recv() {
             app.handle_acp_event(ev);
+            dirty = true;
+        }
+        while let Ok(ev) = wechat_rx.try_recv() {
+            app.handle_wechat_event(ev);
             dirty = true;
         }
 
@@ -479,6 +526,15 @@ async fn run_loop(
                     dirty = true;
                     while let Ok(next_ev) = event_rx.try_recv() {
                         app.handle_acp_event(next_ev);
+                    }
+                }
+            }
+            maybe_wx = wechat_rx.recv() => {
+                if let Some(ev) = maybe_wx {
+                    app.handle_wechat_event(ev);
+                    dirty = true;
+                    while let Ok(next_ev) = wechat_rx.try_recv() {
+                        app.handle_wechat_event(next_ev);
                     }
                 }
             }

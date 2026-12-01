@@ -27,6 +27,26 @@ pub fn themes_dir() -> Option<PathBuf> {
     config_dir().map(|d| d.join("themes"))
 }
 
+/// 返回微信接入状态目录路径（存放登录凭证、最近上下文与单实例锁文件）。
+///
+/// 返回:
+/// - Unix: `$XDG_CONFIG_HOME/agy-tui/wechat` 或 `~/.config/agy-tui/wechat`
+/// - Windows: `%APPDATA%\agy-tui\wechat`
+pub fn wechat_state_dir() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("wechat"))
+}
+
+/// 返回微信入站图片/附件本地缓存目录路径。
+///
+/// 返回:
+/// - Unix: `$XDG_CACHE_HOME/agy-tui/wechat/inbound` 或 `~/.cache/agy-tui/wechat/inbound`
+/// - Windows: `%LOCALAPPDATA%\agy-tui\wechat\inbound`（回退系统临时目录）
+pub fn wechat_inbound_dir() -> PathBuf {
+    cache_dir()
+        .map(|d| d.join("wechat").join("inbound"))
+        .unwrap_or_else(|| std::env::temp_dir().join(APP_DIR_NAME).join("wechat").join("inbound"))
+}
+
 /// 按优先级返回旧版配置文件候选路径（仅用于首次升级时的只读兼容迁移，不再写入）。
 ///
 /// 返回:

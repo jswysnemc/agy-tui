@@ -586,6 +586,14 @@ impl Transcript {
         None
     }
 
+    /// 提取当前回合的最后一条非空助手正文（用于回合结束后向微信推送最终答复）。
+    ///
+    /// 返回:
+    /// - 命中时返回 `Some((entry_id, text))`，无正文时返回 `None`
+    pub fn last_turn_final_assistant_text(&self) -> Option<(u64, String)> {
+        format::last_turn_final_assistant_text(&self.entries)
+    }
+
     pub fn toggle_entry(&mut self, id: u64) -> bool {
         let mut collapsed = false;
         let mut matched = false;

@@ -71,6 +71,7 @@ impl App {
                 if let Some(client) = &self.client {
                     client.send(AcpCommand::ListSessions { cwd: None });
                 }
+                self.sync_wechat_state();
             }
             AcpEvent::SessionsListed(mut list) => {
                 list.sort_by(|a, b| {
@@ -96,9 +97,18 @@ impl App {
             }
             AcpEvent::PermissionRequested(req) => {
                 self.permission = Some((req, 0));
+                self.sync_wechat_state();
+                if let Some((req, _)) = &self.permission {
+                    self.notify_wechat_permission(req);
+                }
             }
             AcpEvent::ElicitationRequested(req) => {
-                self.elicitation = Some(super::ElicitationState::new(req));
+                let state = super::ElicitationState::new(req);
+                self.elicitation = Some(state);
+                self.sync_wechat_state();
+                if let Some(state) = &self.elicitation {
+                    self.notify_wechat_elicitation(state);
+                }
             }
             AcpEvent::PromptFinished {
                 prompt_id,
@@ -140,6 +150,7 @@ impl App {
                 self.todo_call_ids.clear();
                 self.transcript.push_notice(reason.clone(), true);
                 self.toast(reason, true);
+                self.sync_wechat_state();
             }
         }
     }
@@ -321,6 +332,7 @@ impl App {
             SessionUpdate::SessionTitle(title) => {
                 if !title.trim().is_empty() {
                     self.transcript.title = Some(title);
+                    self.sync_wechat_state();
                 }
             }
             SessionUpdate::Usage { used, size } => {

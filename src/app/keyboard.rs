@@ -25,6 +25,13 @@ impl App {
             return;
         }
 
+        // 0. 微信扫码登录浮层优先捕获按键（Esc 关闭 / R 刷新 / 验证码输入）
+        if self.wechat.login_overlay.is_some() {
+            self.windows_paste.reset();
+            self.handle_wechat_login_key(key);
+            return;
+        }
+
         // 1. 权限审批抽屉与代理提问表单优先
         if self.permission.is_some() {
             self.windows_paste.reset();
