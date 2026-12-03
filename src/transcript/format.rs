@@ -157,6 +157,30 @@ pub(super) fn export_conversation_markdown(entries: &[crate::transcript::Entry])
     out.join("\n\n---\n\n")
 }
 
+/// 【微信接入】【提取本轮末条正文】仅查找最近一条用户消息之后的最后一条非空助手正文条目。
+///
+/// 参数:
+/// - `entries`: 当前会话完整时间线条目切片
+///
+/// 返回:
+/// - 命中时返回 `Some((entry_id, trimmed_text))`，本轮无助手正文时返回 `None`
+pub(super) fn last_turn_final_assistant_text(
+    entries: &[crate::transcript::Entry],
+) -> Option<(u64, String)> {
+    for entry in entries.iter().rev() {
+        if matches!(entry.kind, crate::transcript::EntryKind::User { .. }) {
+            break;
+        }
+        if matches!(entry.kind, crate::transcript::EntryKind::Assistant { .. }) {
+            let trimmed = entry.text.trim();
+            if !trimmed.is_empty() {
+                return Some((entry.id, trimmed.to_string()));
+            }
+        }
+    }
+    None
+}
+
 /// 提取最近若干条用户提问的首行摘要供侧边栏跳转导航使用。
 pub(super) fn collect_user_prompts(
     entries: &[crate::transcript::Entry],

@@ -16,10 +16,12 @@ pub mod overlay_hits;
 pub mod rows;
 pub mod selection;
 pub mod sidebar;
+mod sidebar_workers;
 mod sticky_prompt;
 #[cfg(test)]
 mod tests;
 mod todo_bar;
+mod wechat_qr;
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -31,7 +33,10 @@ use ratatui::widgets::{Block, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use crate::acp::{PermissionRequest, SessionSummary};
-use crate::app::{ElicitationState, PendingImage, QueuedMode, SidebarSessionItem};
+use crate::app::{
+    ElicitationState, PendingImage, QueuedMode, SidebarSessionItem, SidebarWorkerItem,
+    WechatLoginOverlay,
+};
 use crate::background::BackgroundTask;
 use crate::completion::CompletionMenu;
 use crate::input::InputEditor;
@@ -191,7 +196,9 @@ pub struct ViewState<'a> {
     pub background_tasks: &'a [BackgroundTask],
     pub subagents: &'a [crate::subagent::Agent],
     pub recent_sessions: &'a [SessionSummary],
+    pub sidebar_workers: &'a [SidebarWorkerItem],
     pub sidebar_sessions: &'a [SidebarSessionItem],
+    pub active_worker_header: Option<&'a (String, String, String, bool)>,
     pub parallel_count: usize,
     pub completion_menu: Option<&'a CompletionMenu>,
     pub completion_selected: usize,
@@ -204,6 +211,7 @@ pub struct ViewState<'a> {
     pub picker: Option<&'a PickerState>,
     pub permission: Option<(&'a PermissionRequest, usize)>,
     pub elicitation: Option<&'a ElicitationState>,
+    pub wechat_login: Option<&'a WechatLoginOverlay>,
 }
 
 pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> FrameHits {
@@ -221,7 +229,12 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
     // 当存在多个活跃并行会话时，即使新建的当前会话尚无消息也保留双栏对话视图，确保右侧边栏实时可见可切换
     let is_home = view.transcript.entries.is_empty() && !view.busy && view.parallel_count <= 1;
     if is_home {
-        let hits = home::draw(frame, full, view);
+        let mut hits = home::draw(frame, full, view);
+        if let Some(wx) = view.wechat_login {
+            wechat_qr::draw(frame, full, wx);
+            hits.image_placements.clear();
+            hits.cursor_pos = None;
+        }
         crate::sanitize::sanitize_buffer(frame.buffer_mut());
         return hits;
     }
@@ -396,8 +409,9 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
     }
     // 1.1 在支持原生图形协议且无模态弹窗遮挡时，将所有与视口有交集的正文图片按可见行精确裁切为高清放置
     let mut image_placements: Vec<ImagePlacement> = Vec::new();
-    let allow_body_native =
-        view.picker.is_none() && term_image::detect_protocol().uses_native_graphics();
+    let allow_body_native = view.picker.is_none()
+        && view.wechat_login.is_none()
+        && term_image::detect_protocol().uses_native_graphics();
     if allow_body_native {
         let vis_end = scroll.saturating_add(visible_rows);
         for blk in &built.inline_images {
@@ -571,7 +585,9 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
                 background_tasks: view.background_tasks,
                 subagents: view.subagents,
                 started_at: view.started_at,
+                sidebar_workers: view.sidebar_workers,
                 sidebar_sessions: view.sidebar_sessions,
+                active_worker_header: view.active_worker_header,
                 tool_labels: view.tool_labels,
                 hover: view.hover,
             },
@@ -596,6 +612,10 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
     }
     if let Some(picker) = view.picker {
         overlay_hits.picker = overlay::draw_picker(frame, full, picker, view.hover);
+    }
+    if let Some(wx) = view.wechat_login {
+        wechat_qr::draw(frame, full, wx);
+        image_placements.clear();
     }
 
     // 帧缓冲兜底清洗控制字符，防止任何来源的裸 \r / ESC / C0 / C1 造成终端光标错位与残影

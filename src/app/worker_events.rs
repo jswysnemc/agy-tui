@@ -1,0 +1,547 @@
+//! 【Worker 编排】【独立后端 ACP 事件路由】处理来自 Worker 独立 `AcpClient` 的初始化握手、
+//! 会话就绪、模型/思考等级/模式自动配置、权限策略判定以及 Turn 完成回传触发。
+
+use crate::acp::{AcpCommand, AcpEvent, ConfigOption, ModeInfo, PermissionRequest};
+use crate::worker::{WorkerPermissionPolicy, WorkerRpcResponse, parse_worker_slot_key};
+
+use super::App;
+
+impl App {
+    /// 【Worker 编排】【路由 Worker ACP 事件】按 `backend_id` 分发独立后端的 ACP 事件到前台或后台槽位。
+    ///
+    /// 参数:
+    /// - `backend_id`: 产生该事件的 Worker ACP 后端编号（`>= 1`）
+    /// - `ev`: 收到的 ACP 事件
+    pub fn handle_worker_acp_event(&mut self, backend_id: u64, ev: AcpEvent) {
+        let Some(slot_key) = self.workers.backend_to_slot.get(&backend_id).cloned() else {
+            return;
+        };
+        let is_fg = self.active_backend_id == backend_id
+            && self.active_slot_key().as_deref() == Some(slot_key.as_str());
+
+        match ev {
+            AcpEvent::Initialized { .. } => {
+                let cwd = if is_fg {
+                    self.cwd.clone()
+                } else if let Some(slot) = self.parallel_sessions.get(&slot_key) {
+                    slot.cwd.clone()
+                } else {
+                    return;
+                };
+                if let Some(client) = self.client_for_backend(backend_id) {
+                    client.send(AcpCommand::NewSession { cwd });
+                }
+            }
+            AcpEvent::SessionReady {
+                session_id,
+                config_options,
+                modes,
+                current_mode,
+                current_model_name,
+                ..
+            } => {
+                self.on_worker_session_ready(
+                    backend_id,
+                    &slot_key,
+                    is_fg,
+                    session_id,
+                    config_options,
+                    modes,
+                    current_mode,
+                    current_model_name,
+                );
+            }
+            AcpEvent::SessionsListed(_) => {}
+            AcpEvent::Update { update, .. } => {
+                if is_fg {
+                    self.handle_session_update(update);
+                } else if let Some(slot) = self.parallel_sessions.get_mut(&slot_key) {
+                    slot.apply_update(update);
+                }
+            }
+            AcpEvent::PermissionRequested(req) => {
+                self.on_worker_permission_requested(backend_id, &slot_key, is_fg, req);
+            }
+            AcpEvent::ElicitationRequested(req) => {
+                if is_fg {
+                    self.elicitation = Some(super::ElicitationState::new(req));
+                } else if let Some(slot) = self.parallel_sessions.get_mut(&slot_key) {
+                    let name = slot.display_title();
+                    slot.elicitation = Some(super::ElicitationState::new(req));
+                    self.toast(format!("Worker [{name}] 等待提问回复，点击右侧栏处理"), false);
+                }
+            }
+            AcpEvent::PromptFinished {
+                prompt_id,
+                stop_reason,
+                usage,
+            } => {
+                if is_fg {
+                    self.handle_prompt_finished(prompt_id, stop_reason.clone(), usage);
+                } else if let Some(slot) = self.parallel_sessions.get_mut(&slot_key) {
+                    let _ = slot.finish_prompt(prompt_id, &stop_reason, usage.as_ref());
+                }
+                self.on_worker_turn_finished(&slot_key, &stop_reason, None);
+                self.dispatch_background_queued_prompts();
+            }
+            AcpEvent::PromptRejected { prompt_id, message } => {
+                if is_fg {
+                    self.handle_prompt_rejected(prompt_id, message.clone());
+                } else if let Some(slot) = self.parallel_sessions.get_mut(&slot_key) {
+                    slot.reject_prompt(prompt_id, message.clone());
+                }
+                self.on_worker_turn_finished(&slot_key, "rejected", Some(&message));
+                self.dispatch_background_queued_prompts();
+            }
+            AcpEvent::ConfigUpdated(opts) => {
+                self.on_worker_config_updated(&slot_key, is_fg, opts);
+            }
+            AcpEvent::Error(msg) => {
+                self.on_worker_error(&slot_key, is_fg, msg);
+            }
+            AcpEvent::Disconnected(reason) => {
+                self.on_worker_disconnected(backend_id, &slot_key, is_fg, reason);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_worker_session_ready(
+        &mut self,
+        backend_id: u64,
+        slot_key: &str,
+        is_fg: bool,
+        session_id: String,
+        config_options: Vec<ConfigOption>,
+        modes: Vec<ModeInfo>,
+        current_mode: Option<String>,
+        current_model_name: Option<String>,
+    ) {
+        // 1. 将会话 ID 与能力列表写入前台或后台 Worker 槽位
+        let (req_model, req_effort, req_mode, opts_ref, modes_ref) = if is_fg {
+            self.connecting = false;
+            self.transcript.session_id = Some(session_id.clone());
+            if !config_options.is_empty() {
+                self.config_options = config_options;
+            }
+            if !modes.is_empty() {
+                self.modes = modes;
+            }
+            if let Some(m) = current_mode {
+                self.current_mode = m;
+            }
+            if let Some(name) = current_model_name {
+                self.fallback_model_name = name;
+            }
+            let w = self.active_worker.as_ref();
+            (
+                w.and_then(|x| x.requested_model.clone()),
+                w.and_then(|x| x.requested_effort.clone()),
+                w.and_then(|x| x.requested_mode.clone()),
+                self.config_options.clone(),
+                self.modes.clone(),
+            )
+        } else if let Some(slot) = self.parallel_sessions.get_mut(slot_key) {
+            slot.connecting = false;
+            slot.session_id = session_id.clone();
+            slot.transcript.session_id = Some(session_id.clone());
+            if !config_options.is_empty() {
+                slot.config_options = config_options;
+            }
+            if !modes.is_empty() {
+                slot.modes = modes;
+            }
+            if let Some(m) = current_mode {
+                slot.current_mode = m;
+            }
+            if let Some(name) = current_model_name {
+                slot.fallback_model_name = name;
+            }
+            let w = slot.worker.as_ref();
+            (
+                w.and_then(|x| x.requested_model.clone()),
+                w.and_then(|x| x.requested_effort.clone()),
+                w.and_then(|x| x.requested_mode.clone()),
+                slot.config_options.clone(),
+                slot.modes.clone(),
+            )
+        } else {
+            return;
+        };
+
+        // 2. 匹配并下发 `--model` / `--effort` / `--mode` 配置
+        let mut acks: usize = 0;
+        let mut config_error: Option<String> = None;
+
+        if let Some(query) = req_model.as_deref() {
+            match resolve_config_value(&opts_ref, "model", query) {
+                Ok((config_id, value, already_set)) => {
+                    if !already_set
+                        && let Some(client) = self.client_for_backend(backend_id)
+                    {
+                        client.send(AcpCommand::SetConfigOption {
+                            session_id: session_id.clone(),
+                            config_id,
+                            value,
+                        });
+                        acks += 1;
+                    }
+                }
+                Err(err) => {
+                    config_error = Some(err);
+                }
+            }
+        }
+
+        if config_error.is_none()
+            && let Some(query) = req_effort.as_deref()
+        {
+            match resolve_config_value(&opts_ref, "thought_level", query) {
+                Ok((config_id, value, already_set)) => {
+                    if !already_set
+                        && let Some(client) = self.client_for_backend(backend_id)
+                    {
+                        client.send(AcpCommand::SetConfigOption {
+                            session_id: session_id.clone(),
+                            config_id,
+                            value,
+                        });
+                        acks += 1;
+                    }
+                }
+                Err(err) => {
+                    config_error = Some(err);
+                }
+            }
+        }
+
+        if config_error.is_none()
+            && let Some(query) = req_mode.as_deref()
+            && let Some(mode_id) = resolve_mode_id(&modes_ref, query)
+            && let Some(client) = self.client_for_backend(backend_id)
+        {
+            client.send(AcpCommand::SetMode {
+                session_id: session_id.clone(),
+                mode_id,
+            });
+        }
+
+        // 3. 若模型/思考等级匹配失败，明确报错并通知等待者或创建者，避免用错模型静默执行
+        if let Some(err) = config_error {
+            self.record_worker_notice(slot_key, is_fg, err.clone(), true);
+            if is_fg {
+                self.queued_messages.clear();
+            } else if let Some(slot) = self.parallel_sessions.get_mut(slot_key) {
+                slot.queued_messages.clear();
+            }
+            self.on_worker_turn_finished(slot_key, "config_error", Some(&err));
+            return;
+        }
+
+        if is_fg {
+            if let Some(w) = &mut self.active_worker {
+                w.pending_config_acks = acks;
+            }
+        } else if let Some(slot) = self.parallel_sessions.get_mut(slot_key)
+            && let Some(w) = &mut slot.worker
+        {
+            w.pending_config_acks = acks;
+        }
+
+        // 4. 无需等待配置回执时立即派发排队中的首条任务
+        if acks == 0 {
+            self.dispatch_worker_queued_if_ready(slot_key, is_fg);
+        }
+    }
+
+    fn on_worker_config_updated(
+        &mut self,
+        slot_key: &str,
+        is_fg: bool,
+        opts: Vec<ConfigOption>,
+    ) {
+        let ready_now = if is_fg {
+            if !opts.is_empty() {
+                self.config_options = opts;
+            }
+            if let Some(w) = &mut self.active_worker {
+                w.pending_config_acks = w.pending_config_acks.saturating_sub(1);
+                w.pending_config_acks == 0
+            } else {
+                false
+            }
+        } else if let Some(slot) = self.parallel_sessions.get_mut(slot_key) {
+            if !opts.is_empty() {
+                slot.config_options = opts;
+            }
+            if let Some(w) = &mut slot.worker {
+                w.pending_config_acks = w.pending_config_acks.saturating_sub(1);
+                w.pending_config_acks == 0
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if ready_now {
+            self.dispatch_worker_queued_if_ready(slot_key, is_fg);
+        }
+    }
+
+    fn on_worker_permission_requested(
+        &mut self,
+        backend_id: u64,
+        slot_key: &str,
+        is_fg: bool,
+        req: PermissionRequest,
+    ) {
+        let policy = if is_fg {
+            self.active_worker
+                .as_ref()
+                .map(|w| w.permission_policy)
+                .unwrap_or(WorkerPermissionPolicy::Ask)
+        } else {
+            self.parallel_sessions
+                .get(slot_key)
+                .and_then(|s| s.worker.as_ref())
+                .map(|w| w.permission_policy)
+                .unwrap_or(WorkerPermissionPolicy::Ask)
+        };
+
+        match policy {
+            WorkerPermissionPolicy::Auto => {
+                let option_id = req
+                    .options
+                    .iter()
+                    .find(|o| {
+                        let k = o.kind.to_ascii_lowercase();
+                        k.contains("allow") || k.contains("approve")
+                    })
+                    .or_else(|| req.options.first())
+                    .map(|o| o.option_id.clone());
+                if let Some(client) = self.client_for_backend(backend_id) {
+                    client.send(AcpCommand::AnswerPermission {
+                        rpc_id: req.rpc_id,
+                        option_id,
+                    });
+                }
+            }
+            WorkerPermissionPolicy::Deny => {
+                if let Some(client) = self.client_for_backend(backend_id) {
+                    client.send(AcpCommand::AnswerPermission {
+                        rpc_id: req.rpc_id,
+                        option_id: None,
+                    });
+                }
+            }
+            WorkerPermissionPolicy::Ask => {
+                if is_fg {
+                    self.permission = Some((req, 0));
+                } else if let Some(slot) = self.parallel_sessions.get_mut(slot_key) {
+                    let name = slot.display_title();
+                    slot.permission = Some((req, 0));
+                    self.toast(format!("Worker [{name}] 等待权限审批，点击右侧栏处理"), false);
+                }
+            }
+        }
+    }
+
+    fn on_worker_error(&mut self, slot_key: &str, is_fg: bool, msg: String) {
+        self.record_worker_notice(slot_key, is_fg, msg.clone(), true);
+        let was_configuring = if is_fg {
+            self.connecting = false;
+            if let Some(w) = &mut self.active_worker {
+                let pending = w.pending_config_acks > 0;
+                w.pending_config_acks = 0;
+                w.last_error = Some(msg.clone());
+                pending
+            } else {
+                false
+            }
+        } else if let Some(slot) = self.parallel_sessions.get_mut(slot_key) {
+            slot.connecting = false;
+            if let Some(w) = &mut slot.worker {
+                let pending = w.pending_config_acks > 0;
+                w.pending_config_acks = 0;
+                w.last_error = Some(msg.clone());
+                pending
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if was_configuring {
+            self.on_worker_turn_finished(slot_key, "config_error", Some(&msg));
+        }
+    }
+
+    fn on_worker_disconnected(
+        &mut self,
+        backend_id: u64,
+        slot_key: &str,
+        is_fg: bool,
+        reason: String,
+    ) {
+        self.workers.backend_to_slot.remove(&backend_id);
+        self.workers.clients.remove(&backend_id);
+        let already_closed = if is_fg {
+            self.active_worker.as_ref().is_some_and(|w| w.closed)
+        } else {
+            self.parallel_sessions
+                .get(slot_key)
+                .and_then(|s| s.worker.as_ref())
+                .is_some_and(|w| w.closed)
+        };
+        if already_closed {
+            return;
+        }
+        self.record_worker_notice(slot_key, is_fg, reason.clone(), true);
+        if is_fg {
+            self.connecting = false;
+            self.busy = false;
+            self.in_flight_prompts.clear();
+            self.queued_messages.clear();
+            self.permission = None;
+            self.elicitation = None;
+            if let Some(w) = &mut self.active_worker {
+                w.closed = true;
+                w.last_error = Some(reason.clone());
+            }
+        } else if let Some(slot) = self.parallel_sessions.get_mut(slot_key) {
+            slot.connecting = false;
+            slot.busy = false;
+            slot.in_flight_prompts.clear();
+            slot.queued_messages.clear();
+            slot.permission = None;
+            slot.elicitation = None;
+            if let Some(w) = &mut slot.worker {
+                w.closed = true;
+                w.last_error = Some(reason.clone());
+            }
+        }
+        if let Some(wid) = parse_worker_slot_key(slot_key) {
+            self.workers.resolve_waiters(
+                wid,
+                WorkerRpcResponse::Err {
+                    message: format!("Worker {wid} 后端断开连接: {reason}"),
+                },
+            );
+        }
+    }
+
+    fn record_worker_notice(&mut self, slot_key: &str, is_fg: bool, msg: String, is_error: bool) {
+        if is_fg {
+            self.transcript.push_notice(msg.clone(), is_error);
+            self.toast(msg, is_error);
+        } else if let Some(slot) = self.parallel_sessions.get_mut(slot_key) {
+            slot.transcript.push_notice(msg, is_error);
+        }
+    }
+
+    fn dispatch_worker_queued_if_ready(&mut self, slot_key: &str, is_fg: bool) {
+        if is_fg {
+            if !self.is_generating()
+                && !self.connecting
+                && self
+                    .active_worker
+                    .as_ref()
+                    .is_none_or(|w| w.pending_config_acks == 0 && !w.closed)
+                && let Some(msg) = self.queued_messages.pop_front()
+            {
+                self.dispatch_prompt(msg);
+            }
+        } else {
+            let _ = slot_key;
+            self.dispatch_background_queued_prompts();
+        }
+    }
+}
+
+/// 在 ACP `config_options` 中按精确或子串匹配目标配置值（如 `model` 或 `thought_level`）。
+///
+/// 参数:
+/// - `opts`: ACP 返回的配置项列表
+/// - `target_kind`: 目标配置类别/ID（`"model"` 或 `"thought_level"`）
+/// - `query`: 用户输入的 ID 或名称关键词
+///
+/// 返回:
+/// - `Ok((config_id, resolved_value, already_active))` 或带可选值列表的 `Err`
+fn resolve_config_value(
+    opts: &[ConfigOption],
+    target_kind: &str,
+    query: &str,
+) -> Result<(String, String, bool), String> {
+    let q = query.trim();
+    let q_lower = q.to_ascii_lowercase();
+    let Some(opt) = opts.iter().find(|c| {
+        c.id == target_kind
+            || c.category == target_kind
+            || (target_kind == "thought_level" && c.id == "reasoning_effort")
+    }) else {
+        // 部分自定义 ACP 后端不提前上报选项列表，此时直接按原始 ID 下发尝试
+        return Ok((target_kind.to_string(), q.to_string(), false));
+    };
+
+    if opt.options.is_empty() {
+        let same = opt.current_value.eq_ignore_ascii_case(q);
+        return Ok((opt.id.clone(), q.to_string(), same));
+    }
+    // 1. 优先精确匹配 value 或 name
+    if let Some(c) = opt
+        .options
+        .iter()
+        .find(|o| o.value.eq_ignore_ascii_case(q) || o.name.eq_ignore_ascii_case(q))
+    {
+        return Ok((
+            opt.id.clone(),
+            c.value.clone(),
+            opt.current_value == c.value,
+        ));
+    }
+    // 2. 其次按子串模糊匹配 value 或 name
+    if let Some(c) = opt.options.iter().find(|o| {
+        o.value.to_ascii_lowercase().contains(&q_lower)
+            || o.name.to_ascii_lowercase().contains(&q_lower)
+    }) {
+        return Ok((
+            opt.id.clone(),
+            c.value.clone(),
+            opt.current_value == c.value,
+        ));
+    }
+    let choices: Vec<String> = opt
+        .options
+        .iter()
+        .map(|o| {
+            if o.name.is_empty() || o.name == o.value {
+                o.value.clone()
+            } else {
+                format!("{} ({})", o.value, o.name)
+            }
+        })
+        .collect();
+    Err(format!(
+        "目标 ACP 后端未找到 {target_kind}='{q}'，可选项: {}",
+        choices.join(", ")
+    ))
+}
+
+fn resolve_mode_id(modes: &[ModeInfo], query: &str) -> Option<String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let q_lower = q.to_ascii_lowercase();
+    modes
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(q) || m.name.eq_ignore_ascii_case(q))
+        .or_else(|| {
+            modes.iter().find(|m| {
+                m.id.to_ascii_lowercase().contains(&q_lower)
+                    || m.name.to_ascii_lowercase().contains(&q_lower)
+            })
+        })
+        .map(|m| m.id.clone())
+        .or_else(|| Some(q.to_string()))
+}

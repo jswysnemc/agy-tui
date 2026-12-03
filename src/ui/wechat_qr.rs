@@ -1,0 +1,162 @@
+//! 【微信接入】【TUI 扫码弹窗】在终端模态浮层中以高对比度 Unicode 半块矩阵渲染微信登录二维码。
+
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+use unicode_width::UnicodeWidthStr;
+
+use crate::app::WechatLoginOverlay;
+use crate::linebreak;
+use crate::theme;
+use crate::wechat::login::WechatLoginPhase;
+
+/// 绘制居中的微信扫码登录模态弹窗（支持深浅色终端清晰扫码与验证码输入）。
+///
+/// 参数:
+/// - `frame`: ratatui 渲染帧
+/// - `full`: 终端完整区域
+/// - `overlay`: 当前微信扫码登录浮层状态
+pub fn draw(frame: &mut Frame, full: Rect, overlay: &WechatLoginOverlay) {
+    let p = theme::palette();
+    let qr_w = overlay
+        .qr_lines
+        .iter()
+        .map(|l| l.width())
+        .max()
+        .unwrap_or(32) as u16;
+    let qr_h = overlay.qr_lines.len() as u16;
+
+    // 1. 按二维码实际尺寸计算紧凑居中弹窗区域
+    let need_w = (qr_w.saturating_add(6)).max(46);
+    let extra_h: u16 = if overlay.phase == WechatLoginPhase::NeedVerifyCode {
+        8
+    } else {
+        6
+    };
+    let need_h = qr_h.saturating_add(extra_h).max(12);
+    let popup_w = need_w.min(full.width.saturating_sub(2)).max(24);
+    let popup_h = need_h.min(full.height.saturating_sub(2)).max(10);
+    let x = full.x + full.width.saturating_sub(popup_w) / 2;
+    let y = full.y + full.height.saturating_sub(popup_h) / 2;
+    let popup = Rect::new(x, y, popup_w, popup_h);
+
+    frame.render_widget(Clear, popup);
+
+    let phase_style = match overlay.phase {
+        WechatLoginPhase::Failed | WechatLoginPhase::Expired => theme::error(),
+        WechatLoginPhase::Scanned | WechatLoginPhase::NeedVerifyCode => theme::warn(),
+        WechatLoginPhase::Loading | WechatLoginPhase::Waiting => theme::accent(),
+    };
+    let title = Line::from(vec![
+        Span::styled(" 微信扫码接入 ", theme::accent_bold()),
+        Span::styled(format!("· {} ", phase_badge(overlay.phase)), phase_style),
+    ]);
+    let footer_hint = if overlay.phase == WechatLoginPhase::NeedVerifyCode {
+        " 输入验证码后 Enter 提交 · Esc 关闭 "
+    } else {
+        " R 刷新二维码 · C 复制链接 · Esc 关闭 "
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::accent())
+        .title_top(title)
+        .title_bottom(Line::from(Span::styled(footer_hint, theme::faint())).alignment(Alignment::Right))
+        .style(Style::new().bg(p.panel_bg).fg(p.text));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if inner.height < 3 || inner.width < 12 {
+        return;
+    }
+
+    // 2. 组装二维码矩阵（强制白底黑块保证所有深浅色终端均可扫码）与状态说明
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(usize::from(inner.height));
+    let qr_style = Style::new().fg(Color::Black).bg(Color::White);
+    let max_qr_rows = usize::from(inner.height.saturating_sub(
+        if overlay.phase == WechatLoginPhase::NeedVerifyCode {
+            5
+        } else {
+            3
+        },
+    ));
+
+    if overlay.qr_lines.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(
+            Line::from(Span::styled(
+                linebreak::clip(&overlay.message, inner.width.saturating_sub(2)),
+                phase_style,
+            ))
+            .alignment(Alignment::Center),
+        );
+    } else {
+        let too_small = overlay.qr_lines.len() > max_qr_rows || qr_w > inner.width;
+        if too_small {
+            lines.push(Line::raw(""));
+            lines.push(
+                Line::from(Span::styled(
+                    "终端窗口尺寸不足以完整展示二维码，请放大窗口或按 C 复制链接 / 运行 agy-tui wechat login",
+                    theme::warn(),
+                ))
+                .alignment(Alignment::Center),
+            );
+        } else {
+            for row in &overlay.qr_lines {
+                lines.push(Line::from(Span::styled(row.clone(), qr_style)).alignment(Alignment::Center));
+            }
+        }
+        lines.push(Line::raw(""));
+        lines.push(
+            Line::from(Span::styled(
+                linebreak::clip(&overlay.message, inner.width.saturating_sub(2)),
+                phase_style,
+            ))
+            .alignment(Alignment::Center),
+        );
+    }
+
+    if !overlay.qr_url.is_empty() && lines.len() < usize::from(inner.height) {
+        let clipped_url = linebreak::clip(&overlay.qr_url, inner.width.saturating_sub(2));
+        lines.push(Line::from(Span::styled(clipped_url, theme::faint())).alignment(Alignment::Center));
+    }
+
+    // 3. 若微信触发安全验证码，展示单行验证码输入槽
+    if overlay.phase == WechatLoginPhase::NeedVerifyCode
+        && lines.len() + 1 < usize::from(inner.height)
+    {
+        lines.push(Line::raw(""));
+        let input_text = if overlay.verify_input.is_empty() {
+            "请直接输入手机收到的验证码…".to_string()
+        } else {
+            overlay.verify_input.clone()
+        };
+        let input_style = if overlay.verify_input.is_empty() {
+            theme::faint()
+        } else {
+            Style::new().fg(p.text).add_modifier(Modifier::BOLD)
+        };
+        lines.push(
+            Line::from(vec![
+                Span::styled("验证码: ", theme::accent_bold()),
+                Span::styled(input_text, input_style),
+            ])
+            .alignment(Alignment::Center),
+        );
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn phase_badge(phase: WechatLoginPhase) -> &'static str {
+    match phase {
+        WechatLoginPhase::Loading => "加载中",
+        WechatLoginPhase::Waiting => "等待扫码",
+        WechatLoginPhase::Scanned => "已扫码",
+        WechatLoginPhase::NeedVerifyCode => "需验证码",
+        WechatLoginPhase::Expired => "已过期",
+        WechatLoginPhase::Failed => "失败",
+    }
+}

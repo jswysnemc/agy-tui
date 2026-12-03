@@ -11,7 +11,7 @@ use ratatui::widgets::Paragraph;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{SessionLiveStatus, SidebarSessionItem};
+use crate::app::{SessionLiveStatus, SidebarSessionItem, SidebarWorkerItem};
 use crate::background::BackgroundTask;
 use crate::linebreak;
 use crate::theme;
@@ -48,7 +48,9 @@ pub struct SidebarData<'a> {
     pub background_tasks: &'a [BackgroundTask],
     pub subagents: &'a [crate::subagent::Agent],
     pub started_at: Instant,
+    pub sidebar_workers: &'a [SidebarWorkerItem],
     pub sidebar_sessions: &'a [SidebarSessionItem],
+    pub active_worker_header: Option<&'a (String, String, String, bool)>,
     pub tool_labels: ToolLabelStyle,
     pub hover: &'a HoverTarget,
 }
@@ -84,16 +86,26 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
     let mut jump_marks: Vec<(usize, u64)> = Vec::new();
     let mut session_marks: Vec<(usize, String)> = Vec::new();
 
-    // 1. 会话
-    let title = data
-        .transcript
-        .title
-        .as_deref()
-        .filter(|t| !t.trim().is_empty())
-        .unwrap_or("未命名会话");
-    lines.push(Line::styled(linebreak::clip(title, w), theme::side_title()));
-    if let Some(sid) = &data.transcript.session_id {
-        lines.push(Line::styled(format!("  #{}", short_id(sid)), theme::dim()));
+    // 1. 会话（查看 Worker 时在顶部明确标识协议与创建者）
+    if let Some((w_name, w_acp, parent_short, closed)) = data.active_worker_header {
+        let heading = format!("Worker · {w_name}");
+        lines.push(Line::styled(linebreak::clip(&heading, w), theme::accent_bold()));
+        let mut w_meta = format!("  ACP {w_acp} · 父 {parent_short}");
+        if *closed {
+            w_meta.push_str(" · 已关闭");
+        }
+        lines.push(Line::styled(linebreak::clip(&w_meta, w), theme::dim()));
+    } else {
+        let title = data
+            .transcript
+            .title
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or("未命名会话");
+        lines.push(Line::styled(linebreak::clip(title, w), theme::side_title()));
+        if let Some(sid) = &data.transcript.session_id {
+            lines.push(Line::styled(format!("  #{}", short_id(sid)), theme::dim()));
+        }
     }
     let mut meta = format!("  模式 {}", data.mode_label);
     if let Some(tier) = data.tier {
@@ -402,6 +414,19 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
         }
     }
 
+    // 5.5 Workers 独立分区（由 `agy-tui worker spawn` 创建的并行 Worker，与普通会话清晰隔离）
+    let spin_idx = ((data.started_at.elapsed().as_millis() / 250) as usize) % BG_SPINNER.len();
+    let spinner = BG_SPINNER[spin_idx];
+    super::sidebar_workers::append_workers_section(
+        &mut lines,
+        &mut session_marks,
+        data.sidebar_workers,
+        w,
+        spinner,
+        data.hover,
+        hover_bg,
+    );
+
     // 6. 最近会话（融合实时并行会话与历史冷会话，清晰区分 待输入 / 运行中 / 已激活 / 未激活）
     if !data.sidebar_sessions.is_empty() {
         lines.push(Line::default());
@@ -436,8 +461,6 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
         }
         lines.push(Line::from(header_spans));
 
-        let spin_idx = ((data.started_at.elapsed().as_millis() / 250) as usize) % BG_SPINNER.len();
-        let spinner = BG_SPINNER[spin_idx];
         // 左侧固定 4 列（2 列焦点箭头 + 2 列状态符号），右侧预留状态徽标或时间
         let content_room = usize::from(w.saturating_sub(4));
         for s in data.sidebar_sessions.iter().take(10) {

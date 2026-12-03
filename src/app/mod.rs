@@ -1,6 +1,8 @@
 //! 应用核心状态机：整合 ACP 异步事件、键盘/鼠标交互、斜杠命令与用户偏好持久化。
 
+mod acp_pool;
 mod commands;
+mod demo;
 mod elicitation;
 mod events;
 mod keyboard;
@@ -12,10 +14,24 @@ mod session_slot;
 mod sessions;
 #[cfg(test)]
 mod sessions_tests;
+mod wechat;
+mod wechat_commands;
+mod wechat_sessions;
+#[cfg(test)]
+mod wechat_tests;
+mod worker_events;
+mod worker_reply;
+mod workers;
+#[cfg(test)]
+mod workers_tests;
 
+pub use acp_pool::WorkerManager;
 pub use elicitation::ElicitationState;
 pub use queue::{InFlightPrompt, QueuedMessage, QueuedMode};
-pub use session_slot::{SessionLiveStatus, SessionSlot, SidebarSessionItem};
+pub use session_slot::{
+    SessionLiveStatus, SessionSlot, SidebarSessionItem, SidebarWorkerItem, WorkerMeta,
+};
+pub use wechat::{WechatLoginOverlay, WechatRuntime};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -24,7 +40,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::acp::{
     AcpClient, ConfigOption, ModeInfo, PermissionRequest, SessionSummary, SlashCommandInfo,
-    ToolDiff,
 };
 use crate::background::BackgroundTracker;
 use crate::clipboard::LoadedImage;
@@ -49,6 +64,8 @@ pub struct UserPrefs {
     pub queued_mode: QueuedMode,
     #[serde(default)]
     pub tool_labels: ToolLabelStyle,
+    #[serde(default)]
+    pub wechat_enabled: bool,
 }
 
 fn default_theme_id() -> String {
@@ -67,6 +84,7 @@ impl Default for UserPrefs {
             show_sidebar: true,
             queued_mode: QueuedMode::default(),
             tool_labels: ToolLabelStyle::default(),
+            wechat_enabled: false,
         }
     }
 }
@@ -122,6 +140,7 @@ const LOCAL_COMMANDS: &[(&str, &str)] = &[
     ("image", "粘贴剪贴板图片或附加本地图片路径 (/image [路径])"),
     ("theme", "切换配色主题（支持 /theme reload | export [名] | dir）"),
     ("tools", "切换工具描述风格 (zh 中文 / en 语义英文如 Ran·Read·Edited)"),
+    ("wechat", "配置微信接入（扫码登录 / 开关守护 / 查看状态）"),
     ("bg", "切换铺底色 / 透明继承终端背景"),
     ("sidebar", "显示 / 隐藏右侧边栏 (Ctrl+B)"),
     ("todo", "展开 / 收起任务清单 (Ctrl+T)"),
@@ -139,6 +158,12 @@ pub struct PendingImage {
 
 pub struct App {
     pub client: Option<AcpClient>,
+    /// 当前前台会话所绑定的 ACP 后端编号（`0` 为宿主默认后端，`>0` 为 Worker 独立后端）
+    pub active_backend_id: u64,
+    /// 当前前台若正在查看 Worker 会话则携带其编排元数据
+    pub active_worker: Option<WorkerMeta>,
+    /// 多 ACP Worker 运行时管理器（独立后端池、控制通道环境与 `--wait` 等待者）
+    pub workers: WorkerManager,
     pub transcript: Transcript,
     pub editor: InputEditor,
     pub cwd: String,
@@ -191,6 +216,7 @@ pub struct App {
     pub theme_preview_origin: Option<(String, bool)>,
     pub permission: Option<(PermissionRequest, usize)>,
     pub elicitation: Option<ElicitationState>,
+    pub wechat: WechatRuntime,
     pub last_ctrl_c: Option<Instant>,
     pub should_quit: bool,
     pub md_cache: MdCache,
@@ -207,6 +233,9 @@ impl App {
     ) -> Self {
         let mut app = Self {
             client,
+            active_backend_id: 0,
+            active_worker: None,
+            workers: WorkerManager::default(),
             transcript: Transcript::new(),
             editor: InputEditor::new(),
             cwd,
@@ -266,6 +295,7 @@ impl App {
             theme_preview_origin: None,
             permission: None,
             elicitation: None,
+            wechat: WechatRuntime::default(),
             last_ctrl_c: None,
             should_quit: false,
             md_cache: MdCache::new(),
@@ -275,148 +305,6 @@ impl App {
             app.load_demo_content();
         }
         app
-    }
-
-    pub fn load_demo_content(&mut self) {
-        self.transcript.session_id = Some("demo-8a9f2c11".into());
-        self.transcript.title = Some("无限工作台重启锁屏无锁图标分析".into());
-        self.transcript.context_used = 18_400;
-        self.transcript.context_window = 1_048_576;
-        self.transcript.total_input = 16_000;
-        self.transcript.total_output = 2_400;
-        self.transcript.total_cached_read = 11_200;
-        self.tier = Some("Google AI Ultra".into());
-
-        let now = chrono::Local::now();
-        self.recent_sessions = vec![
-            SessionSummary {
-                session_id: "demo-8a9f2c11".into(),
-                cwd: self.cwd.clone(),
-                title: "无限工作台重启锁屏无锁图标分析".into(),
-                updated_at: (now - chrono::Duration::minutes(3)).to_rfc3339(),
-            },
-            SessionSummary {
-                session_id: "demo-3c71b402".into(),
-                cwd: self.cwd.clone(),
-                title: "优化 Windows 多行粘贴与原子芯片删除".into(),
-                updated_at: (now - chrono::Duration::hours(2)).to_rfc3339(),
-            },
-            SessionSummary {
-                session_id: "demo-9f02a718".into(),
-                cwd: r"D:\Code\Systemui-dev".into(),
-                title: "Android SystemUI 锁屏过渡动画排查".into(),
-                updated_at: (now - chrono::Duration::days(1)).to_rfc3339(),
-            },
-        ];
-
-        self.transcript.push_user(
-            "请给出无限工作台重启锁屏无锁图标的根因修复方案汇总。".into(),
-            Vec::new(),
-        );
-        self.transcript.update_plan(vec![
-            crate::acp::PlanItem {
-                content: "定位锁屏过渡动画冷订阅状态流".into(),
-                status: "completed".into(),
-            },
-            crate::acp::PlanItem {
-                content: "补齐 OFF -> LOCKSCREEN 终态输出".into(),
-                status: "completed".into(),
-            },
-            crate::acp::PlanItem {
-                content: "补充 DeviceEntryIconViewModel 归并条件".into(),
-                status: "in_progress".into(),
-            },
-            crate::acp::PlanItem {
-                content: "汇总验证步骤与回归检查项".into(),
-                status: "pending".into(),
-            },
-        ]);
-        self.transcript.append_thought(
-            "检查 OffToLockscreenTransitionViewModel 与 DeviceEntryIconViewModel：\n\
-             1. OffToLockscreenTransitionViewModel 缺少 onFinish = { 1f }，导致冷订阅晚于 FINISHED 时停留在 0f。\n\
-             2. DeviceEntryIconViewModel.transitionAlpha 未订阅 isFinishedIn(LOCKSCREEN)。\n\
-             汇总成清晰方案并给出验证方式。",
-        );
-        self.transcript.finish_open_thoughts();
-        self.transcript.upsert_tool(
-            "call_demo_read".into(),
-            Some("read_file".into()),
-            Some(r"D:\Code\Systemui-dev\src\com\android\systemui\keyguard\ui\viewmodel\OffToLockscreenTransitionViewModel.kt".into()),
-            Some("read".into()),
-            Some("completed".into()),
-            Some(serde_json::json!({
-                "Path": "D:/Code/Systemui-dev/src/com/android/systemui/keyguard/ui/viewmodel/OffToLockscreenTransitionViewModel.kt",
-                "StartLine": 44,
-                "EndLine": 49
-            })),
-            Some("44: val lockscreenAlpha: Flow<Float> =\n45:     transitionAnimation.sharedFlow(\n46:         duration = 250.milliseconds,\n47:         onStep = { it },\n48:     )\n".into()),
-            Vec::new(),
-        );
-        self.transcript.upsert_tool(
-            "call_demo_cmd".into(),
-            Some("run_command".into()),
-            Some("cargo test --release && git status -sb".into()),
-            Some("execute".into()),
-            Some("completed".into()),
-            Some(serde_json::json!({ "CommandLine": "cargo test --release && git status -sb" })),
-            Some("test result: ok. 17 passed; 0 failed".into()),
-            Vec::new(),
-        );
-        self.transcript.upsert_tool(
-            "call_demo_1".into(),
-            Some("edit_file".into()),
-            Some("OffToLockscreenTransitionViewModel.kt".into()),
-            Some("edit".into()),
-            Some("completed".into()),
-            Some(serde_json::json!({ "Path": "D:/Code/Systemui-dev/src/com/android/systemui/keyguard/ui/viewmodel/OffToLockscreenTransitionViewModel.kt" })),
-            None,
-            vec![ToolDiff {
-                path: r"D:\Code\Systemui-dev\src\com\android\systemui\keyguard\ui\viewmodel\OffToLockscreenTransitionViewModel.kt".into(),
-                old_text: "val lockscreenAlpha: Flow<Float> =\n    transitionAnimation.sharedFlow(\n        duration = 250.milliseconds,\n        onStep = { it },\n    )\n".into(),
-                new_text: "val lockscreenAlpha: Flow<Float> =\n    transitionAnimation.sharedFlow(\n        duration = 250.milliseconds,\n        onStep = { it },\n        onFinish = { 1f },\n    )\n".into(),
-            }],
-        );
-        let demo_img_id = self.transcript.upsert_tool(
-            "call_demo_img".into(),
-            Some("read_file".into()),
-            Some("demo-state-machine.png".into()),
-            Some("read".into()),
-            Some("completed".into()),
-            None,
-            None,
-            Vec::new(),
-        );
-        self.transcript.attach_tool_images(
-            demo_img_id,
-            vec![crate::acp::ToolImage {
-                path: None,
-                mime_type: Some("image/png".into()),
-                base64_data: Some(crate::term_image::generate_demo_png_base64()),
-            }],
-        );
-        self.transcript.append_assistant(
-            "## 修复方案输出\n\n\
-             | 字段 | 内容 |\n\
-             | --- | --- |\n\
-             | **方案属性** | 切中根因方案（Root-Cause Fix）— 从源头补齐 `OFF -> LOCKSCREEN` 终态输出并消除 `DeviceEntryIconViewModel.transitionAlpha` 懒加载冷订阅与 `finishedKeyguardState` 的异步竞态窗口。 |\n\
-             | **关键调用链** | `KeyguardViewMediator.handleBootInteractor()` → `KeyguardTransitionBootInteractor.start()` → `OffToLockscreenTransitionViewModel.deviceEntryParentViewAlpha` → `DeviceEntryIconViewBinder.bind()` |\n\
-             | **同语义对齐** | 已对齐：[KeyguardRootViewModel.kt:186-219](file:///D:/Code/Systemui-dev/KeyguardRootViewModel.kt)、[KeyguardQuickAffordancesCombinedViewModel.kt:89-111](file:///D:/Code/Systemui-dev/KeyguardQuickAffordancesCombinedViewModel.kt) |\n\
-             | **改动点** | 1. [OffToLockscreenTransitionViewModel.kt:45-51](file:///D:/Code/Systemui-dev/OffToLockscreenTransitionViewModel.kt) 补充 `onFinish = { 1f }`；2. [DeviceEntryIconViewModel.kt:95-100](file:///D:/Code/Systemui-dev/DeviceEntryIconViewModel.kt) 在 `merge` 中合入 `isFinishedIn(KeyguardState.LOCKSCREEN)` |\n\
-             | **归属与门控** | **LSSI 共性**，所有 LSSI/Malibu 机型通用；共性问题，**不加门控**。 |\n\n\
-             ### 关键改动预览\n\n\
-             ```kotlin\n\
-             // OffToLockscreenTransitionViewModel.kt\n\
-             val lockscreenAlpha: Flow<Float> =\n\
-             \x20   transitionAnimation.sharedFlow(\n\
-             \x20       duration = 250.milliseconds,\n\
-             \x20       onStep = { it },\n\
-             \x20       onFinish = { 1f }, // 补齐终态，避免冷订阅漏收\n\
-             \x20   )\n\
-             ```\n\n\
-             > 注：点击上方 `◇ 思考` 或 `✓ 读取` 可原地展开细节；输入 `/theme` 可实时切换 6 套配色主题。",
-        );
-        self.transcript
-            .finish_turn("Gemini 4 Neon · High", "end_turn", None);
     }
 
     pub fn toast(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -513,7 +401,8 @@ impl App {
         if self.busy || self.connecting {
             return;
         }
-        if self.async_turn_last_event.is_none() {
+        let was_idle = self.async_turn_last_event.is_none();
+        if was_idle {
             self.transcript.begin_turn();
             // 若当前展示的是非错误提示（如“后台任务已完成”），让位于实时流光状态行
             if self.toast.as_ref().is_some_and(|(_, is_err, _)| !*is_err) {
@@ -522,6 +411,9 @@ impl App {
         }
         self.async_turn_last_event = Some(Instant::now());
         self.async_turn_saw_usage = false;
+        if was_idle {
+            self.sync_wechat_state();
+        }
     }
 
     /// 结束当前异步续答回合，闭合未结束的思考块并写入 `▣` 轮次结束行。
@@ -532,6 +424,8 @@ impl App {
         self.async_turn_saw_usage = false;
         let label = self.turn_done_model_label();
         self.transcript.finish_turn(&label, "end_turn", None);
+        self.notify_wechat_turn_finished();
+        self.sync_wechat_state();
         self.flush_next_queued_message();
     }
 
@@ -656,7 +550,9 @@ impl App {
             .cloned()
             .collect();
         let background_tasks = self.background.running_tasks();
+        let sidebar_workers = self.build_sidebar_workers();
         let sidebar_sessions = self.build_sidebar_sessions();
+        let active_worker_header = self.active_worker_header_info();
         let parallel_count = self.parallel_session_count();
         let queued_head_preview = self.queued_messages.front().map(QueuedMessage::preview);
         let view = ViewState {
@@ -682,7 +578,9 @@ impl App {
             background_tasks: &background_tasks,
             subagents: &self.subagents.agents,
             recent_sessions: &self.recent_sessions,
+            sidebar_workers: &sidebar_workers,
             sidebar_sessions: &sidebar_sessions,
+            active_worker_header: active_worker_header.as_ref(),
             parallel_count,
             completion_menu: completion_menu.as_ref(),
             completion_selected: self.completion_selected,
@@ -695,6 +593,7 @@ impl App {
             picker: self.picker.as_ref(),
             permission,
             elicitation: self.elicitation.as_ref(),
+            wechat_login: self.wechat.login_overlay.as_ref(),
         };
         let hits = crate::ui::draw(frame, &view, &mut self.md_cache);
         if self.auto_follow {
@@ -717,6 +616,7 @@ impl App {
             show_sidebar: self.show_sidebar,
             queued_mode: self.queued_mode,
             tool_labels: self.tool_labels,
+            wechat_enabled: self.wechat.persisted_enabled,
         };
         prefs.save();
     }

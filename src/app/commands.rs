@@ -117,7 +117,22 @@ impl App {
                 true
             }
             "new" | "clear" => {
-                self.start_new_session();
+                if arg.is_empty() {
+                    self.start_new_session();
+                } else {
+                    let workspaces = self.collect_known_workspaces();
+                    match crate::wechat::commands::resolve_workspace_input(arg, &self.cwd, &workspaces) {
+                        crate::wechat::commands::WorkspaceResolution::Found(path) => {
+                            self.start_new_session_in_cwd(path);
+                        }
+                        crate::wechat::commands::WorkspaceResolution::Ambiguous(_) => {
+                            self.toast("匹配到多个工作区，请输入完整目录路径", true);
+                        }
+                        crate::wechat::commands::WorkspaceResolution::NotFound(p) => {
+                            self.toast(format!("未找到工作区目录：{p}"), true);
+                        }
+                    }
+                }
                 true
             }
             "image" | "img" | "paste" => {
@@ -138,6 +153,10 @@ impl App {
             }
             "tools" | "tool-labels" => {
                 self.handle_tool_labels_command(arg);
+                true
+            }
+            "wechat" | "wx" => {
+                self.handle_wechat_command(arg);
                 true
             }
             "bg" => {
@@ -307,11 +326,54 @@ impl App {
         self.toast(format!("工具描述风格已切换为：{}", style.label()), false);
     }
 
+    /// 【微信接入】【命令分发】处理 `/wechat [on|off|toggle|auto on|auto off|login|status|logout]` 命令。
+    ///
+    /// 参数:
+    /// - `arg`: 命令参数字符串
+    fn handle_wechat_command(&mut self, arg: &str) {
+        let sub = arg.trim().to_ascii_lowercase();
+        let mut tokens = sub.split_whitespace();
+        let first = tokens.next().unwrap_or("");
+        let second = tokens.next().unwrap_or("");
+        match first {
+            "" => self.open_wechat_picker(),
+            "on" | "enable" | "start" => self.set_wechat_session_enabled(true),
+            "off" | "disable" | "stop" => self.set_wechat_session_enabled(false),
+            "toggle" => self.set_wechat_session_enabled(!self.wechat.enabled),
+            "auto" | "default" => match second {
+                "" | "toggle" => self.set_wechat_default_enabled(!self.wechat.persisted_enabled),
+                "on" | "enable" | "true" => self.set_wechat_default_enabled(true),
+                "off" | "disable" | "false" => self.set_wechat_default_enabled(false),
+                _ => self.toast("用法: /wechat auto [on|off|toggle]", true),
+            },
+            "login" | "qr" | "qrcode" => self.open_wechat_login_overlay(),
+            "logout" | "disconnect" => self.logout_wechat(),
+            "status" => {
+                let status = self.wechat.state.label();
+                let auto_label = if self.wechat.persisted_enabled {
+                    "开"
+                } else {
+                    "关"
+                };
+                self.toast(
+                    format!("微信接入：{status} · 启动默认自动接入：{auto_label}"),
+                    false,
+                );
+            }
+            _ => {
+                self.toast(
+                    "用法: /wechat [on|off|toggle|auto on|auto off|login|status|logout]",
+                    true,
+                );
+            }
+        }
+    }
+
     pub(super) fn set_config_option(&mut self, config_id: &str, value: &str) {
         let Some(sid) = self.transcript.session_id.clone() else {
             return;
         };
-        if let Some(client) = &self.client {
+        if let Some(client) = self.active_client() {
             client.send(AcpCommand::SetConfigOption {
                 session_id: sid,
                 config_id: config_id.to_string(),
@@ -328,7 +390,7 @@ impl App {
             .any(|c| c.id == "mode" || c.category == "mode")
         {
             self.set_config_option("mode", mode_id);
-        } else if let (Some(client), Some(sid)) = (&self.client, self.transcript.session_id.clone())
+        } else if let (Some(client), Some(sid)) = (self.active_client(), self.transcript.session_id.clone())
         {
             client.send(AcpCommand::SetMode {
                 session_id: sid,
@@ -359,11 +421,25 @@ impl App {
 
     pub(super) fn start_new_session(&mut self) {
         let cwd = self.cwd.clone();
-        self.open_new_parallel_session(cwd);
+        self.start_new_session_in_cwd(cwd);
     }
 
+    /// 在指定工作区目录创建全新并行 ACP 会话，当前活跃会话将保留在后台继续运行。
+    ///
+    /// 参数:
+    /// - `target_cwd`: 目标工作区目录路径
+    pub(super) fn start_new_session_in_cwd(&mut self, target_cwd: String) {
+        self.open_new_parallel_session(target_cwd);
+        self.sync_wechat_state();
+    }
+
+    /// 切换至目标会话（若已在并行池中则秒级热切换，否则从历史重新加载）。
+    ///
+    /// 参数:
+    /// - `session_id`: 目标 ACP 会话 ID
     pub(super) fn load_session(&mut self, session_id: String) {
         self.switch_or_load_session(session_id);
+        self.sync_wechat_state();
     }
 
     /// 切换底部任务清单停靠条的展开/收起状态（无任务清单时弹出轻量提示）。
@@ -384,7 +460,7 @@ impl App {
 
     pub(super) fn cancel_turn(&mut self) {
         if let Some(state) = self.elicitation.take()
-            && let Some(client) = &self.client
+            && let Some(client) = self.active_client()
         {
             client.send(AcpCommand::AnswerElicitation {
                 rpc_id: state.req.rpc_id,
@@ -392,7 +468,7 @@ impl App {
                 content: None,
             });
         }
-        if let (Some(client), Some(sid)) = (&self.client, self.transcript.session_id.clone()) {
+        if let (Some(client), Some(sid)) = (self.active_client(), self.transcript.session_id.clone()) {
             client.send(AcpCommand::Cancel { session_id: sid });
             self.toast("已发送中断请求…", false);
         }
@@ -402,6 +478,7 @@ impl App {
             let label = self.turn_done_model_label();
             self.transcript.finish_turn(&label, "cancelled", None);
         }
+        self.sync_wechat_state();
     }
 
 }

@@ -65,12 +65,14 @@ impl App {
 
     pub(super) fn answer_permission(&mut self, option_id: Option<String>) {
         if let Some((req, _)) = self.permission.take()
-            && let Some(client) = &self.client {
-                client.send(AcpCommand::AnswerPermission {
-                    rpc_id: req.rpc_id,
-                    option_id,
-                });
-            }
+            && let Some(client) = self.active_client()
+        {
+            client.send(AcpCommand::AnswerPermission {
+                rpc_id: req.rpc_id,
+                option_id,
+            });
+        }
+        self.sync_wechat_state();
     }
 
     pub(super) fn handle_picker_key(&mut self, key: KeyEvent) {
@@ -109,6 +111,7 @@ impl App {
                         | PickerKind::Status
                         | PickerKind::Queue
                         | PickerKind::ToolLabels
+                        | PickerKind::Wechat
                 ) =>
             {
                 picker.query.pop();
@@ -122,6 +125,7 @@ impl App {
                         | PickerKind::Status
                         | PickerKind::Queue
                         | PickerKind::ToolLabels
+                        | PickerKind::Wechat
                 )
                     && !key.modifiers.contains(KeyModifiers::CONTROL)
                     && !key.modifiers.contains(KeyModifiers::ALT) =>
@@ -237,6 +241,13 @@ impl App {
                     self.set_tool_labels_style(style);
                 }
             }
+            PickerKind::Wechat => match item.id.as_str() {
+                "session_toggle" => self.set_wechat_session_enabled(!self.wechat.enabled),
+                "default_toggle" => self.set_wechat_default_enabled(!self.wechat.persisted_enabled),
+                "login" => self.open_wechat_login_overlay(),
+                "logout" => self.logout_wechat(),
+                _ => {}
+            },
             PickerKind::Help => {}
         }
     }
@@ -510,6 +521,53 @@ impl App {
         ));
     }
 
+    /// 打开微信接入控制弹窗（当前会话按需接入、启动默认策略、扫码登录二维码、注销凭证）。
+    pub(super) fn open_wechat_picker(&mut self) {
+        let state_label = self.wechat.state.label();
+        let session_toggle_label = if self.wechat.enabled {
+            "当前会话断开微信守护"
+        } else {
+            "当前会话接入微信守护（异步连接或拉起）"
+        };
+        let default_toggle_label = if self.wechat.persisted_enabled {
+            "启动默认自动接入：已开启（点击改为按需手动）"
+        } else {
+            "启动默认自动接入：已关闭（点击改为启动自动接入）"
+        };
+        let items = vec![
+            PickerItem::simple(
+                "session_toggle",
+                session_toggle_label,
+                format!("当前状态：{state_label}（未接入的会话不参与微信路由）"),
+                self.wechat.enabled,
+            ),
+            PickerItem::simple(
+                "default_toggle",
+                default_toggle_label,
+                "配置新启动 agy-tui 是否自动接入；也可通过 --wechat / --no-wechat 按次覆盖",
+                self.wechat.persisted_enabled,
+            ),
+            PickerItem::simple(
+                "login",
+                "扫码登录 / 刷新微信二维码",
+                "在终端弹窗渲染二维码接入微信；微信端支持 /help、/model、/new、/ws、/resume、/ls、/use",
+                false,
+            ),
+            PickerItem::simple(
+                "logout",
+                "退出登录并清除微信凭证",
+                "断开当前会话并删除本地 account.json / context.json",
+                false,
+            ),
+        ];
+        self.picker = Some(PickerState::new(
+            PickerKind::Wechat,
+            format!("微信接入 (/wechat) · {state_label}"),
+            items,
+            0,
+        ));
+    }
+
     pub(super) fn open_help_picker(&mut self) {
         let rows = [
             ("Enter / Shift+Enter", "发送消息 / 输入换行（亦支持 Ctrl+J、Alt+Enter）"),
@@ -529,6 +587,7 @@ impl App {
             ("/resume · /new", "按当前目录/全部与最近时间搜索恢复会话（Tab 切换范围）"),
             ("/theme · /bg", "14 套内置配色 + 自定义 JSON (/theme export|reload|dir) / 透明背景"),
             ("/tools [zh|en|toggle]", "切换工具描述风格：中文标签 / 语义英文 (Ran · Read · Edited · Explored)"),
+            ("/wechat [on|off|login]", "微信扫码接入、开关异步守护与状态查询（发图暂存，/end 提交）"),
             ("/copy [n|all] · /mouse", "复制回答原文 / 开关鼠标捕获；直接左键拖选松手自动复制"),
             ("鼠标拖拽 / 点击", "左键拖选正文或侧边栏松手即复制（不串栏）；点击展开或开链接"),
         ];

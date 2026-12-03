@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use crate::acp::{ConfigOption, ModeInfo, PermissionRequest, SessionUpdate, TurnUsage};
 use crate::background::BackgroundTracker;
 use crate::input::InputEditor;
-use crate::transcript::{Transcript, short_id};
+use crate::transcript::{EntryKind, Transcript, short_id};
+use crate::worker::WorkerPermissionPolicy;
 
 use super::{ElicitationState, InFlightPrompt, PendingImage, QueuedMessage};
 
@@ -51,6 +52,41 @@ impl SessionLiveStatus {
     }
 }
 
+/// 由 `agy-tui worker spawn` 创建的 Worker 会话专属元数据。
+#[derive(Debug, Clone)]
+pub struct WorkerMeta {
+    pub worker_id: String,
+    pub name: String,
+    pub parent_session_id: String,
+    pub acp_label: String,
+    pub acp_cmd: String,
+    pub requested_model: Option<String>,
+    pub requested_effort: Option<String>,
+    pub requested_mode: Option<String>,
+    pub permission_policy: WorkerPermissionPolicy,
+    pub oneshot: bool,
+    pub depth: usize,
+    /// 等待 `SetConfigOption` 返回的确认计数，归零后自动派发待发指令
+    pub pending_config_acks: usize,
+    /// 是否已完成关闭（`--oneshot` 结束后进程退出，槽位保留只读复盘）
+    pub closed: bool,
+    pub turns_completed: usize,
+    pub last_reply: Option<String>,
+    pub last_error: Option<String>,
+}
+
+/// 右侧边栏「Workers」独立分区单条展示快照。
+#[derive(Debug, Clone)]
+pub struct SidebarWorkerItem {
+    pub slot_key: String,
+    pub name: String,
+    pub acp_label: String,
+    pub model_label: String,
+    pub is_current: bool,
+    pub closed: bool,
+    pub status: SessionLiveStatus,
+}
+
 /// 右侧边栏「最近会话」单条展示快照（融合实时并行会话与历史冷会话）。
 #[derive(Debug, Clone)]
 pub struct SidebarSessionItem {
@@ -64,6 +100,10 @@ pub struct SidebarSessionItem {
 /// 停泊在后台并行会话池中的完整单个会话运行时状态。
 pub struct SessionSlot {
     pub session_id: String,
+    /// 所属 ACP 后端编号（0 为宿主默认后端，>0 为 Worker 独立后端）
+    pub backend_id: u64,
+    /// 若该槽位为 Worker 会话则携带其编排元数据
+    pub worker: Option<WorkerMeta>,
     pub cwd: String,
     pub transcript: Transcript,
     pub editor: InputEditor,
@@ -107,10 +147,14 @@ impl SessionSlot {
     /// 返回:
     /// - 对应的 `SessionLiveStatus`
     pub fn live_status(&self) -> SessionLiveStatus {
+        if self.worker.as_ref().is_some_and(|w| w.closed) {
+            return SessionLiveStatus::Inactive;
+        }
         if self.permission.is_some() || self.elicitation.is_some() {
             SessionLiveStatus::WaitingInput
         } else if self.is_generating()
             || self.connecting
+            || self.worker.as_ref().is_some_and(|w| w.pending_config_acks > 0)
             || self.background.has_running()
             || self.subagents.watching()
         {
@@ -122,11 +166,14 @@ impl SessionSlot {
         }
     }
 
-    /// 返回适合在侧边栏或通知中展示的会话标题（无标题时回退 `#短ID`）。
+    /// 返回适合在侧边栏或通知中展示的会话标题（Worker 优先展示其名称，普通会话无标题时回退 `#短ID`）。
     ///
     /// 返回:
     /// - 非空展示标题
     pub fn display_title(&self) -> String {
+        if let Some(w) = &self.worker {
+            return w.name.clone();
+        }
         self.transcript
             .title
             .as_deref()
@@ -136,7 +183,7 @@ impl SessionSlot {
             .unwrap_or_else(|| format!("#{}", short_id(&self.session_id)))
     }
 
-    fn model_label(&self) -> String {
+    pub(super) fn model_label(&self) -> String {
         if let Some(opt) = self
             .config_options
             .iter()
@@ -478,4 +525,61 @@ impl SessionSlot {
         }
         None
     }
+}
+
+/// 提取最新一轮对话中产生的最后一条非空助手正文（遇到用户消息即终止回溯，避免串到上一轮正文）。
+///
+/// 参数:
+/// - `transcript`: 目标会话的对话记录
+///
+/// 返回:
+/// - 本轮最后一条助手正文；若本轮无正文输出则返回 `None`
+pub(super) fn last_turn_assistant_text(transcript: &Transcript) -> Option<String> {
+    for entry in transcript.entries.iter().rev() {
+        match &entry.kind {
+            EntryKind::Assistant { .. } => {
+                let text = entry.text.trim();
+                if !text.is_empty() {
+                    return Some(text.to_string());
+                }
+            }
+            EntryKind::User { .. } => break,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 判断目标会话当前是否存在正在执行的命令行/Shell 类工具调用（用于反推 `agy-tui worker` 创建者）。
+///
+/// 参数:
+/// - `transcript`: 目标会话的对话记录
+///
+/// 返回:
+/// - 存在运行中的命令类工具时返回 `true`
+pub(super) fn has_active_command_tool(transcript: &Transcript) -> bool {
+    transcript.entries.iter().rev().any(|entry| {
+        let EntryKind::Tool {
+            name, kind, status, ..
+        } = &entry.kind
+        else {
+            return false;
+        };
+        let st = status.trim().to_ascii_lowercase();
+        let active = !matches!(
+            st.as_str(),
+            "completed" | "failed" | "error" | "cancelled" | "canceled" | "done" | "succeeded"
+        );
+        if !active {
+            return false;
+        }
+        let k = kind.trim().to_ascii_lowercase();
+        let n = name.trim().to_ascii_lowercase();
+        k == "execute"
+            || n.contains("command")
+            || n.contains("bash")
+            || n.contains("shell")
+            || n.contains("exec")
+            || n.contains("terminal")
+    })
 }
