@@ -238,6 +238,17 @@ impl Tracker {
         };
     }
 
+    /// 创建一个共享相同本地日志根目录的全新空子代理追踪器（供新建并行会话使用）。
+    ///
+    /// 返回:
+    /// - 保留 `root` 配置的空 `Tracker`
+    pub fn fresh_with_same_root(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            ..Self::default()
+        }
+    }
+
     /// 【子代理】【接收启动事件】合并 `tool` 的更新；完成启动调用只代表已启动。
     pub fn update(&mut self, tool: ToolSnapshot<'_>) {
         if !is_subagent_family_tool(tool.name) {

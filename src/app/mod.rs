@@ -8,11 +8,16 @@ mod mouse;
 mod mouse_overlay;
 mod picker;
 mod queue;
+mod session_slot;
+mod sessions;
+#[cfg(test)]
+mod sessions_tests;
 
 pub use elicitation::ElicitationState;
 pub use queue::{InFlightPrompt, QueuedMessage, QueuedMode};
+pub use session_slot::{SessionLiveStatus, SessionSlot, SidebarSessionItem};
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -146,6 +151,8 @@ pub struct App {
     pub tier: Option<String>,
     pub available_commands: Vec<SlashCommandInfo>,
     pub recent_sessions: Vec<SessionSummary>,
+    /// 后台并行存活的会话槽位表（按 ACP `session_id` 索引，支持零延迟无缝切换）
+    pub parallel_sessions: HashMap<String, SessionSlot>,
     pub pending_resume: Option<String>,
     pub background: BackgroundTracker,
     pub subagents: crate::subagent::Tracker,
@@ -220,6 +227,7 @@ impl App {
             tier: None,
             available_commands: Vec::new(),
             recent_sessions: Vec::new(),
+            parallel_sessions: HashMap::new(),
             pending_resume,
             background: BackgroundTracker::default(),
             subagents: Default::default(),
@@ -420,7 +428,9 @@ impl App {
     /// 返回:
     /// - 有后台任务运行时返回 `true`
     pub fn has_background_tasks(&self) -> bool {
-        self.background.has_running() || (!self.connecting && self.subagents.watching())
+        self.background.has_running()
+            || (!self.connecting && self.subagents.watching())
+            || self.has_running_parallel_session()
     }
 
     /// 判断当前是否处于生成动效活跃态（包含前台回合与后台任务唤醒后的异步续答）。
@@ -458,15 +468,19 @@ impl App {
             };
             consider(limit.saturating_sub(last_ev.elapsed()));
         }
+        if let Some(bg_delay) = self.next_parallel_timer_delay() {
+            consider(bg_delay);
+        }
         min_delay
     }
 
-    /// 推进应用内定时状态：清理已过期的 Toast，以及在异步续答静默结束后自动补全轮次结束行。
+    /// 推进应用内定时状态：清理已过期的 Toast、后台并行会话计时器，以及异步续答静默收尾。
     ///
     /// 返回:
     /// - 状态发生变化（需要重绘一帧）时返回 `true`
     pub fn tick_timers(&mut self) -> bool {
         let mut changed = !self.connecting && self.subagents.poll(self.transcript.session_id.as_deref());
+        changed |= self.tick_parallel_session_timers();
         // 1. 清理超时 3 秒的 Toast，确保清除后空闲循环零空转
         if self
             .toast
@@ -642,6 +656,8 @@ impl App {
             .cloned()
             .collect();
         let background_tasks = self.background.running_tasks();
+        let sidebar_sessions = self.build_sidebar_sessions();
+        let parallel_count = self.parallel_session_count();
         let queued_head_preview = self.queued_messages.front().map(QueuedMessage::preview);
         let view = ViewState {
             transcript: &self.transcript,
@@ -666,6 +682,8 @@ impl App {
             background_tasks: &background_tasks,
             subagents: &self.subagents.agents,
             recent_sessions: &self.recent_sessions,
+            sidebar_sessions: &sidebar_sessions,
+            parallel_count,
             completion_menu: completion_menu.as_ref(),
             completion_selected: self.completion_selected,
             pending_images: &active_pending_images,

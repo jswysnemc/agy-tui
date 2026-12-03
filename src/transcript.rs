@@ -120,6 +120,7 @@ impl Transcript {
         }
     }
 
+    #[allow(dead_code)]
     pub fn clear(&mut self) {
         self.entries.clear();
         self.latest_plan.clear();

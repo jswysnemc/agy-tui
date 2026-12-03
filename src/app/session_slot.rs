@@ -1,0 +1,481 @@
+//! 【并行会话】【单会话槽位状态】封装停泊在后台的单个并行会话状态（时间线、输入框草稿、
+//! 挂起权限/提问、在途 Prompt 与待发队列），支持后台独立推进流式更新与计时收尾。
+
+use std::collections::{HashSet, VecDeque};
+use std::time::{Duration, Instant};
+
+use crate::acp::{ConfigOption, ModeInfo, PermissionRequest, SessionUpdate, TurnUsage};
+use crate::background::BackgroundTracker;
+use crate::input::InputEditor;
+use crate::transcript::{Transcript, short_id};
+
+use super::{ElicitationState, InFlightPrompt, PendingImage, QueuedMessage};
+
+/// 并行会话在右侧边栏与 `/resume` 选择器中的实时状态分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionLiveStatus {
+    /// 等待用户交互输入（存在挂起的权限审批或提问表单）
+    WaitingInput,
+    /// 正在生成回复、异步续答或有后台任务运行
+    Running,
+    /// 已在内存中激活且空闲（可零延迟无缝切换；`unread_done` 标识后台刚完成尚未查看）
+    ActiveIdle { unread_done: bool },
+    /// 历史冷会话（尚未加载到并行会话池，点击后按需恢复）
+    Inactive,
+}
+
+impl SessionLiveStatus {
+    /// 返回用于 `/resume` 选择器与状态提示的简洁中文标签。
+    ///
+    /// 返回:
+    /// - 对应状态的简短标签文本
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::WaitingInput => "待输入",
+            Self::Running => "运行中",
+            Self::ActiveIdle { unread_done: true } => "已完成",
+            Self::ActiveIdle { unread_done: false } => "已激活",
+            Self::Inactive => "未激活",
+        }
+    }
+
+    /// 返回排序优先级（数值越小越靠前，确保待输入与运行中会话始终置顶可见）。
+    pub(super) const fn sort_rank(self) -> u8 {
+        match self {
+            Self::WaitingInput => 0,
+            Self::Running => 1,
+            Self::ActiveIdle { unread_done: true } => 2,
+            Self::ActiveIdle { unread_done: false } => 3,
+            Self::Inactive => 4,
+        }
+    }
+}
+
+/// 右侧边栏「最近会话」单条展示快照（融合实时并行会话与历史冷会话）。
+#[derive(Debug, Clone)]
+pub struct SidebarSessionItem {
+    pub session_id: String,
+    pub title: String,
+    pub updated_at: String,
+    pub is_current: bool,
+    pub status: SessionLiveStatus,
+}
+
+/// 停泊在后台并行会话池中的完整单个会话运行时状态。
+pub struct SessionSlot {
+    pub session_id: String,
+    pub cwd: String,
+    pub transcript: Transcript,
+    pub editor: InputEditor,
+    pub pending_images: Vec<PendingImage>,
+    pub image_seq: usize,
+    pub config_options: Vec<ConfigOption>,
+    pub modes: Vec<ModeInfo>,
+    pub current_mode: String,
+    pub fallback_model_name: String,
+    pub background: BackgroundTracker,
+    pub subagents: crate::subagent::Tracker,
+    pub todo_call_ids: HashSet<String>,
+    pub todo_bar_expanded: bool,
+    pub busy: bool,
+    pub queued_messages: VecDeque<QueuedMessage>,
+    pub in_flight_prompts: Vec<InFlightPrompt>,
+    pub async_turn_last_event: Option<Instant>,
+    pub async_turn_saw_usage: bool,
+    pub connecting: bool,
+    pub pending_resume: Option<String>,
+    pub scroll: usize,
+    pub auto_follow: bool,
+    pub permission: Option<(PermissionRequest, usize)>,
+    pub elicitation: Option<ElicitationState>,
+    pub has_unread_done: bool,
+    pub last_activity_at: Instant,
+    pub updated_at: String,
+}
+
+impl SessionSlot {
+    /// 判断该后台会话当前是否正在生成或异步续答。
+    ///
+    /// 返回:
+    /// - 处于生成态返回 `true`
+    pub fn is_generating(&self) -> bool {
+        self.busy || self.async_turn_last_event.is_some()
+    }
+
+    /// 计算该后台会话在右侧边栏展示的实时状态（待输入 > 运行中 > 已激活空闲）。
+    ///
+    /// 返回:
+    /// - 对应的 `SessionLiveStatus`
+    pub fn live_status(&self) -> SessionLiveStatus {
+        if self.permission.is_some() || self.elicitation.is_some() {
+            SessionLiveStatus::WaitingInput
+        } else if self.is_generating()
+            || self.connecting
+            || self.background.has_running()
+            || self.subagents.watching()
+        {
+            SessionLiveStatus::Running
+        } else {
+            SessionLiveStatus::ActiveIdle {
+                unread_done: self.has_unread_done,
+            }
+        }
+    }
+
+    /// 返回适合在侧边栏或通知中展示的会话标题（无标题时回退 `#短ID`）。
+    ///
+    /// 返回:
+    /// - 非空展示标题
+    pub fn display_title(&self) -> String {
+        self.transcript
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("#{}", short_id(&self.session_id)))
+    }
+
+    fn model_label(&self) -> String {
+        if let Some(opt) = self
+            .config_options
+            .iter()
+            .find(|c| c.id == "model" || c.category == "model")
+        {
+            if let Some(choice) = opt.options.iter().find(|o| o.value == opt.current_value) {
+                return choice.name.clone();
+            }
+            if !opt.current_value.is_empty() {
+                return opt.current_value.clone();
+            }
+        }
+        self.fallback_model_name.clone()
+    }
+
+    fn effort_label(&self) -> String {
+        if let Some(opt) = self
+            .config_options
+            .iter()
+            .find(|c| c.id == "thought_level" || c.category == "thought_level")
+        {
+            if let Some(choice) = opt.options.iter().find(|o| o.value == opt.current_value) {
+                return choice.name.clone();
+            }
+            return opt.current_value.clone();
+        }
+        String::new()
+    }
+
+    fn turn_done_model_label(&self) -> String {
+        let mut label = self.model_label();
+        let effort = self.effort_label();
+        if !effort.is_empty() {
+            label.push_str(&format!(" ({effort})"));
+        }
+        label
+    }
+
+    fn mark_async_turn_activity(&mut self) {
+        if self.busy || self.connecting {
+            return;
+        }
+        if self.async_turn_last_event.is_none() {
+            self.transcript.begin_turn();
+        }
+        self.async_turn_last_event = Some(Instant::now());
+        self.async_turn_saw_usage = false;
+    }
+
+    /// 【并行会话】【后台流式更新】将属于该后台会话的 `SessionUpdate` 原地写入其独立时间线与状态。
+    ///
+    /// 参数:
+    /// - `update`: ACP 会话流式更新事件
+    pub fn apply_update(&mut self, update: SessionUpdate) {
+        self.last_activity_at = Instant::now();
+        self.updated_at = chrono::Utc::now().to_rfc3339();
+        match update {
+            SessionUpdate::UserMessageChunk { text, images } => {
+                self.transcript.append_user_chunk(&text, images);
+            }
+            SessionUpdate::AgentThoughtChunk(text) => {
+                if !text.is_empty() {
+                    self.mark_async_turn_activity();
+                }
+                self.transcript.append_thought(&text);
+            }
+            SessionUpdate::AgentMessageChunk(text) => {
+                if !text.is_empty() {
+                    self.mark_async_turn_activity();
+                }
+                if !self.connecting {
+                    self.background.on_agent_message_chunk(&text);
+                }
+                self.transcript.append_assistant(&text);
+            }
+            SessionUpdate::ToolCall {
+                call_id,
+                name,
+                title,
+                kind,
+                status,
+                raw_input,
+                output,
+                diffs,
+                images,
+            } => {
+                if crate::todo::is_todo_tool(&name) {
+                    if !call_id.is_empty() {
+                        self.todo_call_ids.insert(call_id);
+                    }
+                    if let Some(items) =
+                        crate::todo::extract_plan_items_from_tool(&name, raw_input.as_ref())
+                    {
+                        if !items.is_empty() {
+                            self.mark_async_turn_activity();
+                        }
+                        self.transcript.update_plan(items);
+                    }
+                    return;
+                }
+                let is_active = !matches!(
+                    status.trim().to_ascii_lowercase().as_str(),
+                    "completed" | "failed" | "error" | "cancelled" | "canceled" | "done" | "succeeded"
+                );
+                if is_active {
+                    self.mark_async_turn_activity();
+                }
+                let entry_id = self.transcript.upsert_tool(
+                    call_id.clone(),
+                    Some(name.clone()),
+                    Some(title.clone()),
+                    Some(kind.clone()),
+                    Some(status.clone()),
+                    raw_input.clone(),
+                    output,
+                    diffs,
+                );
+                self.transcript.attach_tool_images(entry_id, images);
+                if let Some(snapshot) = self.transcript.tool_snapshot(&call_id) {
+                    self.subagents.update(snapshot);
+                }
+                if !self.connecting {
+                    let _ = self.background.on_tool_event(
+                        &call_id,
+                        entry_id,
+                        Some(&name),
+                        Some(&title),
+                        Some(&kind),
+                        Some(&status),
+                        raw_input.as_ref(),
+                    );
+                }
+            }
+            SessionUpdate::ToolCallUpdate {
+                call_id,
+                name,
+                title,
+                kind,
+                status,
+                raw_input,
+                output,
+                diffs,
+                images,
+            } => {
+                let matched_todo = name
+                    .as_deref()
+                    .is_some_and(crate::todo::is_todo_tool)
+                    || (!call_id.is_empty() && self.todo_call_ids.contains(&call_id));
+                if matched_todo {
+                    if !call_id.is_empty() {
+                        self.todo_call_ids.insert(call_id);
+                    }
+                    let tool_name = name.as_deref().unwrap_or("update_steps");
+                    if let Some(items) =
+                        crate::todo::extract_plan_items_from_tool(tool_name, raw_input.as_ref())
+                    {
+                        if !items.is_empty() {
+                            self.mark_async_turn_activity();
+                        }
+                        self.transcript.update_plan(items);
+                    }
+                    return;
+                }
+                let is_terminal = status.as_deref().is_some_and(|st| {
+                    matches!(
+                        st.trim().to_ascii_lowercase().as_str(),
+                        "completed" | "failed" | "error" | "cancelled" | "canceled" | "done" | "succeeded"
+                    )
+                });
+                if !is_terminal {
+                    self.mark_async_turn_activity();
+                }
+                let entry_id = self.transcript.upsert_tool(
+                    call_id.clone(),
+                    name.clone(),
+                    title.clone(),
+                    kind.clone(),
+                    status.clone(),
+                    raw_input.clone(),
+                    output,
+                    diffs,
+                );
+                self.transcript.attach_tool_images(entry_id, images);
+                if let Some(snapshot) = self.transcript.tool_snapshot(&call_id) {
+                    self.subagents.update(snapshot);
+                }
+                if !self.connecting {
+                    let _ = self.background.on_tool_event(
+                        &call_id,
+                        entry_id,
+                        name.as_deref(),
+                        title.as_deref(),
+                        kind.as_deref(),
+                        status.as_deref(),
+                        raw_input.as_ref(),
+                    );
+                }
+            }
+            SessionUpdate::ToolCallOutputDelta { call_id, chunk } => {
+                if self.transcript.append_tool_output_delta(&call_id, &chunk) {
+                    self.mark_async_turn_activity();
+                }
+            }
+            SessionUpdate::Plan(items) => {
+                if !items.is_empty() {
+                    self.mark_async_turn_activity();
+                }
+                self.transcript.update_plan(items);
+            }
+            SessionUpdate::AvailableCommands(_) => {}
+            SessionUpdate::ConfigOptions(opts) => {
+                if !opts.is_empty() {
+                    self.config_options = opts;
+                }
+            }
+            SessionUpdate::CurrentMode(mode) => {
+                self.current_mode = mode;
+            }
+            SessionUpdate::SessionTitle(title) => {
+                if !title.trim().is_empty() {
+                    self.transcript.title = Some(title);
+                }
+            }
+            SessionUpdate::Usage { used, size } => {
+                self.transcript.context_used = used;
+                if size > 0 {
+                    self.transcript.context_window = size;
+                }
+                if self.async_turn_last_event.is_some() {
+                    self.async_turn_saw_usage = true;
+                }
+            }
+        }
+    }
+
+    /// 结束后台会话中指定 `prompt_id` 的在途请求；若全部完结则返回需自动出队的下条消息。
+    pub(super) fn finish_prompt(
+        &mut self,
+        prompt_id: u64,
+        stop_reason: &str,
+        usage: Option<&TurnUsage>,
+    ) -> Option<QueuedMessage> {
+        if let Some(pos) = self.in_flight_prompts.iter().position(|p| p.id == prompt_id) {
+            self.in_flight_prompts.remove(pos);
+        }
+        self.busy = !self.in_flight_prompts.is_empty();
+        self.last_activity_at = Instant::now();
+        self.updated_at = chrono::Utc::now().to_rfc3339();
+        if self.busy {
+            return None;
+        }
+        self.async_turn_last_event = None;
+        self.async_turn_saw_usage = false;
+        self.permission = None;
+        self.elicitation = None;
+        self.background.on_prompt_finished(stop_reason);
+        let label = self.turn_done_model_label();
+        self.transcript.finish_turn(&label, stop_reason, usage);
+        if stop_reason != "cancelled" {
+            self.has_unread_done = true;
+            return self.queued_messages.pop_front();
+        }
+        None
+    }
+
+    /// 处理后台会话中指定 `prompt_id` 的 RPC 拒绝/失败错误。
+    pub(super) fn reject_prompt(&mut self, prompt_id: u64, message: String) {
+        let removed = self
+            .in_flight_prompts
+            .iter()
+            .position(|p| p.id == prompt_id)
+            .map(|pos| self.in_flight_prompts.remove(pos));
+        self.busy = !self.in_flight_prompts.is_empty();
+        self.last_activity_at = Instant::now();
+        if let Some(mut entry) = removed
+            && (entry.was_concurrent || self.busy)
+        {
+            let popped = entry.user_entry_id.is_some_and(|uid| {
+                if self.transcript.entries.last().is_some_and(|e| e.id == uid) {
+                    self.transcript.entries.pop();
+                    true
+                } else {
+                    false
+                }
+            });
+            if !popped && entry.user_entry_id.is_some() {
+                entry.message.already_displayed = true;
+            }
+            self.queued_messages.push_front(entry.message);
+            return;
+        }
+        self.async_turn_last_event = None;
+        self.async_turn_saw_usage = false;
+        self.permission = None;
+        self.elicitation = None;
+        self.background.on_prompt_finished("error");
+        let label = self.turn_done_model_label();
+        self.transcript.finish_turn(&label, "error", None);
+        self.transcript.push_notice(message, true);
+    }
+
+    /// 推进后台会话的子代理轮询与异步续答静默收尾计时。
+    pub(super) fn tick_timers(&mut self) -> (bool, Option<QueuedMessage>) {
+        let mut changed = !self.connecting && self.subagents.poll(Some(&self.session_id));
+        if let Some(last_ev) = self.async_turn_last_event
+            && !self.busy
+            && !self.background.has_foreground_tool()
+        {
+            let idle_limit = if self.async_turn_saw_usage {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_millis(1500)
+            };
+            if last_ev.elapsed() >= idle_limit {
+                self.async_turn_last_event = None;
+                self.async_turn_saw_usage = false;
+                let label = self.turn_done_model_label();
+                self.transcript.finish_turn(&label, "end_turn", None);
+                self.has_unread_done = true;
+                self.last_activity_at = Instant::now();
+                changed = true;
+                return (changed, self.queued_messages.pop_front());
+            }
+        }
+        (changed, None)
+    }
+
+    pub(super) fn next_timer_delay(&self) -> Option<Duration> {
+        if let Some(last_ev) = self.async_turn_last_event
+            && !self.busy
+            && !self.background.has_foreground_tool()
+        {
+            let limit = if self.async_turn_saw_usage {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_millis(1500)
+            };
+            return Some(limit.saturating_sub(last_ev.elapsed()));
+        }
+        None
+    }
+}

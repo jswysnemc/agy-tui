@@ -171,10 +171,11 @@ impl App {
         let in_drawer = rect_contains(hits.area, col, row);
 
         if !in_drawer
-            && matches!(
-                mouse.kind,
-                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-            )
+            && (rect_contains(self.last_hits.sidebar.area, col, row)
+                || matches!(
+                    mouse.kind,
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                ))
         {
             return None;
         }
@@ -278,10 +279,11 @@ impl App {
         let in_drawer = rect_contains(hits.area, col, row);
 
         if !in_drawer
-            && matches!(
-                mouse.kind,
-                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-            )
+            && (rect_contains(self.last_hits.sidebar.area, col, row)
+                || matches!(
+                    mouse.kind,
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                ))
         {
             return None;
         }

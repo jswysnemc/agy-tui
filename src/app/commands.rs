@@ -358,70 +358,12 @@ impl App {
     }
 
     pub(super) fn start_new_session(&mut self) {
-        self.pending_resume = None;
-        self.transcript.clear();
-        self.subagents.clear();
-        self.background.clear();
-        self.todo_call_ids.clear();
-        self.todo_bar_expanded = true;
-        self.completion_cache.invalidate();
-        self.completion_dismissed_text = None;
-        self.pending_images.clear();
-        self.image_seq = 0;
-        self.queued_messages.clear();
-        self.in_flight_prompts.clear();
-        self.busy = false;
-        self.permission = None;
-        self.elicitation = None;
-        self.async_turn_last_event = None;
-        self.async_turn_saw_usage = false;
-        self.connecting = true;
-        self.auto_follow = true;
-        self.scroll = 0;
-        if let Some(client) = &self.client {
-            client.send(AcpCommand::NewSession {
-                cwd: self.cwd.clone(),
-            });
-        }
+        let cwd = self.cwd.clone();
+        self.open_new_parallel_session(cwd);
     }
 
     pub(super) fn load_session(&mut self, session_id: String) {
-        if self.busy {
-            self.toast("请先中断或等待当前回复完成再切换会话", true);
-            return;
-        }
-        let target_cwd = self
-            .recent_sessions
-            .iter()
-            .find(|s| s.session_id == session_id && !s.cwd.is_empty())
-            .map(|s| s.cwd.clone())
-            .unwrap_or_else(|| self.cwd.clone());
-        self.pending_resume = Some(session_id.clone());
-        self.transcript.clear();
-        self.subagents.clear();
-        self.background.clear();
-        self.todo_call_ids.clear();
-        self.todo_bar_expanded = true;
-        self.completion_cache.invalidate();
-        self.completion_dismissed_text = None;
-        self.permission = None;
-        self.elicitation = None;
-        self.async_turn_last_event = None;
-        self.async_turn_saw_usage = false;
-        self.pending_images.clear();
-        self.image_seq = 0;
-        self.queued_messages.clear();
-        self.in_flight_prompts.clear();
-        self.cwd = target_cwd.clone();
-        self.connecting = true;
-        self.auto_follow = true;
-        self.scroll = 0;
-        if let Some(client) = &self.client {
-            client.send(AcpCommand::LoadSession {
-                session_id,
-                cwd: target_cwd,
-            });
-        }
+        self.switch_or_load_session(session_id);
     }
 
     /// 切换底部任务清单停靠条的展开/收起状态（无任务清单时弹出轻量提示）。

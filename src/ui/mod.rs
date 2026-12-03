@@ -31,7 +31,7 @@ use ratatui::widgets::{Block, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use crate::acp::{PermissionRequest, SessionSummary};
-use crate::app::{ElicitationState, PendingImage, QueuedMode};
+use crate::app::{ElicitationState, PendingImage, QueuedMode, SidebarSessionItem};
 use crate::background::BackgroundTask;
 use crate::completion::CompletionMenu;
 use crate::input::InputEditor;
@@ -191,6 +191,8 @@ pub struct ViewState<'a> {
     pub background_tasks: &'a [BackgroundTask],
     pub subagents: &'a [crate::subagent::Agent],
     pub recent_sessions: &'a [SessionSummary],
+    pub sidebar_sessions: &'a [SidebarSessionItem],
+    pub parallel_count: usize,
     pub completion_menu: Option<&'a CompletionMenu>,
     pub completion_selected: usize,
     pub pending_images: &'a [PendingImage],
@@ -216,7 +218,8 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
         );
     }
 
-    let is_home = view.transcript.entries.is_empty() && !view.busy;
+    // 当存在多个活跃并行会话时，即使新建的当前会话尚无消息也保留双栏对话视图，确保右侧边栏实时可见可切换
+    let is_home = view.transcript.entries.is_empty() && !view.busy && view.parallel_count <= 1;
     if is_home {
         let hits = home::draw(frame, full, view);
         crate::sanitize::sanitize_buffer(frame.buffer_mut());
@@ -568,7 +571,7 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
                 background_tasks: view.background_tasks,
                 subagents: view.subagents,
                 started_at: view.started_at,
-                recent_sessions: view.recent_sessions,
+                sidebar_sessions: view.sidebar_sessions,
                 tool_labels: view.tool_labels,
                 hover: view.hover,
             },
