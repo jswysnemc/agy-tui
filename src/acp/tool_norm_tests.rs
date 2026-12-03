@@ -52,6 +52,9 @@ fn normalizes_claude_acp_meta_tool_names_and_mcp_acp_wrappers() {
     );
     assert_eq!(norm.name, "read_file");
     assert_eq!(norm.kind, "read");
+    #[cfg(windows)]
+    assert_eq!(norm.title, r"\repo\src\main.rs");
+    #[cfg(not(windows))]
     assert_eq!(norm.title, "/repo/src/main.rs");
 
     let bash = json!({
