@@ -72,6 +72,7 @@ impl App {
                     client.send(AcpCommand::ListSessions { cwd: None });
                 }
                 self.sync_wechat_state();
+                self.on_wechat_session_ready(&session_id, is_load);
             }
             AcpEvent::SessionsListed(mut list) => {
                 list.sort_by(|a, b| {
@@ -81,6 +82,7 @@ impl App {
                 });
                 self.recent_sessions = list;
                 self.refresh_resume_picker_items();
+                self.on_wechat_sessions_listed();
             }
             AcpEvent::Update { session_id, update } => {
                 // 忽略已切换会话后来自旧会话的迟到推送，避免串会话污染状态与动效
@@ -131,11 +133,14 @@ impl App {
                         self.current_mode = m.current_value.clone();
                     }
                 }
+                self.sync_wechat_state();
+                self.on_wechat_config_updated();
             }
             AcpEvent::Error(msg) => {
                 self.connecting = false;
                 self.transcript.push_notice(msg.clone(), true);
-                self.toast(msg, true);
+                self.toast(msg.clone(), true);
+                self.on_wechat_acp_error(&msg);
             }
             AcpEvent::Disconnected(reason) => {
                 self.connecting = false;
@@ -329,6 +334,7 @@ impl App {
             SessionUpdate::ConfigOptions(opts) => {
                 if !opts.is_empty() {
                     self.config_options = opts;
+                    self.sync_wechat_state();
                 }
             }
             SessionUpdate::CurrentMode(mode) => {

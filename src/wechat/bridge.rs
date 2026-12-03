@@ -30,6 +30,7 @@ pub struct InitialSessionMeta {
     pub cwd: String,
     pub session_id: Option<String>,
     pub title: Option<String>,
+    pub model: Option<String>,
     pub activity: InstanceActivity,
 }
 
@@ -40,21 +41,29 @@ pub struct WechatBridgeHandle {
 }
 
 impl WechatBridgeHandle {
-    /// 向 Broker 同步当前实例的最新 ACP 会话 ID、标题与活动状态。
+    /// 向 Broker 同步当前实例的最新工作区、模型、ACP 会话 ID、标题与活动状态。
     ///
     /// 参数:
+    /// - `cwd`: 当前工作目录路径
     /// - `session_id`: 当前 ACP 会话 ID
     /// - `title`: 当前会话标题
+    /// - `model`: 当前模型展示名称
     /// - `activity`: 当前交互活动状态
     pub fn update_state(
         &self,
+        cwd: String,
         session_id: Option<String>,
         title: Option<String>,
+        model: Option<String>,
         activity: InstanceActivity,
     ) {
+        let project_name = project_name_from_cwd(&cwd);
         let _ = self.cmd_tx.send(ClientToBroker::UpdateState {
+            cwd: Some(cwd),
+            project_name: Some(project_name),
             session_id,
             title,
+            model,
             activity,
         });
     }
@@ -254,6 +263,7 @@ async fn run_connected_session(
         project_name: project_name_from_cwd(&meta.cwd),
         session_id: meta.session_id.clone(),
         title: meta.title.clone(),
+        model: meta.model.clone(),
         activity: meta.activity,
     };
     write_frame(&mut write_half, &register).await?;
@@ -294,13 +304,20 @@ async fn run_connected_session(
                     return Ok(SessionExit::RequestedShutdown);
                 };
                 if let ClientToBroker::UpdateState {
+                    ref cwd,
                     ref session_id,
                     ref title,
+                    ref model,
                     activity,
+                    ..
                 } = cmd
                 {
+                    if let Some(new_cwd) = cwd {
+                        meta.cwd = new_cwd.clone();
+                    }
                     meta.session_id = session_id.clone();
                     meta.title = title.clone();
+                    meta.model = model.clone();
                     meta.activity = activity;
                 }
                 let is_unregister = matches!(cmd, ClientToBroker::Unregister);

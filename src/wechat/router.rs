@@ -12,9 +12,11 @@ use super::ipc::{InstanceActivity, OutboundKind};
 #[derive(Debug, Clone)]
 pub struct SessionEntry {
     pub id: u32,
+    pub cwd: String,
     pub project_name: String,
     pub session_id: Option<String>,
     pub title: Option<String>,
+    pub model: Option<String>,
     pub activity: InstanceActivity,
     pub last_active_seq: u64,
 }
@@ -46,18 +48,22 @@ impl SessionRouter {
     /// 【微信接入】【注册实例】分配最小可用短编号（#1, #2, ...）并记录会话元数据。
     ///
     /// 参数:
+    /// - `cwd`: 工作目录路径
     /// - `project_name`: 工作目录名
     /// - `session_id`: 可选 ACP 会话 ID
     /// - `title`: 可选会话标题
+    /// - `model`: 可选当前模型名
     /// - `activity`: 初始活动状态
     ///
     /// 返回:
     /// - 分配给该实例的编号 `id`
     pub fn register(
         &mut self,
+        cwd: String,
         project_name: String,
         session_id: Option<String>,
         title: Option<String>,
+        model: Option<String>,
         activity: InstanceActivity,
     ) -> u32 {
         let id = (1u32..).find(|cand| !self.sessions.contains_key(cand)).unwrap_or(1);
@@ -66,9 +72,11 @@ impl SessionRouter {
             id,
             SessionEntry {
                 id,
+                cwd,
                 project_name,
                 session_id,
                 title,
+                model,
                 activity,
                 last_active_seq: seq,
             },
@@ -102,23 +110,43 @@ impl SessionRouter {
         self.sessions.is_empty()
     }
 
-    /// 更新指定实例的会话元信息与活动状态（空闲 / 运行中 / 等待权限 / 等待提问）。
+    /// 更新指定实例的工作区、模型、会话元信息与活动状态（空闲 / 运行中 / 等待权限 / 等待提问 / 等待选择）。
     ///
     /// 参数:
     /// - `id`: 实例编号
+    /// - `cwd`: 可选最新工作目录
+    /// - `project_name`: 可选最新项目名
     /// - `session_id`: 最新 ACP 会话 ID
     /// - `title`: 最新会话标题
+    /// - `model`: 可选最新模型名
     /// - `activity`: 最新活动状态
+    #[allow(clippy::too_many_arguments)]
     pub fn update_state(
         &mut self,
         id: u32,
+        cwd: Option<String>,
+        project_name: Option<String>,
         session_id: Option<String>,
         title: Option<String>,
+        model: Option<String>,
         activity: InstanceActivity,
     ) {
         if let Some(entry) = self.sessions.get_mut(&id) {
+            if let Some(new_cwd) = cwd
+                && !new_cwd.trim().is_empty()
+            {
+                entry.cwd = new_cwd;
+            }
+            if let Some(new_proj) = project_name
+                && !new_proj.trim().is_empty()
+            {
+                entry.project_name = new_proj;
+            }
             entry.session_id = session_id;
             entry.title = title;
+            if model.is_some() {
+                entry.model = model;
+            }
             entry.activity = activity;
         }
     }
@@ -254,11 +282,17 @@ impl SessionRouter {
             };
         }
 
-        // 4. 若当前不在发图暂存态且为纯文本，优先检查是否存在等待审批/提问的会话（多卡时防串台）
+        // 4. 若当前不在发图暂存态且为非斜杠纯文本，优先检查是否存在等待审批/提问的会话（多卡时防串台）
+        // 若当前焦点实例正处于用户主动触发的文本菜单选择态（WaitingDialog），不抢占其回复
+        let active_in_dialog = self
+            .resolve_default_target()
+            .and_then(|id| self.sessions.get(&id))
+            .is_some_and(|s| s.activity.is_waiting_dialog());
         if images.is_empty()
+            && !active_in_dialog
+            && !trimmed.starts_with('/')
             && self.staged_target_id.is_none()
             && self.buffer.image_count() == 0
-            && strip_cmd_prefix(trimmed, "/cancel").is_none()
         {
             let waiting: Vec<&SessionEntry> = self
                 .sessions
@@ -358,13 +392,20 @@ impl SessionRouter {
         if self.sessions.is_empty() {
             return "当前没有已接入微信的 agy-tui 会话。".into();
         }
-        let mut lines = vec![format!("当前在线会话 ({}):", self.sessions.len())];
+        let mut lines = vec![format!("当前在线实例 ({}):", self.sessions.len())];
         for entry in self.sessions.values() {
             let mark = if self.active_id == Some(entry.id) {
                 "*"
             } else {
                 " "
             };
+            let model_tail = entry
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(|m| format!(" · {m}"))
+                .unwrap_or_default();
             let title_tail = entry
                 .title
                 .as_deref()
@@ -373,13 +414,13 @@ impl SessionRouter {
                 .map(|t| format!(" · {t}"))
                 .unwrap_or_default();
             lines.push(format!(
-                "{mark} #{} {} [{}]{title_tail}",
+                "{mark} #{} {} [{}]{model_tail}{title_tail}",
                 entry.id,
                 entry.project_name,
                 entry.activity.label()
             ));
         }
-        lines.push("回复 /use 2 切换默认会话，或用 #2 内容 直接发给指定会话。".into());
+        lines.push("回复 /use 2 切换默认实例，#2 内容 定向发送；发 /help 查看模型与会话指令。".into());
         lines.join("\n")
     }
 
@@ -473,7 +514,7 @@ enum SelectorMatch {
 fn is_list_command(trimmed: &str) -> bool {
     matches!(
         trimmed.to_ascii_lowercase().as_str(),
-        "/ls" | "/list" | "/sessions"
+        "/ls" | "/list" | "/instances" | "/列表" | "/实例"
     )
 }
 
@@ -512,8 +553,22 @@ mod tests {
     #[test]
     fn routes_to_most_recent_session_and_supports_explicit_target_and_commands() {
         let mut router = SessionRouter::default();
-        let id1 = router.register("agy-tui".into(), None, None, InstanceActivity::Idle);
-        let id2 = router.register("sai".into(), None, None, InstanceActivity::Idle);
+        let id1 = router.register(
+            "/tmp/agy-tui".into(),
+            "agy-tui".into(),
+            None,
+            None,
+            Some("Gemini 4 Neon".into()),
+            InstanceActivity::Idle,
+        );
+        let id2 = router.register(
+            "/tmp/sai".into(),
+            "sai".into(),
+            None,
+            None,
+            None,
+            InstanceActivity::Idle,
+        );
         assert_eq!((id1, id2), (1, 2));
 
         // 1. #2 推送完回复后成为最近会话，无前缀消息自动路由给 #2
@@ -540,10 +595,10 @@ mod tests {
             other => panic!("expected deliver to #1, got {other:?}"),
         }
 
-        // 3. /ls 展示在线列表与焦点标记，/use sai 切换默认焦点
+        // 3. /ls 展示在线列表、模型与焦点标记，/use sai 切换默认焦点
         match router.route_inbound("/ls".into(), Vec::new()) {
             RouteDecision::ReplyUser(list) => {
-                assert!(list.contains("* #1 agy-tui"));
+                assert!(list.contains("* #1 agy-tui [空闲] · Gemini 4 Neon"));
                 assert!(list.contains("  #2 sai"));
             }
             other => panic!("expected ReplyUser for /ls, got {other:?}"),
@@ -561,8 +616,22 @@ mod tests {
     #[test]
     fn guards_ambiguous_permission_cards_and_supports_end_target_override() {
         let mut router = SessionRouter::default();
-        let id1 = router.register("proj-a".into(), None, None, InstanceActivity::WaitingPermission);
-        let id2 = router.register("proj-b".into(), None, None, InstanceActivity::Idle);
+        let id1 = router.register(
+            "/tmp/proj-a".into(),
+            "proj-a".into(),
+            None,
+            None,
+            None,
+            InstanceActivity::WaitingPermission,
+        );
+        let id2 = router.register(
+            "/tmp/proj-b".into(),
+            "proj-b".into(),
+            None,
+            None,
+            None,
+            InstanceActivity::Idle,
+        );
 
         // 1. 仅 #1 等待权限卡：即使焦点切到 #2，直接回复 1 也安全路由到唯一等待卡的 #1
         let _ = router.route_inbound("/use 2".into(), Vec::new());
@@ -576,8 +645,37 @@ mod tests {
             other => panic!("expected single waiting card route to #1, got {other:?}"),
         }
 
+        // 1b. 若焦点 #2 正处于文本菜单选择态，回复序号 2 必须留给 #2 而不被 #1 权限卡抢走
+        let _ = router.route_inbound("/use 2".into(), Vec::new());
+        router.update_state(
+            id2,
+            None,
+            None,
+            None,
+            None,
+            None,
+            InstanceActivity::WaitingDialog,
+        );
+        match router.route_inbound("2".into(), Vec::new()) {
+            RouteDecision::DeliverToInstance {
+                instance_id, text, ..
+            } => {
+                assert_eq!(instance_id, id2);
+                assert_eq!(text, "2");
+            }
+            other => panic!("expected dialog reply routed to #2, got {other:?}"),
+        }
+
         // 2. 两个实例同时等待卡片：不带编号时拒绝盲投并提示编号
-        router.update_state(id2, None, None, InstanceActivity::WaitingElicitation);
+        router.update_state(
+            id2,
+            None,
+            None,
+            None,
+            None,
+            None,
+            InstanceActivity::WaitingElicitation,
+        );
         match router.route_inbound("1".into(), Vec::new()) {
             RouteDecision::ReplyUser(msg) => {
                 assert!(msg.contains("#1 proj-a"));
@@ -597,8 +695,8 @@ mod tests {
         }
 
         // 3. 发图暂存后使用 `/end #1 看看这张图` 定向提交
-        router.update_state(id1, None, None, InstanceActivity::Idle);
-        router.update_state(id2, None, None, InstanceActivity::Idle);
+        router.update_state(id1, None, None, None, None, None, InstanceActivity::Idle);
+        router.update_state(id2, None, None, None, None, None, InstanceActivity::Idle);
         assert!(matches!(
             router.route_inbound(String::new(), vec![fake_img("IMG1")]),
             RouteDecision::ReplyUser(_)

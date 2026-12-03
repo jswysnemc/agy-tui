@@ -6,6 +6,7 @@ pub mod buffer;
 pub mod cards;
 pub mod cli;
 pub mod client;
+pub mod commands;
 pub mod daemon;
 pub mod inbound;
 pub mod ipc;

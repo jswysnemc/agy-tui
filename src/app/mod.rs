@@ -9,6 +9,8 @@ mod mouse_overlay;
 mod picker;
 mod queue;
 mod wechat;
+mod wechat_commands;
+mod wechat_sessions;
 #[cfg(test)]
 mod wechat_tests;
 

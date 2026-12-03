@@ -10,6 +10,9 @@ use crate::wechat::cards::{
     ElicitationReply, PermissionReply, apply_elicitation_reply, format_elicitation_card,
     format_permission_card, parse_permission_reply,
 };
+use crate::wechat::commands::{
+    WechatCommand, WechatDialog, is_readonly_command, parse_wechat_command,
+};
 use crate::wechat::login::{WechatLoginEvent, WechatLoginPhase, spawn_tui_login};
 use crate::wechat::store::{clear_account, default_state_dir};
 use crate::wechat::{
@@ -17,6 +20,7 @@ use crate::wechat::{
     WechatEvent, spawn_bridge,
 };
 
+use super::wechat_commands::{PendingWechatAction, WechatReplyTarget};
 use super::{App, ElicitationState, PendingImage, QueuedMessage, QueuedMode};
 
 /// TUI 微信扫码登录模态浮层状态。
@@ -69,6 +73,10 @@ pub struct WechatRuntime {
     pub event_tx: Option<mpsc::UnboundedSender<WechatEvent>>,
     pub login_overlay: Option<WechatLoginOverlay>,
     pub last_pushed_entry_id: Option<u64>,
+    /// 当前等待用户在微信文本对话中回复的交互式菜单（模型/思考等级/模式/历史会话/工作区/队列）
+    pub dialog: Option<WechatDialog>,
+    /// 等待 ACP 后端返回结果后推送回执的异步动作
+    pub pending_action: Option<PendingWechatAction>,
 }
 
 impl Default for WechatRuntime {
@@ -81,6 +89,8 @@ impl Default for WechatRuntime {
             event_tx: None,
             login_overlay: None,
             last_pushed_entry_id: None,
+            dialog: None,
+            pending_action: None,
         }
     }
 }
@@ -163,6 +173,7 @@ impl App {
             cwd: self.cwd.clone(),
             session_id: self.transcript.session_id.clone(),
             title: self.transcript.title.clone(),
+            model: Some(self.model_label()),
             activity: self.current_wechat_activity(),
         };
         let (handle, state) = spawn_bridge(meta, tx);
@@ -185,7 +196,7 @@ impl App {
         self.stop_wechat_bridge();
     }
 
-    /// 计算当前会话在微信路由器中展示的实时活动状态（权限卡 > 提问卡 > 运行中 > 空闲）。
+    /// 计算当前会话在微信路由器中展示的实时活动状态（权限卡 > 提问卡 > 运行中 > 交互菜单 > 空闲）。
     ///
     /// 返回:
     /// - 当前 `InstanceActivity`
@@ -196,20 +207,24 @@ impl App {
             InstanceActivity::WaitingElicitation
         } else if self.is_generating() {
             InstanceActivity::Busy
+        } else if self.wechat.dialog.is_some() {
+            InstanceActivity::WaitingDialog
         } else {
             InstanceActivity::Idle
         }
     }
 
-    /// 【微信接入】【同步实例状态】仅在当前会话已接入微信时，将最新会话 ID、标题与活动状态同步给 Broker。
+    /// 【微信接入】【同步实例状态】仅在当前会话已接入微信时，将最新工作区、模型、会话 ID、标题与活动状态同步给 Broker。
     pub(super) fn sync_wechat_state(&self) {
         if !self.wechat.enabled {
             return;
         }
         if let Some(bridge) = &self.wechat.bridge {
             bridge.update_state(
+                self.cwd.clone(),
                 self.transcript.session_id.clone(),
                 self.transcript.title.clone(),
+                Some(self.model_label()),
                 self.current_wechat_activity(),
             );
         }
@@ -402,7 +417,7 @@ impl App {
         }
     }
 
-    /// 【微信接入】【处理入站消息】依次路由本实例权限卡、提问卡与原样 ACP Prompt 回输。
+    /// 【微信接入】【处理入站消息】依次路由中断指令、权限卡、提问卡、微信文本指令/交互菜单与原样 ACP Prompt 回输。
     fn handle_wechat_inbound(
         &mut self,
         from_user_id: String,
@@ -411,6 +426,25 @@ impl App {
         images: Vec<LoadedImage>,
     ) {
         if !self.wechat.enabled {
+            return;
+        }
+        let target = WechatReplyTarget {
+            to_user_id: from_user_id.clone(),
+            context_token: context_token.clone(),
+        };
+        let parsed_cmd = if images.is_empty() {
+            parse_wechat_command(&text)
+        } else {
+            None
+        };
+
+        // 0. `/stop` 随时优先中断当前生成或权限/提问等待；只读查询指令在等待卡片期间也可安全响应
+        if let Some(ref cmd) = parsed_cmd
+            && (*cmd == WechatCommand::Stop
+                || (is_readonly_command(cmd)
+                    && (self.permission.is_some() || self.elicitation.is_some())))
+        {
+            self.execute_wechat_command(cmd.clone(), target);
             return;
         }
 
@@ -467,7 +501,19 @@ impl App {
             return;
         }
 
-        // 3. 其余内容（含已在 Broker 经 `/end` 合并的图片与文本）零修改送入标准 ACP Prompt
+        // 3. 微信文本控制指令（/model、/effort、/mode、/new、/ws、/resume、/status、/queue、/todo、/last、/help 等）
+        if let Some(cmd) = parsed_cmd {
+            self.execute_wechat_command(cmd, target);
+            return;
+        }
+
+        // 4. 活跃文本交互菜单（模型/思考等级/模式/历史会话/工作区/队列）消费用户的纯文本回复
+        if images.is_empty() && !text.trim().is_empty() && self.wechat.dialog.is_some() {
+            self.handle_wechat_dialog_reply(&text, target);
+            return;
+        }
+
+        // 5. 其余内容（含已在 Broker 经 `/end` 合并的图片与文本）零修改送入标准 ACP Prompt
         self.submit_wechat_prompt(from_user_id, context_token, text, images);
     }
 
@@ -568,7 +614,12 @@ impl App {
         }
     }
 
-    fn send_wechat_direct(&self, to_user_id: &str, context_token: Option<&str>, text: String) {
+    pub(super) fn send_wechat_direct(
+        &self,
+        to_user_id: &str,
+        context_token: Option<&str>,
+        text: String,
+    ) {
         if !self.wechat.enabled {
             return;
         }

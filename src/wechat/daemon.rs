@@ -250,11 +250,12 @@ async fn handle_client_conn(
         serde_json::from_str(&first_line).context("解析客户端注册帧失败")?;
     let ClientToBroker::Register {
         token,
+        cwd,
         project_name,
         session_id,
         title,
+        model,
         activity,
-        ..
     } = first_msg
     else {
         bail!("首帧必须为 Register");
@@ -269,7 +270,7 @@ async fn handle_client_conn(
         let mut guard = state.lock().expect("broker state lock poisoned");
         let id = guard
             .router
-            .register(project_name, session_id, title, activity);
+            .register(cwd, project_name, session_id, title, model, activity);
         guard.ever_had_client = true;
         guard.clients.insert(id, client_tx.clone());
         let acc_id = guard.account_id.clone();
@@ -334,14 +335,23 @@ async fn handle_client_conn(
         };
         match cmd {
             ClientToBroker::UpdateState {
+                cwd,
+                project_name,
                 session_id,
                 title,
+                model,
                 activity,
             } => {
                 let mut guard = state.lock().expect("broker state lock poisoned");
-                guard
-                    .router
-                    .update_state(instance_id, session_id, title, activity);
+                guard.router.update_state(
+                    instance_id,
+                    cwd,
+                    project_name,
+                    session_id,
+                    title,
+                    model,
+                    activity,
+                );
             }
             ClientToBroker::SendOutbound { kind, text } => {
                 let (formatted, peer) = {
@@ -641,6 +651,7 @@ mod tests {
             project_name: project.into(),
             session_id: None,
             title: None,
+            model: None,
             activity: InstanceActivity::Idle,
         };
         let mut payload = serde_json::to_string(&reg).unwrap();

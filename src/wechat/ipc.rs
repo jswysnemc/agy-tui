@@ -16,6 +16,7 @@ pub enum InstanceActivity {
     Busy,
     WaitingPermission,
     WaitingElicitation,
+    WaitingDialog,
 }
 
 impl InstanceActivity {
@@ -29,6 +30,7 @@ impl InstanceActivity {
             Self::Busy => "运行中",
             Self::WaitingPermission => "等待权限",
             Self::WaitingElicitation => "等待提问",
+            Self::WaitingDialog => "等待选择",
         }
     }
 
@@ -38,6 +40,14 @@ impl InstanceActivity {
     /// - 处于等待卡片回复状态时返回 `true`
     pub const fn is_waiting_card(self) -> bool {
         matches!(self, Self::WaitingPermission | Self::WaitingElicitation)
+    }
+
+    /// 判断当前实例是否正在等待微信文本交互菜单回复（如选模型、切会话、选工作区）。
+    ///
+    /// 返回:
+    /// - 处于等待交互菜单回复状态时返回 `true`
+    pub const fn is_waiting_dialog(self) -> bool {
+        matches!(self, Self::WaitingDialog)
     }
 }
 
@@ -92,12 +102,20 @@ pub enum ClientToBroker {
         project_name: String,
         session_id: Option<String>,
         title: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
         activity: InstanceActivity,
     },
-    /// 同步会话 ID、标题或活动状态变更（空闲/运行/等待权限/等待提问）
+    /// 同步工作区、模型、会话 ID、标题或活动状态变更（空闲/运行/等待权限/等待提问/等待选择）
     UpdateState {
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        project_name: Option<String>,
         session_id: Option<String>,
         title: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
         activity: InstanceActivity,
     },
     /// 请求 Broker 将本轮末条正文、权限卡或提问卡带实例标识推送到微信

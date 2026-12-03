@@ -117,7 +117,22 @@ impl App {
                 true
             }
             "new" | "clear" => {
-                self.start_new_session();
+                if arg.is_empty() {
+                    self.start_new_session();
+                } else {
+                    let workspaces = self.collect_known_workspaces();
+                    match crate::wechat::commands::resolve_workspace_input(arg, &self.cwd, &workspaces) {
+                        crate::wechat::commands::WorkspaceResolution::Found(path) => {
+                            self.start_new_session_in_cwd(path);
+                        }
+                        crate::wechat::commands::WorkspaceResolution::Ambiguous(_) => {
+                            self.toast("匹配到多个工作区，请输入完整目录路径", true);
+                        }
+                        crate::wechat::commands::WorkspaceResolution::NotFound(p) => {
+                            self.toast(format!("未找到工作区目录：{p}"), true);
+                        }
+                    }
+                }
                 true
             }
             "image" | "img" | "paste" => {
@@ -405,6 +420,15 @@ impl App {
     }
 
     pub(super) fn start_new_session(&mut self) {
+        let cwd = self.cwd.clone();
+        self.start_new_session_in_cwd(cwd);
+    }
+
+    /// 在指定工作区目录创建全新 ACP 会话并重置本地对话状态。
+    ///
+    /// 参数:
+    /// - `target_cwd`: 目标工作区目录路径
+    pub(super) fn start_new_session_in_cwd(&mut self, target_cwd: String) {
         self.pending_resume = None;
         self.transcript.clear();
         self.subagents.clear();
@@ -413,6 +437,7 @@ impl App {
         self.todo_bar_expanded = true;
         self.completion_cache.invalidate();
         self.completion_dismissed_text = None;
+        self.git_branch_cache = None;
         self.pending_images.clear();
         self.image_seq = 0;
         self.queued_messages.clear();
@@ -422,13 +447,12 @@ impl App {
         self.elicitation = None;
         self.async_turn_last_event = None;
         self.async_turn_saw_usage = false;
+        self.cwd = target_cwd.clone();
         self.connecting = true;
         self.auto_follow = true;
         self.scroll = 0;
         if let Some(client) = &self.client {
-            client.send(AcpCommand::NewSession {
-                cwd: self.cwd.clone(),
-            });
+            client.send(AcpCommand::NewSession { cwd: target_cwd });
         }
         self.sync_wechat_state();
     }

@@ -517,7 +517,7 @@ impl App {
             PickerItem::simple(
                 "login",
                 "扫码登录 / 刷新微信二维码",
-                "在终端弹窗渲染二维码接入微信；微信端支持 /ls、/use、#N 与发图 /end",
+                "在终端弹窗渲染二维码接入微信；微信端支持 /help、/model、/new、/ws、/resume、/ls、/use",
                 false,
             ),
             PickerItem::simple(
