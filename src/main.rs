@@ -25,6 +25,7 @@ mod todo;
 mod transcript;
 mod ui;
 mod wechat;
+mod worker;
 
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
@@ -52,11 +53,14 @@ use crate::acp::{AcpClient, AcpEvent};
 use crate::app::{App, UserPrefs};
 use crate::ui::rows::ToolLabelStyle;
 use crate::wechat::{WechatEvent, cli::WechatCliArgs};
+use crate::worker::{WorkerControlCall, cli::WorkerCliArgs, server::WorkerControlServer};
 
 #[derive(Subcommand, Debug)]
 enum RootCommand {
     /// 微信接入管理与发文件子命令（login / send-file / send-text / status）
     Wechat(WechatCliArgs),
+    /// 供运行中的 Agent 调用的 Worker 并行会话编排子命令（spawn / send / list / status / cancel / close）
+    Worker(WorkerCliArgs),
 }
 
 #[derive(Parser, Debug)]
@@ -113,9 +117,12 @@ struct Cli {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    // 1. 若指定了 wechat 子命令，执行一次性 CLI 操作后直接退出，不进入 TUI 备用屏
-    if let Some(RootCommand::Wechat(wx_args)) = cli.command {
-        return wechat::cli::run_cli(wx_args).await;
+    // 1. 若指定了子命令（wechat / worker），执行一次性 CLI 操作后直接退出，不进入 TUI 备用屏
+    if let Some(cmd) = cli.command {
+        return match cmd {
+            RootCommand::Wechat(wx_args) => wechat::cli::run_cli(wx_args).await,
+            RootCommand::Worker(worker_args) => worker::cli::run_cli(worker_args).await,
+        };
     }
     let prefs = UserPrefs::load();
 
@@ -129,6 +136,19 @@ async fn main() -> Result<()> {
         .to_string_lossy()
         .into_owned();
 
+    // 2. 启动本实例 Worker 本地控制端口，并将其环境变量注入宿主 ACP 后端子进程
+    let (worker_call_tx, mut worker_call_rx) = mpsc::unbounded_channel::<WorkerControlCall>();
+    let (worker_event_tx, mut worker_event_rx) = mpsc::unbounded_channel::<(u64, AcpEvent)>();
+    let mut worker_ctl = if cli.demo {
+        None
+    } else {
+        WorkerControlServer::start(worker_call_tx).await.ok()
+    };
+    let primary_env = worker_ctl
+        .as_ref()
+        .map(|srv| srv.env_vars(None, 0))
+        .unwrap_or_default();
+
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<AcpEvent>();
     let (program, args) = parse_command(&cli.cmd);
     let local_agy = !cli.demo && args.first().is_some_and(|arg| arg == "acp")
@@ -137,7 +157,13 @@ async fn main() -> Result<()> {
     let client = if cli.demo {
         None
     } else {
-        Some(AcpClient::spawn(program, args, cwd.clone(), event_tx)?)
+        Some(AcpClient::spawn_with_env(
+            program,
+            args,
+            cwd.clone(),
+            primary_env,
+            event_tx,
+        )?)
     };
 
     let show_sidebar = if cli.no_sidebar {
@@ -146,6 +172,14 @@ async fn main() -> Result<()> {
         prefs.show_sidebar
     };
     let mut app = App::new(client, cwd, cli.resume, show_sidebar, cli.demo);
+    if let Some(srv) = &worker_ctl {
+        app.workers.configure(
+            cli.cmd.clone(),
+            srv.addr.clone(),
+            srv.token.clone(),
+            worker_event_tx,
+        );
+    }
     app.queued_mode = prefs.queued_mode;
     app.tool_labels = cli
         .tool_labels
@@ -190,10 +224,16 @@ async fn main() -> Result<()> {
         &mut app,
         &mut event_rx,
         &mut wechat_rx,
+        &mut worker_call_rx,
+        &mut worker_event_rx,
         initial_events,
     )
     .await;
 
+    if let Some(srv) = &mut worker_ctl {
+        srv.shutdown();
+    }
+    app.workers.shutdown_all().await;
     app.shutdown_wechat();
     if let Some(client) = &app.client {
         client.shutdown().await;
@@ -382,6 +422,8 @@ async fn run_loop(
     app: &mut App,
     event_rx: &mut mpsc::UnboundedReceiver<AcpEvent>,
     wechat_rx: &mut mpsc::UnboundedReceiver<WechatEvent>,
+    worker_call_rx: &mut mpsc::UnboundedReceiver<WorkerControlCall>,
+    worker_event_rx: &mut mpsc::UnboundedReceiver<(u64, AcpEvent)>,
     initial_events: Vec<Event>,
 ) -> Result<()> {
     let mut term_input = TerminalInputReader::spawn();
@@ -434,13 +476,21 @@ async fn run_loop(
             dirty = true;
         }
 
-        // 先非阻塞清空全部已到的 ACP 与微信事件
+        // 先非阻塞清空全部已到的 ACP、微信与 Worker 控制事件
         while let Ok(ev) = event_rx.try_recv() {
             app.handle_acp_event(ev);
             dirty = true;
         }
         while let Ok(ev) = wechat_rx.try_recv() {
             app.handle_wechat_event(ev);
+            dirty = true;
+        }
+        while let Ok(call) = worker_call_rx.try_recv() {
+            app.handle_worker_control_call(call);
+            dirty = true;
+        }
+        while let Ok((bid, ev)) = worker_event_rx.try_recv() {
+            app.handle_worker_acp_event(bid, ev);
             dirty = true;
         }
 
@@ -535,6 +585,24 @@ async fn run_loop(
                     dirty = true;
                     while let Ok(next_ev) = wechat_rx.try_recv() {
                         app.handle_wechat_event(next_ev);
+                    }
+                }
+            }
+            maybe_call = worker_call_rx.recv() => {
+                if let Some(call) = maybe_call {
+                    app.handle_worker_control_call(call);
+                    dirty = true;
+                    while let Ok(next_call) = worker_call_rx.try_recv() {
+                        app.handle_worker_control_call(next_call);
+                    }
+                }
+            }
+            maybe_worker_ev = worker_event_rx.recv() => {
+                if let Some((bid, ev)) = maybe_worker_ev {
+                    app.handle_worker_acp_event(bid, ev);
+                    dirty = true;
+                    while let Ok((nbid, next_ev)) = worker_event_rx.try_recv() {
+                        app.handle_worker_acp_event(nbid, next_ev);
                     }
                 }
             }

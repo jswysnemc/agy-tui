@@ -1,0 +1,337 @@
+//! 【Worker 编排】【CLI 子命令】供运行在 `agy-tui` 内部的 Agent 通过命令行调用：
+//! `agy-tui worker spawn / send / list / status / cancel / close`。
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Subcommand};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+
+use super::{
+    ENV_CALLER_SESSION, ENV_CTL_ADDR, ENV_CTL_TOKEN, ENV_WORKER_DEPTH, WorkerPermissionPolicy,
+    WorkerRpcEnvelope, WorkerRpcRequest, WorkerRpcResponse, WorkerSummary,
+};
+
+/// `agy-tui worker` 顶层子命令参数。
+#[derive(Args, Debug)]
+pub struct WorkerCliArgs {
+    #[command(subcommand)]
+    pub action: WorkerSubcommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum WorkerSubcommand {
+    /// 在指定目录创建一个 Worker 并行会话，可选指派 ACP 协议、模型与首条任务
+    Spawn {
+        /// Worker 工作目录（默认当前目录）
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// 指定 ACP 协议别名（agy / codex / claude）或完整 ACP 启动命令
+        #[arg(long)]
+        acp: Option<String>,
+        /// 指定模型 ID 或名称关键词（在目标 ACP 支持的模型中匹配）
+        #[arg(long)]
+        model: Option<String>,
+        /// 指定思考等级（如 low / medium / high）
+        #[arg(long)]
+        effort: Option<String>,
+        /// 指定会话模式 ID（如 code / plan / ask）
+        #[arg(long)]
+        mode: Option<String>,
+        /// Worker 可读名称（不传时自动编号 worker-1 / worker-2 ...）
+        #[arg(long)]
+        name: Option<String>,
+        /// 初始任务指令（与 --prompt-file 二选一）
+        #[arg(long, conflicts_with = "prompt_file")]
+        prompt: Option<String>,
+        /// 从文件读取初始任务指令（适合长上下文任务单）
+        #[arg(long = "prompt-file", conflicts_with = "prompt")]
+        prompt_file: Option<PathBuf>,
+        /// 权限审批策略：ask（默认人工审批）/ auto（自动放行）/ deny（自动拒绝）
+        #[arg(long, value_enum, default_value_t = WorkerPermissionPolicy::Ask)]
+        permission: WorkerPermissionPolicy,
+        /// 首轮任务完成并回传创建者后自动终止 Worker 进程（侧栏保留只读记录）
+        #[arg(long)]
+        oneshot: bool,
+        /// 阻塞等待首轮 Turn 结束并直接打印最后一条正文（不重复推送给创建者）
+        #[arg(long)]
+        wait: bool,
+        /// 显式指定创建者会话 ID（通常由宿主自动识别，无需手动填写）
+        #[arg(long)]
+        parent: Option<String>,
+        /// 以 JSON 格式输出结构化结果
+        #[arg(long)]
+        json: bool,
+    },
+    /// 向已存活的 Worker 发送下一轮指令（复用其完整对话上下文）
+    Send {
+        /// Worker ID（如 w-1）或名称
+        target: String,
+        /// 位置参数形式的消息文本
+        #[arg(value_name = "PROMPT")]
+        prompt_pos: Option<String>,
+        /// 选项形式的消息文本
+        #[arg(long, conflicts_with = "prompt_file")]
+        prompt: Option<String>,
+        /// 从文件读取消息文本
+        #[arg(long = "prompt-file", conflicts_with = "prompt")]
+        prompt_file: Option<PathBuf>,
+        /// 阻塞等待本轮 Turn 结束并直接打印最后一条正文
+        #[arg(long)]
+        wait: bool,
+        /// 以 JSON 格式输出结构化结果
+        #[arg(long)]
+        json: bool,
+    },
+    /// 列出当前 `agy-tui` 中所有 Worker 的状态、协议、模型与工作区
+    List {
+        /// 以 JSON 格式输出
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查询单个 Worker 的详细状态及最后一条助手正文
+    Status {
+        /// Worker ID 或名称
+        target: String,
+        /// 在输出中包含最后一条助手正文
+        #[arg(long)]
+        last: bool,
+        /// 以 JSON 格式输出
+        #[arg(long)]
+        json: bool,
+    },
+    /// 中断指定 Worker 当前正在运行的 Turn
+    Cancel {
+        /// Worker ID 或名称
+        target: String,
+        /// 以 JSON 格式输出
+        #[arg(long)]
+        json: bool,
+    },
+    /// 关闭并回收指定 Worker（或使用 --all 关闭全部 Worker）
+    Close {
+        /// Worker ID 或名称（未指定 --all 时必填）
+        target: Option<String>,
+        /// 关闭全部 Worker
+        #[arg(long)]
+        all: bool,
+        /// 以 JSON 格式输出
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// 【Worker 编排】【执行 CLI 子命令】连接当前宿主 `agy-tui` 控制端口发送请求并输出结果。
+///
+/// 参数:
+/// - `args`: 解析后的 `WorkerCliArgs`
+///
+/// 返回:
+/// - 成功返回 `Ok(())`，连接或业务失败返回带清晰原因的 `Err`
+pub async fn run_cli(args: WorkerCliArgs) -> Result<()> {
+    let addr = std::env::var(ENV_CTL_ADDR)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .with_context(|| {
+            format!(
+                "未检测到环境变量 {ENV_CTL_ADDR}：请仅在运行中的 agy-tui 会话内调用 `agy-tui worker` 子命令"
+            )
+        })?;
+    let token = std::env::var(ENV_CTL_TOKEN)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .with_context(|| format!("未检测到环境变量 {ENV_CTL_TOKEN}，无法鉴权"))?;
+    let env_parent = std::env::var(ENV_CALLER_SESSION)
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let env_depth = std::env::var(ENV_WORKER_DEPTH)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+
+    let (req, as_json) = match args.action {
+        WorkerSubcommand::Spawn {
+            cwd,
+            acp,
+            model,
+            effort,
+            mode,
+            name,
+            prompt,
+            prompt_file,
+            permission,
+            oneshot,
+            wait,
+            parent,
+            json,
+        } => {
+            let resolved_cwd = resolve_cli_cwd(cwd)?;
+            let prompt_text = read_optional_prompt(prompt, prompt_file)?;
+            if wait && prompt_text.as_deref().is_none_or(|p| p.trim().is_empty()) {
+                bail!("使用 --wait 时必须通过 --prompt 或 --prompt-file 提供初始任务");
+            }
+            (
+                WorkerRpcRequest::Spawn {
+                    cwd: resolved_cwd,
+                    acp,
+                    model,
+                    effort,
+                    mode,
+                    name,
+                    prompt: prompt_text,
+                    permission,
+                    oneshot,
+                    wait,
+                    parent_session_id: parent.or(env_parent),
+                    depth: env_depth,
+                },
+                json,
+            )
+        }
+        WorkerSubcommand::Send {
+            target,
+            prompt_pos,
+            prompt,
+            prompt_file,
+            wait,
+            json,
+        } => {
+            let text = read_optional_prompt(prompt.or(prompt_pos), prompt_file)?
+                .filter(|s| !s.trim().is_empty())
+                .context("请提供要发送给 Worker 的消息内容（位置参数、--prompt 或 --prompt-file）")?;
+            (
+                WorkerRpcRequest::Send {
+                    target,
+                    prompt: text,
+                    wait,
+                },
+                json,
+            )
+        }
+        WorkerSubcommand::List { json } => (WorkerRpcRequest::List, json),
+        WorkerSubcommand::Status { target, last, json } => (
+            WorkerRpcRequest::Status {
+                target,
+                include_last: last,
+            },
+            json,
+        ),
+        WorkerSubcommand::Cancel { target, json } => (WorkerRpcRequest::Cancel { target }, json),
+        WorkerSubcommand::Close { target, all, json } => {
+            if !all && target.is_none() {
+                bail!("请指定要关闭的 Worker ID/名称，或传入 --all");
+            }
+            (WorkerRpcRequest::Close { target, all }, json)
+        }
+    };
+
+    let resp = send_rpc(&addr, &token, req).await?;
+    render_response(resp, as_json)
+}
+
+fn resolve_cli_cwd(cwd: Option<PathBuf>) -> Result<String> {
+    let path = match cwd {
+        Some(p) if p.is_absolute() => p,
+        Some(p) => std::env::current_dir()
+            .context("无法读取当前工作目录")?
+            .join(p),
+        None => std::env::current_dir().context("无法读取当前工作目录")?,
+    };
+    let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+    if !canonical.is_dir() {
+        bail!("指定目录不存在或不是文件夹: {}", canonical.display());
+    }
+    Ok(canonical.to_string_lossy().into_owned())
+}
+
+fn read_optional_prompt(prompt: Option<String>, file: Option<PathBuf>) -> Result<Option<String>> {
+    if let Some(p) = file {
+        let content = std::fs::read_to_string(&p)
+            .with_context(|| format!("读取任务文件失败: {}", p.display()))?;
+        return Ok(Some(content));
+    }
+    Ok(prompt)
+}
+
+async fn send_rpc(addr: &str, token: &str, request: WorkerRpcRequest) -> Result<WorkerRpcResponse> {
+    let mut stream = TcpStream::connect(addr)
+        .await
+        .with_context(|| format!("无法连接 agy-tui 控制服务 {addr}"))?;
+    let envelope = WorkerRpcEnvelope {
+        token: token.to_string(),
+        request,
+    };
+    let mut encoded = serde_json::to_vec(&envelope)?;
+    encoded.push(b'\n');
+    stream.write_all(&encoded).await?;
+    stream.flush().await?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).await?;
+    if n == 0 {
+        bail!("agy-tui 控制服务关闭了连接且未返回结果");
+    }
+    serde_json::from_str::<WorkerRpcResponse>(line.trim()).context("解析控制服务响应失败")
+}
+
+fn render_response(resp: WorkerRpcResponse, as_json: bool) -> Result<()> {
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        return match resp {
+            WorkerRpcResponse::Ok { .. } => Ok(()),
+            WorkerRpcResponse::Err { message } => bail!("{message}"),
+        };
+    }
+    match resp {
+        WorkerRpcResponse::Ok {
+            message,
+            worker,
+            workers,
+            reply,
+        } => {
+            if !message.is_empty() {
+                println!("{message}");
+            }
+            if let Some(w) = worker {
+                print_worker_detail(&w);
+            }
+            if !workers.is_empty() {
+                for w in &workers {
+                    println!(
+                        "{}  [{}]  {}  acp={}  model={}  cwd={}",
+                        w.worker_id, w.status, w.name, w.acp, w.model, w.cwd
+                    );
+                }
+            }
+            if let Some(text) = reply {
+                if !message.is_empty() {
+                    println!("---");
+                }
+                println!("{text}");
+            }
+            Ok(())
+        }
+        WorkerRpcResponse::Err { message } => bail!("{message}"),
+    }
+}
+
+fn print_worker_detail(w: &WorkerSummary) {
+    println!(
+        "worker_id={} name={} status={} acp={} model={} permission={} cwd={}",
+        w.worker_id,
+        w.name,
+        w.status,
+        w.acp,
+        w.model,
+        w.permission.as_str(),
+        w.cwd
+    );
+    if let Some(last) = &w.last_reply {
+        println!("--- last_reply ---\n{last}");
+    }
+    if let Some(err) = &w.last_error {
+        println!("last_error={err}");
+    }
+}

@@ -136,6 +136,10 @@ impl App {
     /// 参数:
     /// - `msg`: 待发送的消息载荷（含文本与附加图片）
     pub(super) fn dispatch_prompt(&mut self, msg: QueuedMessage) {
+        if self.active_worker.as_ref().is_some_and(|w| w.closed) {
+            self.toast("该 Worker 已关闭，无法继续发送消息", true);
+            return;
+        }
         let Some(sid) = self.transcript.session_id.clone() else {
             self.queued_messages.push_front(msg);
             self.toast("ACP 会话尚未就绪，消息已暂存队列", true);
@@ -167,8 +171,8 @@ impl App {
         };
 
         self.auto_follow = true;
-        if let Some(client) = &self.client {
-            // 4. 登记在途 Prompt 编号并发送到 ACP 后端
+        if self.active_client().is_some() {
+            // 4. 登记在途 Prompt 编号并发送到当前前台会话绑定的 ACP 后端
             let prompt_id = self.next_prompt_id;
             self.next_prompt_id = self.next_prompt_id.wrapping_add(1).max(1);
             self.in_flight_prompts.push(InFlightPrompt {
@@ -179,12 +183,14 @@ impl App {
             });
             self.busy = true;
             self.sync_wechat_state();
-            client.send(AcpCommand::Prompt {
-                prompt_id,
-                session_id: sid,
-                text: prompt_text,
-                images: payloads,
-            });
+            if let Some(client) = self.active_client() {
+                client.send(AcpCommand::Prompt {
+                    prompt_id,
+                    session_id: sid,
+                    text: prompt_text,
+                    images: payloads,
+                });
+            }
             if was_concurrent {
                 self.toast("已并发插话发送，等待 Agent 融合处理", false);
             }

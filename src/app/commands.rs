@@ -373,7 +373,7 @@ impl App {
         let Some(sid) = self.transcript.session_id.clone() else {
             return;
         };
-        if let Some(client) = &self.client {
+        if let Some(client) = self.active_client() {
             client.send(AcpCommand::SetConfigOption {
                 session_id: sid,
                 config_id: config_id.to_string(),
@@ -390,7 +390,7 @@ impl App {
             .any(|c| c.id == "mode" || c.category == "mode")
         {
             self.set_config_option("mode", mode_id);
-        } else if let (Some(client), Some(sid)) = (&self.client, self.transcript.session_id.clone())
+        } else if let (Some(client), Some(sid)) = (self.active_client(), self.transcript.session_id.clone())
         {
             client.send(AcpCommand::SetMode {
                 session_id: sid,
@@ -460,7 +460,7 @@ impl App {
 
     pub(super) fn cancel_turn(&mut self) {
         if let Some(state) = self.elicitation.take()
-            && let Some(client) = &self.client
+            && let Some(client) = self.active_client()
         {
             client.send(AcpCommand::AnswerElicitation {
                 rpc_id: state.req.rpc_id,
@@ -468,7 +468,7 @@ impl App {
                 content: None,
             });
         }
-        if let (Some(client), Some(sid)) = (&self.client, self.transcript.session_id.clone()) {
+        if let (Some(client), Some(sid)) = (self.active_client(), self.transcript.session_id.clone()) {
             client.send(AcpCommand::Cancel { session_id: sid });
             self.toast("已发送中断请求…", false);
         }

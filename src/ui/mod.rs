@@ -16,6 +16,7 @@ pub mod overlay_hits;
 pub mod rows;
 pub mod selection;
 pub mod sidebar;
+mod sidebar_workers;
 mod sticky_prompt;
 #[cfg(test)]
 mod tests;
@@ -33,7 +34,8 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::acp::{PermissionRequest, SessionSummary};
 use crate::app::{
-    ElicitationState, PendingImage, QueuedMode, SidebarSessionItem, WechatLoginOverlay,
+    ElicitationState, PendingImage, QueuedMode, SidebarSessionItem, SidebarWorkerItem,
+    WechatLoginOverlay,
 };
 use crate::background::BackgroundTask;
 use crate::completion::CompletionMenu;
@@ -194,7 +196,9 @@ pub struct ViewState<'a> {
     pub background_tasks: &'a [BackgroundTask],
     pub subagents: &'a [crate::subagent::Agent],
     pub recent_sessions: &'a [SessionSummary],
+    pub sidebar_workers: &'a [SidebarWorkerItem],
     pub sidebar_sessions: &'a [SidebarSessionItem],
+    pub active_worker_header: Option<&'a (String, String, String, bool)>,
     pub parallel_count: usize,
     pub completion_menu: Option<&'a CompletionMenu>,
     pub completion_selected: usize,
@@ -581,7 +585,9 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
                 background_tasks: view.background_tasks,
                 subagents: view.subagents,
                 started_at: view.started_at,
+                sidebar_workers: view.sidebar_workers,
                 sidebar_sessions: view.sidebar_sessions,
+                active_worker_header: view.active_worker_header,
                 tool_labels: view.tool_labels,
                 hover: view.hover,
             },

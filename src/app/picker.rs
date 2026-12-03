@@ -65,12 +65,13 @@ impl App {
 
     pub(super) fn answer_permission(&mut self, option_id: Option<String>) {
         if let Some((req, _)) = self.permission.take()
-            && let Some(client) = &self.client {
-                client.send(AcpCommand::AnswerPermission {
-                    rpc_id: req.rpc_id,
-                    option_id,
-                });
-            }
+            && let Some(client) = self.active_client()
+        {
+            client.send(AcpCommand::AnswerPermission {
+                rpc_id: req.rpc_id,
+                option_id,
+            });
+        }
         self.sync_wechat_state();
     }
 

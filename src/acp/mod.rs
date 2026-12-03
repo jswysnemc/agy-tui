@@ -42,16 +42,39 @@ pub struct AcpClient {
 }
 
 impl AcpClient {
+    #[allow(dead_code)]
     pub fn spawn(
         program: String,
         args: Vec<String>,
         cwd: String,
         event_tx: mpsc::UnboundedSender<AcpEvent>,
     ) -> Result<Self> {
+        Self::spawn_with_env(program, args, cwd, Vec::new(), event_tx)
+    }
+
+    /// 【ACP 客户端】【带环境变量启动后端】启动 ACP 子进程并注入附加环境变量（用于传递本地控制通道与会话标识）。
+    ///
+    /// 参数:
+    /// - `program`: ACP 后端可执行程序
+    /// - `args`: 命令行参数
+    /// - `cwd`: 工作目录
+    /// - `extra_env`: 附加环境变量键值对
+    /// - `event_tx`: ACP 异步事件发送端
+    ///
+    /// 返回:
+    /// - 启动成功返回 `AcpClient`
+    pub fn spawn_with_env(
+        program: String,
+        args: Vec<String>,
+        cwd: String,
+        extra_env: Vec<(String, String)>,
+        event_tx: mpsc::UnboundedSender<AcpEvent>,
+    ) -> Result<Self> {
         let mut command = Command::new(&program);
         command
             .args(&args)
             .current_dir(&cwd)
+            .envs(extra_env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -687,16 +710,8 @@ async fn handle_server_request(
         "fs/read_text_file" => {
             let path = params["path"].as_str().unwrap_or("");
             let resp = match tokio::fs::read_to_string(path).await {
-                Ok(content) => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": { "content": content }
-                }),
-                Err(e) => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": { "code": -32000, "message": e.to_string() }
-                }),
+                Ok(content) => json!({ "jsonrpc": "2.0", "id": req_id, "result": { "content": content } }),
+                Err(e) => json!({ "jsonrpc": "2.0", "id": req_id, "error": { "code": -32000, "message": e.to_string() } }),
             };
             let _ = send_json(writer, &resp).await;
         }
@@ -704,25 +719,13 @@ async fn handle_server_request(
             let path = params["path"].as_str().unwrap_or("");
             let content = params["content"].as_str().unwrap_or("");
             let resp = match tokio::fs::write(path, content).await {
-                Ok(()) => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {}
-                }),
-                Err(e) => json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": { "code": -32000, "message": e.to_string() }
-                }),
+                Ok(()) => json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
+                Err(e) => json!({ "jsonrpc": "2.0", "id": req_id, "error": { "code": -32000, "message": e.to_string() } }),
             };
             let _ = send_json(writer, &resp).await;
         }
         _ => {
-            let resp = json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": { "code": -32601, "message": format!("Unsupported client method: {method}") }
-            });
+            let resp = json!({ "jsonrpc": "2.0", "id": req_id, "error": { "code": -32601, "message": format!("Unsupported client method: {method}") } });
             let _ = send_json(writer, &resp).await;
         }
     }

@@ -556,7 +556,7 @@ impl App {
 
     pub(super) fn answer_elicitation(&mut self, action: &str, content: Option<Value>) {
         if let Some(state) = self.elicitation.take()
-            && let Some(client) = &self.client
+            && let Some(client) = self.active_client()
         {
             client.send(AcpCommand::AnswerElicitation {
                 rpc_id: state.req.rpc_id,

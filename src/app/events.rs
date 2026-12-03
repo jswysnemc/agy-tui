@@ -41,9 +41,10 @@ impl App {
                 tier,
                 is_load,
             } => {
-                // 若在建连期间用户已热切换至其他会话，不覆写前台，仅释放重复占位
-                if !self.connecting
-                    && self.transcript.session_id.as_deref() != Some(session_id.as_str())
+                // 若在建连期间用户已热切换至其他会话或 Worker，不覆写前台，仅释放重复占位
+                if self.active_backend_id != 0
+                    || (!self.connecting
+                        && self.transcript.session_id.as_deref() != Some(session_id.as_str()))
                 {
                     return;
                 }
@@ -100,7 +101,11 @@ impl App {
                 {
                     return;
                 }
-                // 2. 忽略未在池中且不属于当前会话的迟到推送
+                // 2. 前台正查看独立 Worker 时，主后端未命中的迟到推送直接忽略
+                if self.active_backend_id != 0 {
+                    return;
+                }
+                // 3. 忽略未在池中且不属于当前会话的迟到推送
                 let current = self.transcript.session_id.as_deref();
                 let stale = if self.connecting {
                     self.pending_resume.as_deref().map_or(
@@ -151,7 +156,7 @@ impl App {
                 self.handle_prompt_rejected(prompt_id, message);
             }
             AcpEvent::ConfigUpdated(opts) => {
-                if !opts.is_empty() {
+                if self.active_backend_id == 0 && !opts.is_empty() {
                     self.config_options = opts;
                     if let Some(m) = self
                         .config_options
@@ -165,31 +170,36 @@ impl App {
                 self.on_wechat_config_updated();
             }
             AcpEvent::Error(msg) => {
-                self.connecting = false;
-                self.transcript.push_notice(msg.clone(), true);
+                if self.active_backend_id == 0 {
+                    self.connecting = false;
+                    self.transcript.push_notice(msg.clone(), true);
+                }
                 self.toast(msg.clone(), true);
                 self.on_wechat_acp_error(&msg);
             }
             AcpEvent::Disconnected(reason) => {
-                self.connecting = false;
-                self.parallel_sessions.clear();
-                self.in_flight_prompts.clear();
-                self.busy = false;
-                self.async_turn_last_event = None;
-                self.async_turn_saw_usage = false;
-                self.permission = None;
-                self.elicitation = None;
-                self.background.clear();
-                self.subagents.clear();
-                self.todo_call_ids.clear();
-                self.transcript.push_notice(reason.clone(), true);
+                // 仅清理属于主后端（backend_id == 0）的槽位，保留独立运行的 Worker 后端
+                self.parallel_sessions.retain(|_, s| s.backend_id != 0);
+                if self.active_backend_id == 0 {
+                    self.connecting = false;
+                    self.in_flight_prompts.clear();
+                    self.busy = false;
+                    self.async_turn_last_event = None;
+                    self.async_turn_saw_usage = false;
+                    self.permission = None;
+                    self.elicitation = None;
+                    self.background.clear();
+                    self.subagents.clear();
+                    self.todo_call_ids.clear();
+                    self.transcript.push_notice(reason.clone(), true);
+                }
                 self.toast(reason, true);
                 self.sync_wechat_state();
             }
         }
     }
 
-    fn handle_session_update(&mut self, update: SessionUpdate) {
+    pub(super) fn handle_session_update(&mut self, update: SessionUpdate) {
         match update {
             SessionUpdate::UserMessageChunk { text, images } => {
                 self.transcript.append_user_chunk(&text, images);
