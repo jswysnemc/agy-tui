@@ -10,6 +10,7 @@ use crate::acp::{PlanItem, ToolDiff, ToolImage, TurnUsage};
 
 mod fold;
 mod format;
+mod tool_merge;
 pub use fold::{FoldReveal, FoldSection, ThoughtDisplay};
 pub use format::{format_duration, format_short, short_id};
 use format::{format_latency, format_token_speed, generated_tokens};
@@ -251,81 +252,6 @@ impl Transcript {
             text: chunk.to_string(),
             kind: EntryKind::Assistant { done_line: None },
         });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn upsert_tool(
-        &mut self,
-        call_id: String,
-        name: Option<String>,
-        title: Option<String>,
-        kind: Option<String>,
-        status: Option<String>,
-        raw_input: Option<Value>,
-        output: Option<String>,
-        diffs: Vec<ToolDiff>,
-    ) -> u64 {
-        self.finish_open_thoughts();
-        for e in self.entries.iter_mut().rev() {
-            if let EntryKind::Tool {
-                call_id: cid,
-                name: n,
-                title: t,
-                kind: k,
-                status: s,
-                raw_input: ri,
-                output: out,
-                diffs: existing_diffs,
-                ..
-            } = &mut e.kind
-                && *cid == call_id {
-                    if let Some(v) = name {
-                        *n = v;
-                    }
-                    if let Some(v) = title {
-                        *t = v;
-                    }
-                    if let Some(v) = kind {
-                        *k = v;
-                    }
-                    if let Some(v) = status {
-                        *s = v;
-                    }
-                    if let Some(v) = raw_input {
-                        *ri = Some(v);
-                    }
-                    if let Some(v) = output {
-                        *out = v;
-                    }
-                    if !diffs.is_empty() {
-                        *existing_diffs = diffs;
-                    }
-                    return e.id;
-                }
-        }
-
-        let id = self.alloc_id();
-        self.note_turn_token();
-        let name_val = name.unwrap_or_else(|| "tool".into());
-        let title_val = title.unwrap_or_else(|| name_val.clone());
-        self.entries.push(Entry {
-            id,
-            text: String::new(),
-            kind: EntryKind::Tool {
-                call_id,
-                name: name_val,
-                title: title_val,
-                kind: kind.unwrap_or_else(|| "other".into()),
-                status: status.unwrap_or_else(|| "in_progress".into()),
-                raw_input,
-                output: output.unwrap_or_default(),
-                diffs,
-                images: Vec::new(),
-                expanded: false,
-                image_collapsed: false,
-            },
-        });
-        id
     }
 
     /// 向指定工具条目追加解析出的图片附件（自动去重）。

@@ -301,6 +301,11 @@ impl App {
                     self.toast(msg, done.failed);
                 }
             }
+            SessionUpdate::ToolCallOutputDelta { call_id, chunk } => {
+                if self.transcript.append_tool_output_delta(&call_id, &chunk) {
+                    self.mark_async_turn_activity();
+                }
+            }
             SessionUpdate::Plan(items) => {
                 if !items.is_empty() {
                     self.mark_async_turn_activity();

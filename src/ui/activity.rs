@@ -220,11 +220,13 @@ fn status_kind_for_tool(kind: &str, name: &str) -> crate::ui::rows::tool_labels:
         return WorkStatusKind::Compacting;
     }
     match kind {
-        "edit" => WorkStatusKind::Editing,
+        "edit" | "delete" | "move" => WorkStatusKind::Editing,
         "read" => WorkStatusKind::Reading,
-        "execute" => WorkStatusKind::Running,
+        "execute" | "mcp" | "skill" => WorkStatusKind::Running,
         "search" => WorkStatusKind::Searching,
         "fetch" => WorkStatusKind::Fetching,
+        "think" => WorkStatusKind::Thinking,
+        "question" => WorkStatusKind::Waiting,
         _ => {
             if lower.contains("write")
                 || lower.contains("edit")

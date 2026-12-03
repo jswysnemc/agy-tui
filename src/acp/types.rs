@@ -172,6 +172,11 @@ pub enum SessionUpdate {
         diffs: Vec<ToolDiff>,
         images: Vec<ToolImage>,
     },
+    /// 工具流式输出增量片段（兼容 Codex `_meta.terminal_output_delta` / `_meta.mcp_output_delta` 与 Claude `_meta.terminal_output`）
+    ToolCallOutputDelta {
+        call_id: String,
+        chunk: String,
+    },
     Plan(Vec<PlanItem>),
     AvailableCommands(Vec<SlashCommandInfo>),
     ConfigOptions(Vec<ConfigOption>),

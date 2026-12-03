@@ -20,16 +20,13 @@ pub(super) fn extract_command_text(
     title: &str,
     raw_input: Option<&Value>,
 ) -> Option<String> {
-    if let Some(inp) = raw_input
-        && let Some(cmd) = inp["CommandLine"]
-            .as_str()
-            .or_else(|| inp["command"].as_str())
-            .or_else(|| inp["cmd"].as_str())
-    {
-        let trimmed = cmd.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
+    // 1. 排除 MCP、终端控制与子代理等非 Shell 工具，避免出现伪 `$ ` 命令提示符
+    if crate::acp::tool_norm::is_non_shell_tool(name, kind) {
+        return None;
+    }
+    // 2. 兼容字符串与 Codex 数组形式的命令入参，并自动剥离外层 `bash -lc`
+    if let Some(cmd) = crate::acp::tool_norm::extract_shell_command_from_input(raw_input) {
+        return Some(cmd);
     }
     let is_exec = kind == "execute"
         || matches!(
@@ -37,7 +34,13 @@ pub(super) fn extract_command_text(
             "run_command" | "execute" | "shell" | "bash" | "powershell" | "terminal"
         );
     if is_exec {
-        let cleaned = title.trim().strip_prefix("$ ").unwrap_or(title.trim());
+        let trimmed = title.trim();
+        let unquoted = if trimmed.len() >= 2 && trimmed.starts_with('`') && trimmed.ends_with('`') {
+            trimmed[1..trimmed.len() - 1].trim()
+        } else {
+            trimmed
+        };
+        let cleaned = unquoted.strip_prefix("$ ").unwrap_or(unquoted).trim();
         if !cleaned.is_empty() && !cleaned.eq_ignore_ascii_case(name) {
             return Some(cleaned.to_string());
         }
