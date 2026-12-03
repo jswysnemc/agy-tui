@@ -41,6 +41,13 @@ impl App {
                 tier,
                 is_load,
             } => {
+                // 若在建连期间用户已热切换至其他会话，不覆写前台，仅释放重复占位
+                if !self.connecting
+                    && self.transcript.session_id.as_deref() != Some(session_id.as_str())
+                {
+                    return;
+                }
+                self.parallel_sessions.remove(&session_id);
                 self.connecting = false;
                 // 历史回放完成后重置后台任务与异步续答状态，避免将旧会话记录误判为运行中
                 self.pending_resume = None;
@@ -85,10 +92,21 @@ impl App {
                 self.on_wechat_sessions_listed();
             }
             AcpEvent::Update { session_id, update } => {
-                // 忽略已切换会话后来自旧会话的迟到推送，避免串会话污染状态与动效
+                // 1. 若属于后台并行会话池中的会话，原地推进其独立状态，不污染当前前台
+                if !session_id.is_empty()
+                    && self.transcript.session_id.as_deref() != Some(session_id.as_str())
+                    && self.pending_resume.as_deref() != Some(session_id.as_str())
+                    && self.route_background_update(&session_id, update.clone())
+                {
+                    return;
+                }
+                // 2. 忽略未在池中且不属于当前会话的迟到推送
                 let current = self.transcript.session_id.as_deref();
                 let stale = if self.connecting {
-                    self.pending_resume.as_deref().map_or(current == Some(session_id.as_str()), |target| target != session_id)
+                    self.pending_resume.as_deref().map_or(
+                        current == Some(session_id.as_str()),
+                        |target| target != session_id,
+                    )
                 } else {
                     current.is_some_and(|active| active != session_id)
                 };
@@ -98,18 +116,22 @@ impl App {
                 self.handle_session_update(update);
             }
             AcpEvent::PermissionRequested(req) => {
-                self.permission = Some((req, 0));
-                self.sync_wechat_state();
-                if let Some((req, _)) = &self.permission {
-                    self.notify_wechat_permission(req);
+                if let Some(fg_req) = self.route_background_permission(req) {
+                    self.permission = Some((fg_req, 0));
+                    self.sync_wechat_state();
+                    if let Some((req, _)) = &self.permission {
+                        self.notify_wechat_permission(req);
+                    }
                 }
             }
             AcpEvent::ElicitationRequested(req) => {
-                let state = super::ElicitationState::new(req);
-                self.elicitation = Some(state);
-                self.sync_wechat_state();
-                if let Some(state) = &self.elicitation {
-                    self.notify_wechat_elicitation(state);
+                if let Some(fg_req) = self.route_background_elicitation(req) {
+                    let state = super::ElicitationState::new(fg_req);
+                    self.elicitation = Some(state);
+                    self.sync_wechat_state();
+                    if let Some(state) = &self.elicitation {
+                        self.notify_wechat_elicitation(state);
+                    }
                 }
             }
             AcpEvent::PromptFinished {
@@ -117,9 +139,15 @@ impl App {
                 stop_reason,
                 usage,
             } => {
+                if self.route_background_prompt_finished(prompt_id, &stop_reason, usage.as_ref()) {
+                    return;
+                }
                 self.handle_prompt_finished(prompt_id, stop_reason, usage);
             }
             AcpEvent::PromptRejected { prompt_id, message } => {
+                if self.route_background_prompt_rejected(prompt_id, &message) {
+                    return;
+                }
                 self.handle_prompt_rejected(prompt_id, message);
             }
             AcpEvent::ConfigUpdated(opts) => {
@@ -144,6 +172,7 @@ impl App {
             }
             AcpEvent::Disconnected(reason) => {
                 self.connecting = false;
+                self.parallel_sessions.clear();
                 self.in_flight_prompts.clear();
                 self.busy = false;
                 self.async_turn_last_event = None;

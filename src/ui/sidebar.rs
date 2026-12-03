@@ -11,7 +11,7 @@ use ratatui::widgets::Paragraph;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::acp::SessionSummary;
+use crate::app::{SessionLiveStatus, SidebarSessionItem};
 use crate::background::BackgroundTask;
 use crate::linebreak;
 use crate::theme;
@@ -48,7 +48,7 @@ pub struct SidebarData<'a> {
     pub background_tasks: &'a [BackgroundTask],
     pub subagents: &'a [crate::subagent::Agent],
     pub started_at: Instant,
-    pub recent_sessions: &'a [SessionSummary],
+    pub sidebar_sessions: &'a [SidebarSessionItem],
     pub tool_labels: ToolLabelStyle,
     pub hover: &'a HoverTarget,
 }
@@ -402,15 +402,48 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
         }
     }
 
-    // 6. 最近会话
-    if !data.recent_sessions.is_empty() {
+    // 6. 最近会话（融合实时并行会话与历史冷会话，清晰区分 待输入 / 运行中 / 已激活 / 未激活）
+    if !data.sidebar_sessions.is_empty() {
         lines.push(Line::default());
-        lines.push(Line::styled("最近会话", theme::side_title()));
-        let content_room = usize::from(w.saturating_sub(2));
-        for s in data.recent_sessions.iter().take(8) {
+        let waiting_cnt = data
+            .sidebar_sessions
+            .iter()
+            .filter(|s| s.status == SessionLiveStatus::WaitingInput)
+            .count();
+        let running_cnt = data
+            .sidebar_sessions
+            .iter()
+            .filter(|s| s.status == SessionLiveStatus::Running)
+            .count();
+        let active_cnt = data
+            .sidebar_sessions
+            .iter()
+            .filter(|s| s.status != SessionLiveStatus::Inactive)
+            .count();
+        let mut header_spans = vec![Span::styled("最近会话", theme::side_title())];
+        if waiting_cnt > 0 {
+            header_spans.push(Span::styled(" · ", theme::faint()));
+            header_spans.push(Span::styled(
+                format!("{waiting_cnt}待输入"),
+                theme::warn().add_modifier(Modifier::BOLD),
+            ));
+        }
+        if running_cnt > 0 {
+            header_spans.push(Span::styled(" · ", theme::faint()));
+            header_spans.push(Span::styled(format!("{running_cnt}运行"), theme::accent()));
+        } else if waiting_cnt == 0 && active_cnt > 1 {
+            header_spans.push(Span::styled(format!(" ({active_cnt}并行)"), theme::dim()));
+        }
+        lines.push(Line::from(header_spans));
+
+        let spin_idx = ((data.started_at.elapsed().as_millis() / 250) as usize) % BG_SPINNER.len();
+        let spinner = BG_SPINNER[spin_idx];
+        // 左侧固定 4 列（2 列焦点箭头 + 2 列状态符号），右侧预留状态徽标或时间
+        let content_room = usize::from(w.saturating_sub(4));
+        for s in data.sidebar_sessions.iter().take(10) {
             let row_idx = lines.len();
             session_marks.push((row_idx, s.session_id.clone()));
-            let is_cur = data.transcript.session_id.as_deref() == Some(s.session_id.as_str());
+            let is_cur = s.is_current;
             let is_hover =
                 matches!(data.hover, HoverTarget::SidebarSession(sid) if sid == &s.session_id);
             let row_bg = if is_hover {
@@ -418,47 +451,107 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
             } else {
                 Style::new()
             };
-            let lead = if is_cur {
-                Span::styled("❱ ", theme::accent().patch(row_bg))
+            let focus_lead = if is_cur {
+                Span::styled("❱ ", theme::accent_bold().patch(row_bg))
             } else if is_hover {
                 Span::styled("› ", theme::accent().patch(row_bg))
             } else {
                 Span::styled("  ", row_bg)
+            };
+            let (status_sym, status_sym_style, right_tag, right_style) = match s.status {
+                SessionLiveStatus::WaitingInput => (
+                    "◈ ",
+                    theme::warn().add_modifier(Modifier::BOLD).patch(row_bg),
+                    "待输入".to_string(),
+                    theme::warn().add_modifier(Modifier::BOLD).patch(row_bg),
+                ),
+                SessionLiveStatus::Running => (
+                    match spinner {
+                        "◐" => "◐ ",
+                        "◓" => "◓ ",
+                        "◑" => "◑ ",
+                        _ => "◒ ",
+                    },
+                    if is_cur {
+                        theme::accent_bold().patch(row_bg)
+                    } else {
+                        theme::accent().patch(row_bg)
+                    },
+                    "运行中".to_string(),
+                    theme::accent().patch(row_bg),
+                ),
+                SessionLiveStatus::ActiveIdle { unread_done: true } => (
+                    "● ",
+                    theme::good().add_modifier(Modifier::BOLD).patch(row_bg),
+                    "已完成".to_string(),
+                    theme::good().patch(row_bg),
+                ),
+                SessionLiveStatus::ActiveIdle { unread_done: false } => {
+                    let t = format_compact_time(&s.updated_at);
+                    let tag = if t.is_empty() { "空闲".into() } else { t };
+                    (
+                        "● ",
+                        theme::good().patch(row_bg),
+                        tag,
+                        if is_hover {
+                            theme::text().patch(row_bg)
+                        } else {
+                            theme::dim().patch(row_bg)
+                        },
+                    )
+                }
+                SessionLiveStatus::Inactive => {
+                    let t = format_compact_time(&s.updated_at);
+                    let tag = if t.is_empty() { "未激活".into() } else { t };
+                    (
+                        "○ ",
+                        theme::faint().patch(row_bg),
+                        tag,
+                        if is_hover {
+                            theme::dim().patch(row_bg)
+                        } else {
+                            theme::faint().patch(row_bg)
+                        },
+                    )
+                }
+            };
+            let title_style = if is_hover || is_cur {
+                theme::text().add_modifier(Modifier::BOLD).patch(row_bg)
+            } else {
+                match s.status {
+                    SessionLiveStatus::WaitingInput => theme::warn().patch(row_bg),
+                    SessionLiveStatus::Running
+                    | SessionLiveStatus::ActiveIdle { unread_done: true } => {
+                        theme::text().patch(row_bg)
+                    }
+                    SessionLiveStatus::ActiveIdle { unread_done: false } => {
+                        theme::dim().patch(row_bg)
+                    }
+                    SessionLiveStatus::Inactive => theme::faint().patch(row_bg),
+                }
             };
             let label = if s.title.trim().is_empty() {
                 format!("#{}", short_id(&s.session_id))
             } else {
                 s.title.clone()
             };
-            let style = if is_hover {
-                theme::text().add_modifier(Modifier::BOLD).patch(row_bg)
-            } else if is_cur {
-                theme::text()
-            } else {
-                theme::dim()
-            };
-            let time_style = if is_hover {
-                theme::dim().patch(row_bg)
-            } else {
-                theme::faint()
-            };
-            let time_str = format_compact_time(&s.updated_at);
-            let time_w = time_str.width();
-
-            let spans = if !time_str.is_empty() && content_room > time_w + 6 {
-                let title_room = (content_room - time_w - 1) as u16;
+            let tag_w = right_tag.width();
+            let spans = if !right_tag.is_empty() && content_room > tag_w + 4 {
+                let title_room = (content_room - tag_w - 1) as u16;
                 let clipped = linebreak::clip(&label, title_room);
-                let pad = content_room.saturating_sub(clipped.width() + time_w).max(1);
+                let pad = content_room.saturating_sub(clipped.width() + tag_w).max(1);
                 vec![
-                    lead,
-                    Span::styled(clipped, style),
+                    focus_lead,
+                    Span::styled(status_sym, status_sym_style),
+                    Span::styled(clipped, title_style),
                     Span::styled(" ".repeat(pad), row_bg),
-                    Span::styled(time_str, time_style),
+                    Span::styled(right_tag, right_style),
                 ]
             } else {
                 vec![
-                    lead,
-                    Span::styled(linebreak::clip(&label, w.saturating_sub(2)), style),
+                    focus_lead,
+                    Span::styled(status_sym, status_sym_style),
+                    Span::styled(linebreak::clip(&label, w.saturating_sub(4)), title_style),
                 ]
             };
             lines.push(pad_hover_line(spans, w, is_hover, hover_bg));

@@ -357,16 +357,17 @@ impl App {
         self.wechat.dialog = None;
         self.wechat.last_pushed_entry_id = None;
         self.load_session(session_id.clone());
-        if self.client.is_some() {
+        if self.client.is_some() && self.connecting {
             self.wechat.pending_action =
                 Some(PendingWechatAction::LoadSession { reply_to: target });
         } else {
             self.connecting = false;
-            self.transcript.session_id = Some(session_id.clone());
-            self.reply_wechat_target(
-                &target,
-                format!("已切换会话 #{}\n工作区: {}", short_id(&session_id), self.cwd),
-            );
+            if self.transcript.session_id.is_none() {
+                self.transcript.session_id = Some(session_id.clone());
+            }
+            self.wechat.pending_action =
+                Some(PendingWechatAction::LoadSession { reply_to: target });
+            self.on_wechat_session_ready(&session_id, true);
         }
     }
 

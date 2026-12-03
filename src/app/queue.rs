@@ -92,7 +92,9 @@ pub struct InFlightPrompt {
 
 impl App {
     /// 组装一条标准待发/插话消息的展示文案与图片元信息。
-    fn build_prompt_payloads(msg: &QueuedMessage) -> (String, Vec<ImageChip>, Vec<ImagePayload>) {
+    pub(super) fn build_prompt_payloads(
+        msg: &QueuedMessage,
+    ) -> (String, Vec<ImageChip>, Vec<ImagePayload>) {
         let trimmed = msg.text.trim();
         let display_text = if trimmed.is_empty() {
             msg.images

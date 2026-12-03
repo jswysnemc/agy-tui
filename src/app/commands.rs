@@ -424,76 +424,21 @@ impl App {
         self.start_new_session_in_cwd(cwd);
     }
 
-    /// 在指定工作区目录创建全新 ACP 会话并重置本地对话状态。
+    /// 在指定工作区目录创建全新并行 ACP 会话，当前活跃会话将保留在后台继续运行。
     ///
     /// 参数:
     /// - `target_cwd`: 目标工作区目录路径
     pub(super) fn start_new_session_in_cwd(&mut self, target_cwd: String) {
-        self.pending_resume = None;
-        self.transcript.clear();
-        self.subagents.clear();
-        self.background.clear();
-        self.todo_call_ids.clear();
-        self.todo_bar_expanded = true;
-        self.completion_cache.invalidate();
-        self.completion_dismissed_text = None;
-        self.git_branch_cache = None;
-        self.pending_images.clear();
-        self.image_seq = 0;
-        self.queued_messages.clear();
-        self.in_flight_prompts.clear();
-        self.busy = false;
-        self.permission = None;
-        self.elicitation = None;
-        self.async_turn_last_event = None;
-        self.async_turn_saw_usage = false;
-        self.cwd = target_cwd.clone();
-        self.connecting = true;
-        self.auto_follow = true;
-        self.scroll = 0;
-        if let Some(client) = &self.client {
-            client.send(AcpCommand::NewSession { cwd: target_cwd });
-        }
+        self.open_new_parallel_session(target_cwd);
         self.sync_wechat_state();
     }
 
+    /// 切换至目标会话（若已在并行池中则秒级热切换，否则从历史重新加载）。
+    ///
+    /// 参数:
+    /// - `session_id`: 目标 ACP 会话 ID
     pub(super) fn load_session(&mut self, session_id: String) {
-        if self.busy {
-            self.toast("请先中断或等待当前回复完成再切换会话", true);
-            return;
-        }
-        let target_cwd = self
-            .recent_sessions
-            .iter()
-            .find(|s| s.session_id == session_id && !s.cwd.is_empty())
-            .map(|s| s.cwd.clone())
-            .unwrap_or_else(|| self.cwd.clone());
-        self.pending_resume = Some(session_id.clone());
-        self.transcript.clear();
-        self.subagents.clear();
-        self.background.clear();
-        self.todo_call_ids.clear();
-        self.todo_bar_expanded = true;
-        self.completion_cache.invalidate();
-        self.completion_dismissed_text = None;
-        self.permission = None;
-        self.elicitation = None;
-        self.async_turn_last_event = None;
-        self.async_turn_saw_usage = false;
-        self.pending_images.clear();
-        self.image_seq = 0;
-        self.queued_messages.clear();
-        self.in_flight_prompts.clear();
-        self.cwd = target_cwd.clone();
-        self.connecting = true;
-        self.auto_follow = true;
-        self.scroll = 0;
-        if let Some(client) = &self.client {
-            client.send(AcpCommand::LoadSession {
-                session_id,
-                cwd: target_cwd,
-            });
-        }
+        self.switch_or_load_session(session_id);
         self.sync_wechat_state();
     }
 

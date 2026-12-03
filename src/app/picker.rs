@@ -317,30 +317,62 @@ impl App {
 
     fn build_resume_items(&self) -> Vec<PickerItem> {
         let cur = self.transcript.session_id.as_deref();
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+
+        // 1. 优先置顶展示并行池中活跃的会话（含新建后尚未被 ListSessions 返回的会话）
+        for slot in self.parallel_sessions.values() {
+            seen.insert(slot.session_id.clone());
+            let st = slot.live_status();
+            let rel = format_relative_time(&slot.updated_at);
+            let meta = if rel.is_empty() {
+                format!("[{}]", st.badge_label())
+            } else {
+                format!("[{}] {rel}", st.badge_label())
+            };
+            out.push(PickerItem {
+                id: slot.session_id.clone(),
+                label: slot.display_title(),
+                detail: slot.cwd.clone(),
+                meta,
+                same_cwd: same_directory(&slot.cwd, &self.cwd),
+                active: false,
+            });
+        }
+
+        // 2. 合入历史会话列表，并为每条标注实时状态（运行中 / 待输入 / 已激活 / 未激活）
         let mut sessions: Vec<&SessionSummary> = self.recent_sessions.iter().collect();
         sessions.sort_by(|a, b| {
             let ta = parse_timestamp_secs(&a.updated_at).unwrap_or(0);
             let tb = parse_timestamp_secs(&b.updated_at).unwrap_or(0);
             tb.cmp(&ta)
         });
-        sessions
-            .into_iter()
-            .map(|s| {
-                let title = if s.title.trim().is_empty() {
-                    format!("未命名会话 #{}", short_id(&s.session_id))
-                } else {
-                    s.title.clone()
-                };
-                PickerItem {
-                    id: s.session_id.clone(),
-                    label: title,
-                    detail: s.cwd.clone(),
-                    meta: format_relative_time(&s.updated_at),
-                    same_cwd: same_directory(&s.cwd, &self.cwd),
-                    active: cur == Some(s.session_id.as_str()),
-                }
-            })
-            .collect()
+        for s in sessions {
+            if !seen.insert(s.session_id.clone()) {
+                continue;
+            }
+            let title = if s.title.trim().is_empty() {
+                format!("未命名会话 #{}", short_id(&s.session_id))
+            } else {
+                s.title.clone()
+            };
+            let st = self.session_live_status_for(&s.session_id);
+            let rel = format_relative_time(&s.updated_at);
+            let meta = if rel.is_empty() {
+                format!("[{}]", st.badge_label())
+            } else {
+                format!("[{}] {rel}", st.badge_label())
+            };
+            out.push(PickerItem {
+                id: s.session_id.clone(),
+                label: title,
+                detail: s.cwd.clone(),
+                meta,
+                same_cwd: same_directory(&s.cwd, &self.cwd),
+                active: cur == Some(s.session_id.as_str()),
+            });
+        }
+        out
     }
 
     pub(super) fn refresh_resume_picker_items(&mut self) {
