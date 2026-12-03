@@ -76,21 +76,37 @@ impl ToolLabelStyle {
     /// 返回:
     /// - 用于单条工具卡片标题栏的动词标签
     pub fn tool_verb<'a>(self, kind: &str, name: &'a str, status: &str) -> &'a str {
+        let lower = name.trim().to_ascii_lowercase();
+        let in_progress = is_in_progress_status(status);
         match self {
             Self::Zh => match kind {
                 "read" => "读取",
-                "edit" => "编辑",
+                "edit" => {
+                    if is_write_tool_name(&lower) {
+                        "写入"
+                    } else {
+                        "编辑"
+                    }
+                }
                 "execute" => "执行",
                 "search" => "搜索",
                 "fetch" => "网络",
                 "delete" => "删除",
-                _ if name.eq_ignore_ascii_case("ask_question") => "提问",
+                "move" => "移动",
+                "think" => "思考",
+                "switch_mode" => "切换模式",
+                "mcp" => "MCP",
+                "subagent" => "子代理",
+                "question" => "提问",
+                "skill" => "技能",
+                _ if lower == "ask_question" || lower == "askuserquestion" => "提问",
+                _ if lower == "kill_shell" || lower == "killshell" => "终止进程",
+                _ if lower == "bash_output" || lower == "bashoutput" => "终端输出",
+                _ if crate::acp::tool_norm::is_placeholder_name(name) => "工具",
                 _ => name,
             },
             Self::Semantic => {
-                let in_progress = is_in_progress_status(status);
-                let lower = name.to_ascii_lowercase();
-                // 1. 优先按标准 ACP 工具类别区分进行中与已完成时态
+                // 1. 优先按标准 ACP 及归一化语义类别区分进行中与已完成时态
                 match kind {
                     "read" => {
                         if in_progress {
@@ -136,14 +152,78 @@ impl ToolLabelStyle {
                             "Deleted"
                         }
                     }
-                    _ if lower == "ask_question" => {
+                    "move" => {
+                        if in_progress {
+                            "Moving"
+                        } else {
+                            "Moved"
+                        }
+                    }
+                    "think" => {
+                        if in_progress {
+                            "Thinking"
+                        } else {
+                            "Thought"
+                        }
+                    }
+                    "switch_mode" => {
+                        if in_progress {
+                            "Switching mode"
+                        } else {
+                            "Switched mode"
+                        }
+                    }
+                    "mcp" => {
+                        if in_progress {
+                            "Calling MCP"
+                        } else {
+                            "Called MCP"
+                        }
+                    }
+                    "subagent" => {
+                        if in_progress {
+                            "Delegating"
+                        } else {
+                            "Delegated"
+                        }
+                    }
+                    "question" => {
                         if in_progress {
                             "Asking"
                         } else {
                             "Asked"
                         }
                     }
-                    // 2. 其他未归类工具按原名透出，避免丢失自定义 MCP 工具语义
+                    "skill" => {
+                        if in_progress {
+                            "Running skill"
+                        } else {
+                            "Ran skill"
+                        }
+                    }
+                    _ if lower == "ask_question" || lower == "askuserquestion" => {
+                        if in_progress {
+                            "Asking"
+                        } else {
+                            "Asked"
+                        }
+                    }
+                    _ if lower == "kill_shell" || lower == "killshell" => {
+                        if in_progress {
+                            "Stopping"
+                        } else {
+                            "Stopped"
+                        }
+                    }
+                    _ if lower == "bash_output" || lower == "bashoutput" => {
+                        if in_progress {
+                            "Reading output"
+                        } else {
+                            "Read output"
+                        }
+                    }
+                    _ if crate::acp::tool_norm::is_placeholder_name(name) => "Tool",
+                    // 2. 其他未归类工具按原名透出，避免丢失自定义工具语义
                     _ => name,
                 }
             }

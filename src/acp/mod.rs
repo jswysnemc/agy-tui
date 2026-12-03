@@ -1,7 +1,12 @@
 //! ACP v1 JSON-RPC 2.0 异步客户端（stdio 子进程传输）。
 
+mod elicitation_parse;
 mod parse;
 mod tool_images;
+pub mod tool_norm;
+#[cfg(test)]
+mod tool_norm_tests;
+mod tool_title;
 pub mod types;
 
 use std::collections::HashMap;
@@ -13,11 +18,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
+use elicitation_parse::parse_elicitation_request;
 pub use parse::decode_acp_cwd;
+use parse::{extract_timestamp_field, parse_config_options, parse_session_update};
+use tool_norm::{extract_locations, extract_raw_tool_name, normalize_tool_call};
 pub use types::*;
-use parse::{
-    extract_timestamp_field, parse_config_options, parse_elicitation_request, parse_session_update,
-};
 
 enum PendingKind {
     Initialize,
@@ -26,6 +31,7 @@ enum PendingKind {
     ListSessions,
     Prompt { prompt_id: u64 },
     SetConfigOption,
+    SetLegacyModel { model_id: String },
     SetMode,
 }
 
@@ -92,6 +98,7 @@ impl AcpClient {
             let mut reader = BufReader::new(stdout).lines();
             let mut next_id: u64 = 1;
             let mut pending: HashMap<u64, PendingKind> = HashMap::new();
+            let mut legacy_model_option: Option<ConfigOption> = None;
 
             // 立即发送 initialize 握手
             let init_id = next_id;
@@ -218,18 +225,33 @@ impl AcpClient {
                             AcpCommand::SetConfigOption { session_id, config_id, value } => {
                                 let id = next_id;
                                 next_id += 1;
-                                pending.insert(id, PendingKind::SetConfigOption);
-                                let req = json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "method": "session/set_config_option",
-                                    "params": {
-                                        "sessionId": session_id,
-                                        "configId": config_id,
-                                        "value": value
-                                    }
-                                });
-                                let _ = send_json(&mut writer, &req).await;
+                                // 兼容旧版仅暴露 `models.availableModels` 的 Codex/Claude ACP 后端
+                                if config_id == "model" && legacy_model_option.is_some() {
+                                    pending.insert(id, PendingKind::SetLegacyModel { model_id: value.clone() });
+                                    let req = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "method": "session/set_model",
+                                        "params": {
+                                            "sessionId": session_id,
+                                            "modelId": value
+                                        }
+                                    });
+                                    let _ = send_json(&mut writer, &req).await;
+                                } else {
+                                    pending.insert(id, PendingKind::SetConfigOption);
+                                    let req = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "method": "session/set_config_option",
+                                        "params": {
+                                            "sessionId": session_id,
+                                            "configId": config_id,
+                                            "value": value
+                                        }
+                                    });
+                                    let _ = send_json(&mut writer, &req).await;
+                                }
                             }
                             AcpCommand::SetMode { session_id, mode_id } => {
                                 let id = next_id;
@@ -283,7 +305,14 @@ impl AcpClient {
                                 let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
                                     continue;
                                 };
-                                handle_incoming(&msg, &mut pending, &mut writer, &event_tx).await;
+                                handle_incoming(
+                                    &msg,
+                                    &mut pending,
+                                    &mut legacy_model_option,
+                                    &mut writer,
+                                    &event_tx,
+                                )
+                                .await;
                             }
                             Ok(None) => {
                                 let tail = stderr_buf.lock().await.join(" | ");
@@ -365,6 +394,7 @@ async fn send_json(writer: &mut tokio::process::ChildStdin, value: &Value) -> Re
 async fn handle_incoming(
     msg: &Value,
     pending: &mut HashMap<u64, PendingKind>,
+    legacy_model_option: &mut Option<ConfigOption>,
     writer: &mut tokio::process::ChildStdin,
     event_tx: &mpsc::UnboundedSender<AcpEvent>,
 ) {
@@ -426,10 +456,10 @@ async fn handle_incoming(
                 }
                 PendingKind::NewSession => {
                     let sid = result["sessionId"].as_str().unwrap_or("").to_string();
-                    emit_session_ready(sid, result, false, event_tx);
+                    *legacy_model_option = emit_session_ready(sid, result, false, event_tx);
                 }
                 PendingKind::LoadSession { session_id } => {
-                    emit_session_ready(session_id, result, true, event_tx);
+                    *legacy_model_option = emit_session_ready(session_id, result, true, event_tx);
                 }
                 PendingKind::ListSessions => {
                     let sessions = result["sessions"]
@@ -488,6 +518,12 @@ async fn handle_incoming(
                     let opts = parse_config_options(&result["configOptions"]);
                     let _ = event_tx.send(AcpEvent::ConfigUpdated(opts));
                 }
+                PendingKind::SetLegacyModel { model_id } => {
+                    if let Some(opt) = legacy_model_option.as_mut() {
+                        opt.current_value = model_id;
+                        let _ = event_tx.send(AcpEvent::ConfigUpdated(vec![opt.clone()]));
+                    }
+                }
                 PendingKind::SetMode => {}
             }
         }
@@ -500,8 +536,8 @@ fn emit_session_ready(
     result: &Value,
     is_load: bool,
     event_tx: &mpsc::UnboundedSender<AcpEvent>,
-) {
-    let config_options = parse_config_options(&result["configOptions"]);
+) -> Option<ConfigOption> {
+    let mut config_options = parse_config_options(&result["configOptions"]);
     let modes = result["modes"]["availableModes"]
         .as_array()
         .map(|arr| {
@@ -525,16 +561,51 @@ fn emit_session_ready(
                 .find(|c| c.id == "mode" || c.category == "mode")
                 .map(|c| c.current_value.clone())
         });
-    let current_model_name = result["models"]["currentModelId"]
+    let current_model_id = result["models"]["currentModelId"]
         .as_str()
-        .and_then(|cid| {
-            result["models"]["availableModels"]
-                .as_array()?
-                .iter()
-                .find(|m| m["modelId"].as_str() == Some(cid))
+        .unwrap_or("")
+        .to_string();
+    let current_model_name = result["models"]["availableModels"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .find(|m| m["modelId"].as_str() == Some(current_model_id.as_str()))
                 .and_then(|m| m["name"].as_str())
                 .map(String::from)
         });
+    // 若后端仅通过 `models.availableModels` 返回模型列表而未放入 `configOptions`，自动合成模型配置项
+    let mut legacy_model_opt = None;
+    let has_model_opt = config_options
+        .iter()
+        .any(|c| c.id == "model" || c.category == "model");
+    if !has_model_opt
+        && let Some(arr) = result["models"]["availableModels"].as_array()
+    {
+        let choices: Vec<ConfigChoice> = arr
+            .iter()
+            .filter_map(|m| {
+                let value = m["modelId"].as_str().or_else(|| m["id"].as_str())?.to_string();
+                let name = m["name"].as_str().unwrap_or(&value).to_string();
+                let description = m["description"].as_str().unwrap_or("").to_string();
+                Some(ConfigChoice {
+                    value,
+                    name,
+                    description,
+                })
+            })
+            .collect();
+        if !choices.is_empty() {
+            let opt = ConfigOption {
+                id: "model".into(),
+                name: "Model".into(),
+                category: "model".into(),
+                current_value: current_model_id,
+                options: choices,
+            };
+            config_options.push(opt.clone());
+            legacy_model_opt = Some(opt);
+        }
+    }
     let tier = result["_meta"]["antigravity"]["tier"]["name"]
         .as_str()
         .map(String::from);
@@ -548,6 +619,7 @@ fn emit_session_ready(
         tier,
         is_load,
     });
+    legacy_model_opt
 }
 
 async fn handle_server_request(
@@ -562,13 +634,28 @@ async fn handle_server_request(
             let session_id = params["sessionId"].as_str().unwrap_or("").to_string();
             let tc = &params["toolCall"];
             let tool_call_id = tc["toolCallId"].as_str().unwrap_or("").to_string();
-            let title = tc["title"]
-                .as_str()
-                .or_else(|| tc["name"].as_str())
-                .unwrap_or("工具权限确认")
-                .to_string();
-            let kind = tc["kind"].as_str().unwrap_or("other").to_string();
-            let raw_input = tc.get("rawInput").cloned();
+            let raw_input = tc.get("rawInput").or_else(|| tc.get("args")).cloned();
+            let locations = extract_locations(tc);
+            let raw_name = extract_raw_tool_name(tc);
+            let is_mcp_meta = tc
+                .pointer("/_meta/is_mcp_tool_call")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let norm = normalize_tool_call(
+                raw_name.as_deref(),
+                tc["kind"].as_str(),
+                tc["title"].as_str(),
+                raw_input.as_ref(),
+                &locations,
+                &[],
+                is_mcp_meta,
+            );
+            let title = if norm.title.trim().is_empty() || norm.title == "tool" {
+                "工具权限确认".to_string()
+            } else {
+                norm.title
+            };
+            let kind = norm.kind;
             let options = params["options"]
                 .as_array()
                 .map(|arr| {

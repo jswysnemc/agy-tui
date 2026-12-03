@@ -3,9 +3,9 @@
 use serde_json::Value;
 
 use super::tool_images::{extract_content_images, extract_tool_images};
+use super::tool_norm::{extract_locations, extract_raw_tool_name, normalize_tool_call};
 use super::types::{
-    ConfigChoice, ConfigOption, ElicitationField, ElicitationFieldKind, ElicitationOption,
-    ElicitationRequest, PlanItem, SessionUpdate, SlashCommandInfo, ToolDiff,
+    ConfigChoice, ConfigOption, PlanItem, SessionUpdate, SlashCommandInfo, ToolDiff,
 };
 
 pub(super) fn parse_config_options(val: &Value) -> Vec<ConfigOption> {
@@ -58,33 +58,120 @@ pub(super) fn parse_session_update(u: &Value) -> Option<SessionUpdate> {
         }
         "agent_message_chunk" => Some(SessionUpdate::AgentMessageChunk(extract_text(&u["content"]))),
         "agent_thought_chunk" => Some(SessionUpdate::AgentThoughtChunk(extract_text(&u["content"]))),
-        "tool_call" => Some(SessionUpdate::ToolCall {
-            call_id: u["toolCallId"].as_str().unwrap_or("").to_string(),
-            name: u["name"].as_str().unwrap_or("tool").to_string(),
-            title: clean_tool_title(
-                u["title"]
-                    .as_str()
-                    .or_else(|| u["name"].as_str())
-                    .unwrap_or("tool"),
-            ),
-            kind: u["kind"].as_str().unwrap_or("other").to_string(),
-            status: u["status"].as_str().unwrap_or("in_progress").to_string(),
-            raw_input: u.get("rawInput").or_else(|| u.get("args")).cloned(),
-            output: extract_tool_output(u),
-            diffs: extract_tool_diffs(u),
-            images: extract_tool_images(u),
-        }),
-        "tool_call_update" => Some(SessionUpdate::ToolCallUpdate {
-            call_id: u["toolCallId"].as_str().unwrap_or("").to_string(),
-            name: u["name"].as_str().map(String::from),
-            title: u["title"].as_str().map(clean_tool_title),
-            kind: u["kind"].as_str().map(String::from),
-            status: u["status"].as_str().map(String::from),
-            raw_input: u.get("rawInput").or_else(|| u.get("args")).cloned(),
-            output: extract_tool_output(u),
-            diffs: extract_tool_diffs(u),
-            images: extract_tool_images(u),
-        }),
+        "tool_call" => {
+            let raw_input = u.get("rawInput").or_else(|| u.get("args")).cloned();
+            let locations = extract_locations(u);
+            let diffs = extract_tool_diffs(u, &locations);
+            let raw_name = extract_raw_tool_name(u);
+            let is_mcp_meta = u
+                .pointer("/_meta/is_mcp_tool_call")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let norm = normalize_tool_call(
+                raw_name.as_deref(),
+                u["kind"].as_str(),
+                u["title"].as_str(),
+                raw_input.as_ref(),
+                &locations,
+                &diffs,
+                is_mcp_meta,
+            );
+            Some(SessionUpdate::ToolCall {
+                call_id: u["toolCallId"].as_str().unwrap_or("").to_string(),
+                name: norm.name,
+                title: norm.title,
+                kind: norm.kind,
+                status: u["status"].as_str().unwrap_or("in_progress").to_string(),
+                raw_input,
+                output: extract_tool_output(u),
+                diffs,
+                images: extract_tool_images(u),
+            })
+        }
+        "tool_call_update" => {
+            let call_id = u["toolCallId"].as_str().unwrap_or("").to_string();
+            let raw_input = u.get("rawInput").or_else(|| u.get("args")).cloned();
+            let locations = extract_locations(u);
+            let diffs = extract_tool_diffs(u, &locations);
+            let raw_name = extract_raw_tool_name(u);
+            let is_mcp_meta = u
+                .pointer("/_meta/is_mcp_tool_call")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let status = u["status"].as_str().map(String::from);
+            let output = extract_tool_output(u);
+            let images = extract_tool_images(u);
+
+            // 1. 识别 Codex / Claude 独立的流式终端或 MCP 输出增量帧
+            if let Some(delta) = extract_meta_output_delta(u)
+                && status.is_none()
+                && output.is_none()
+                && diffs.is_empty()
+                && images.is_empty()
+                && raw_input.is_none()
+                && u["title"].as_str().is_none()
+                && u["kind"].as_str().is_none()
+            {
+                return Some(SessionUpdate::ToolCallOutputDelta {
+                    call_id,
+                    chunk: delta,
+                });
+            }
+
+            let has_identity = raw_name.is_some()
+                || u["kind"].as_str().is_some()
+                || u["title"].as_str().is_some()
+                || !locations.is_empty()
+                || !diffs.is_empty()
+                || is_mcp_meta;
+            let (name, title, kind) = if has_identity {
+                let norm = normalize_tool_call(
+                    raw_name.as_deref(),
+                    u["kind"].as_str(),
+                    u["title"].as_str(),
+                    raw_input.as_ref(),
+                    &locations,
+                    &diffs,
+                    is_mcp_meta,
+                );
+                (
+                    (raw_name.is_some() || is_mcp_meta).then_some(norm.name),
+                    (u["title"].as_str().is_some() || !locations.is_empty() || !diffs.is_empty())
+                        .then_some(norm.title),
+                    (u["kind"].as_str().is_some()
+                        || raw_name.is_some()
+                        || is_mcp_meta
+                        || !diffs.is_empty())
+                    .then_some(norm.kind),
+                )
+            } else {
+                (None, None, None)
+            };
+            Some(SessionUpdate::ToolCallUpdate {
+                call_id,
+                name,
+                title,
+                kind,
+                status,
+                raw_input,
+                output: output.or_else(|| extract_meta_output_delta(u)),
+                diffs,
+                images,
+            })
+        }
+        "terminal_output_chunk" => {
+            let call_id = u["toolCallId"].as_str().unwrap_or("").to_string();
+            let chunk = u["data"]
+                .as_str()
+                .or_else(|| u["text"].as_str())
+                .unwrap_or("")
+                .to_string();
+            if call_id.is_empty() || chunk.is_empty() {
+                None
+            } else {
+                Some(SessionUpdate::ToolCallOutputDelta { call_id, chunk })
+            }
+        }
         "plan" => {
             let entries = u["entries"]
                 .as_array()
@@ -197,22 +284,9 @@ fn extract_text(content: &Value) -> String {
     String::new()
 }
 
-fn clean_tool_title(raw: &str) -> String {
-    for prefix in ["File ", "Read ", "Reading "] {
-        if let Some(rest) = raw.strip_prefix(prefix) {
-            if rest.starts_with('/') && rest.len() >= 3 && rest.as_bytes()[2] == b':' {
-                return decode_acp_cwd(rest);
-            }
-            if prefix == "File " {
-                return rest.to_string();
-            }
-        }
-    }
-    raw.to_string()
-}
-
-fn extract_tool_diffs(u: &Value) -> Vec<ToolDiff> {
+fn extract_tool_diffs(u: &Value, locations: &[String]) -> Vec<ToolDiff> {
     let mut out = Vec::new();
+    // 1. 优先提取标准 ACP `content` 中的 `diff` 块
     if let Some(arr) = u["content"].as_array() {
         for item in arr {
             if item["type"].as_str() == Some("diff") {
@@ -238,40 +312,101 @@ fn extract_tool_diffs(u: &Value) -> Vec<ToolDiff> {
             }
         }
     }
-    // 如果 content 中尚未提供 diff（如编辑进行中或某些后端仅在 rawInput 给出 Target/Replacement），用 rawInput 兜底
-    if out.is_empty() {
-        let input = u.get("rawInput").or_else(|| u.get("args"));
-        if let Some(inp) = input {
-            let path = inp["Path"]
-                .as_str()
-                .or_else(|| inp["path"].as_str())
-                .map(decode_acp_cwd)
-                .unwrap_or_default();
-            if let (Some(old), Some(new)) = (
-                inp["Target"].as_str().or_else(|| inp["old_str"].as_str()),
-                inp["Replacement"]
+    // 2. 若 content 中尚未提供 diff（如编辑进行中或 Claude/agy 仅在 rawInput 给出参数），从 rawInput 兜底构造
+    if out.is_empty()
+        && let Some(inp) = u.get("rawInput").or_else(|| u.get("args"))
+    {
+        let path = inp["Path"]
+            .as_str()
+            .or_else(|| inp["path"].as_str())
+            .or_else(|| inp["file_path"].as_str())
+            .or_else(|| inp["filePath"].as_str())
+            .or_else(|| inp["target_file"].as_str())
+            .or_else(|| inp["notebook_path"].as_str())
+            .map(decode_acp_cwd)
+            .or_else(|| locations.first().cloned())
+            .unwrap_or_default();
+
+        // 2a. 兼容 Claude `MultiEdit` 的 `edits` 数组
+        if let Some(edits) = inp["edits"].as_array() {
+            for edit in edits {
+                let old = edit["old_string"]
                     .as_str()
-                    .or_else(|| inp["new_str"].as_str()),
-            ) {
-                out.push(ToolDiff {
-                    path,
-                    old_text: old.to_string(),
-                    new_text: new.to_string(),
-                });
-            } else if u["kind"].as_str() == Some("edit")
-                && let Some(content) = inp["Content"].as_str().or_else(|| inp["content"].as_str()) {
+                    .or_else(|| edit["old_str"].as_str())
+                    .or_else(|| edit["Target"].as_str());
+                let new = edit["new_string"]
+                    .as_str()
+                    .or_else(|| edit["new_str"].as_str())
+                    .or_else(|| edit["Replacement"].as_str());
+                if let (Some(o), Some(n)) = (old, new) {
                     out.push(ToolDiff {
-                        path,
-                        old_text: String::new(),
-                        new_text: content.to_string(),
+                        path: path.clone(),
+                        old_text: o.to_string(),
+                        new_text: n.to_string(),
                     });
                 }
+            }
+        }
+        // 2b. 兼容单次替换（agy `Target`/`Replacement`、Claude `old_string`/`new_string`、`old_str`/`new_str`）
+        if out.is_empty()
+            && let (Some(old), Some(new)) = (
+                inp["Target"]
+                    .as_str()
+                    .or_else(|| inp["old_string"].as_str())
+                    .or_else(|| inp["old_str"].as_str()),
+                inp["Replacement"]
+                    .as_str()
+                    .or_else(|| inp["new_string"].as_str())
+                    .or_else(|| inp["new_str"].as_str()),
+            )
+        {
+            out.push(ToolDiff {
+                path,
+                old_text: old.to_string(),
+                new_text: new.to_string(),
+            });
+        } else if out.is_empty()
+            && (u["kind"].as_str() == Some("edit")
+                || inp.get("file_path").is_some()
+                || inp.get("Path").is_some())
+            && let Some(content) = inp["Content"].as_str().or_else(|| inp["content"].as_str())
+        {
+            out.push(ToolDiff {
+                path,
+                old_text: String::new(),
+                new_text: content.to_string(),
+            });
         }
     }
     out
 }
 
+/// 从 ACP `_meta` 中提取 Codex / Claude 的流式终端或 MCP 增量输出。
+fn extract_meta_output_delta(u: &Value) -> Option<String> {
+    let meta = u.get("_meta")?;
+    for path in [
+        "/terminal_output_delta/data",
+        "/terminal_output_delta/text",
+        "/terminal_output_delta",
+        "/terminal_output/data",
+        "/terminal_output/output",
+        "/terminal_output/text",
+        "/terminal_output",
+        "/mcp_output_delta/text",
+        "/mcp_output_delta/data",
+        "/mcp_output_delta",
+    ] {
+        if let Some(s) = meta.pointer(path).and_then(Value::as_str)
+            && !s.is_empty()
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
 fn extract_tool_output(u: &Value) -> Option<String> {
+    // 1. 优先提取标准 ACP `content` 中的文本内容块
     if let Some(arr) = u["content"].as_array() {
         let mut parts = Vec::new();
         for item in arr {
@@ -289,25 +424,63 @@ fn extract_tool_output(u: &Value) -> Option<String> {
             return Some(parts.join("\n"));
         }
     }
-    if let Some(raw) = u.get("rawOutput") {
-        if let Some(s) = raw.as_str() {
-            return Some(s.to_string());
-        }
-        if let Some(s) = raw["output"]
-            .as_str()
-            .or_else(|| raw["content"].as_str())
-            .or_else(|| raw["text"].as_str())
-        {
-            return Some(s.to_string());
-        }
-        if raw.as_object().is_some_and(|m| m.is_empty()) {
-            return None;
-        }
-        if !raw.is_null() {
-            return Some(serde_json::to_string_pretty(raw).unwrap_or_default());
-        }
+    // 2. 提取 `rawOutput`（兼容纯字符串、Claude 内容块数组与 Codex MCP `{ result, error }` 结构）
+    if let Some(raw) = u.get("rawOutput")
+        && let Some(extracted) = extract_raw_output_value(raw)
+    {
+        return Some(extracted);
     }
     None
+}
+
+fn extract_raw_output_value(raw: &Value) -> Option<String> {
+    if let Some(s) = raw.as_str() {
+        return (!s.is_empty()).then(|| s.to_string());
+    }
+    if let Some(arr) = raw.as_array() {
+        let text_parts: Vec<&str> = arr
+            .iter()
+            .filter_map(|item| {
+                item.as_str()
+                    .or_else(|| item["text"].as_str())
+                    .or_else(|| item["content"]["text"].as_str())
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !text_parts.is_empty() {
+            return Some(text_parts.join("\n"));
+        }
+    }
+    if let Some(s) = raw["output"]
+        .as_str()
+        .or_else(|| raw["aggregatedOutput"].as_str())
+        .or_else(|| raw["content"].as_str())
+        .or_else(|| raw["text"].as_str())
+    {
+        return (!s.is_empty()).then(|| s.to_string());
+    }
+    // 兼容 Codex MCP 输出 `{ result: ..., error: { message: ... } }`
+    if let Some(err_msg) = raw.pointer("/error/message").and_then(Value::as_str)
+        && !err_msg.trim().is_empty()
+    {
+        return Some(format!("error: {err_msg}"));
+    }
+    if let Some(res) = raw.get("result")
+        && !res.is_null()
+        && let Some(text) = extract_raw_output_value(res)
+    {
+        return Some(text);
+    }
+    if let Some(content) = raw.get("content")
+        && content.is_array()
+        && let Some(text) = extract_raw_output_value(content)
+    {
+        return Some(text);
+    }
+    if raw.as_object().is_some_and(|m| m.is_empty()) || raw.is_null() {
+        return None;
+    }
+    Some(serde_json::to_string_pretty(raw).unwrap_or_default())
 }
 
 pub(super) fn extract_timestamp_field(s: &Value) -> String {
@@ -377,242 +550,6 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }
 
-/// 解析服务端发起的 `elicitation/create` 请求及 JSON Schema 字段定义。
-///
-/// 参数:
-/// - `req_id`: JSON-RPC 请求 ID
-/// - `params`: `elicitation/create` 参数对象
-///
-/// 返回:
-/// - 规范化后的 `ElicitationRequest`
-pub(super) fn parse_elicitation_request(req_id: &Value, params: &Value) -> ElicitationRequest {
-    let session_id = params["sessionId"]
-        .as_str()
-        .or_else(|| params["session_id"].as_str())
-        .unwrap_or("")
-        .to_string();
-    let elicitation_id = params["elicitationId"]
-        .as_str()
-        .or_else(|| params["elicitation_id"].as_str())
-        .unwrap_or("")
-        .to_string();
-    let url = params["url"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    let mode = params["mode"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(if url.is_some() && params.get("requestedSchema").is_none() {
-            "url"
-        } else {
-            "form"
-        })
-        .to_string();
-    let message = params["message"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("代理需要您的回复以继续")
-        .to_string();
-
-    let fields = parse_elicitation_fields(&params["requestedSchema"]);
-    ElicitationRequest {
-        rpc_id: req_id.clone(),
-        session_id,
-        elicitation_id,
-        mode,
-        message,
-        url,
-        fields,
-    }
-}
-
-/// 将 `requestedSchema.properties` 转为有序字段列表，并自动合并 `agy` 伴随生成的 `q{i}_other` 字段。
-fn parse_elicitation_fields(schema: &Value) -> Vec<ElicitationField> {
-    let Some(props) = schema["properties"].as_object() else {
-        return Vec::new();
-    };
-    let required_set: std::collections::HashSet<&str> = schema["required"]
-        .as_array()
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-
-    let mut keys: Vec<&String> = props.keys().collect();
-    keys.sort_by(|a, b| question_key_order(a).cmp(&question_key_order(b)));
-
-    let mut fields: Vec<ElicitationField> = Vec::new();
-    let mut consumed_other: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-    for key in &keys {
-        if consumed_other.contains(key.as_str()) {
-            continue;
-        }
-        let Some(prop) = props.get(key.as_str()) else {
-            continue;
-        };
-        let required = required_set.contains(key.as_str());
-        let mut field = parse_single_elicitation_field(key, prop, required);
-
-        // 1. 若存在伴随自由输入字段 `<key>_other`（如 `q0` + `q0_other`），合入当前选项字段
-        if matches!(
-            field.kind,
-            ElicitationFieldKind::SingleSelect(_) | ElicitationFieldKind::MultiSelect { .. }
-        ) {
-            let other_name = format!("{key}_other");
-            if let Some(other_prop) = props.get(&other_name)
-                && other_prop["type"].as_str() == Some("string")
-            {
-                field.other_title = other_prop["title"]
-                    .as_str()
-                    .or_else(|| other_prop["description"].as_str())
-                    .unwrap_or("自定义输入")
-                    .to_string();
-                field.other_key = Some(other_name.clone());
-                consumed_other.insert(other_name);
-            }
-        }
-        fields.push(field);
-    }
-    fields
-}
-
-fn question_key_order(key: &str) -> (u8, usize, u8, &str) {
-    if let Some(rest) = key.strip_prefix('q') {
-        if let Some(num_str) = rest.strip_suffix("_other")
-            && let Ok(n) = num_str.parse::<usize>()
-        {
-            return (0, n, 1, key);
-        }
-        if let Ok(n) = rest.parse::<usize>() {
-            return (0, n, 0, key);
-        }
-    }
-    (1, 0, 0, key)
-}
-
-fn parse_single_elicitation_field(key: &str, prop: &Value, required: bool) -> ElicitationField {
-    let title = prop["title"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(key)
-        .to_string();
-    let description = prop["description"]
-        .as_str()
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
-    let kind_str = prop["type"].as_str().unwrap_or("string");
-
-    let kind = match kind_str {
-        "boolean" => ElicitationFieldKind::Boolean {
-            default: prop["default"].as_bool().unwrap_or(true),
-        },
-        "integer" | "number" => ElicitationFieldKind::Number {
-            integer: kind_str == "integer",
-            default: prop
-                .get("default")
-                .and_then(|v| {
-                    v.as_i64()
-                        .map(|n| n.to_string())
-                        .or_else(|| v.as_f64().map(|n| n.to_string()))
-                        .or_else(|| v.as_str().map(String::from))
-                })
-                .unwrap_or_default(),
-        },
-        "array" => {
-            let items = &prop["items"];
-            let options = extract_schema_options(items);
-            let min_items = prop["minItems"].as_u64().map(|v| v as usize);
-            let max_items = prop["maxItems"].as_u64().map(|v| v as usize);
-            ElicitationFieldKind::MultiSelect {
-                options,
-                min_items,
-                max_items,
-            }
-        }
-        _ => {
-            let options = extract_schema_options(prop);
-            if options.is_empty() {
-                ElicitationFieldKind::Text {
-                    default: prop["default"].as_str().unwrap_or("").to_string(),
-                }
-            } else {
-                ElicitationFieldKind::SingleSelect(options)
-            }
-        }
-    };
-
-    ElicitationField {
-        key: key.to_string(),
-        title,
-        description,
-        required,
-        kind,
-        other_key: None,
-        other_title: String::new(),
-    }
-}
-
-/// 从 JSON Schema 属性或 `items` 中提取单选/多选候选项（兼容 `oneOf`、`anyOf` 及 `enum`+`enumNames`）。
-fn extract_schema_options(node: &Value) -> Vec<ElicitationOption> {
-    if let Some(arr) = node["oneOf"].as_array().or_else(|| node["anyOf"].as_array()) {
-        let mut out = Vec::new();
-        for item in arr {
-            let Some(val) = item["const"].as_str() else {
-                continue;
-            };
-            let label = item["title"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(val)
-                .to_string();
-            let description = item["description"]
-                .as_str()
-                .map(str::trim)
-                .unwrap_or("")
-                .to_string();
-            out.push(ElicitationOption {
-                value: val.to_string(),
-                label,
-                description,
-            });
-        }
-        if !out.is_empty() {
-            return out;
-        }
-    }
-
-    if let Some(arr) = node["enum"].as_array() {
-        let names = node["enumNames"].as_array();
-        return arr
-            .iter()
-            .enumerate()
-            .filter_map(|(i, v)| {
-                let val = v.as_str()?.to_string();
-                let label = names
-                    .and_then(|ns| ns.get(i))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&val)
-                    .to_string();
-                Some(ElicitationOption {
-                    value: val,
-                    label,
-                    description: String::new(),
-                })
-            })
-            .collect();
-    }
-
-    Vec::new()
-}
-
 fn hex_val(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -626,7 +563,7 @@ fn hex_val(b: u8) -> Option<u8> {
 mod tests {
     use serde_json::json;
 
-    use super::{ElicitationFieldKind, decode_acp_cwd, parse_elicitation_request};
+    use super::{SessionUpdate, decode_acp_cwd, parse_session_update};
 
     #[test]
     fn decodes_percent_encoded_windows_acp_cwd() {
@@ -639,54 +576,79 @@ mod tests {
     }
 
     #[test]
-    fn parses_agy_question_elicitation_schema_with_other_and_numerical_order() {
-        let params = json!({
-            "mode": "form",
-            "message": "The agent has 2 questions.",
-            "requestedSchema": {
-                "type": "object",
-                "properties": {
-                    "q10": {
-                        "type": "array",
-                        "title": "Select targets",
-                        "items": {
-                            "anyOf": [
-                                { "const": "linux", "title": "Linux" },
-                                { "const": "macos", "title": "macOS" }
-                            ]
-                        }
-                    },
-                    "q0": {
-                        "type": "string",
-                        "title": "Which mode?",
-                        "oneOf": [
-                            { "const": "fast", "title": "Fast mode" },
-                            { "const": "Other", "title": "Other" }
-                        ]
-                    },
-                    "q0_other": {
-                        "type": "string",
-                        "title": "Optional free-form answer to: Which mode?"
-                    }
-                },
-                "required": ["q0"]
+    fn parses_claude_and_codex_tool_calls_diffs_outputs_and_deltas() {
+        // 1. Claude Edit 未返回 content diff 时从 old_string / new_string 与 file_path 还原 Diff
+        let claude_edit = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "toolu_edit_1",
+            "title": "Edit /repo/src/app.rs",
+            "kind": "edit",
+            "status": "pending",
+            "rawInput": {
+                "file_path": "/repo/src/app.rs",
+                "old_string": "let a = 1;",
+                "new_string": "let a = 2;"
+            },
+            "_meta": { "claudeCode": { "toolName": "mcp__acp__Edit" } }
+        });
+        match parse_session_update(&claude_edit) {
+            Some(SessionUpdate::ToolCall {
+                name,
+                title,
+                kind,
+                diffs,
+                ..
+            }) => {
+                assert_eq!(name, "edit_file");
+                assert_eq!(kind, "edit");
+                assert_eq!(title, "/repo/src/app.rs");
+                assert_eq!(diffs.len(), 1);
+                assert_eq!(diffs[0].old_text, "let a = 1;");
+                assert_eq!(diffs[0].new_text, "let a = 2;");
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+
+        // 2. Claude rawOutput 为内容块数组时提取纯文本，不泄露原始 JSON
+        let claude_result = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "toolu_edit_1",
+            "status": "completed",
+            "rawOutput": [
+                { "type": "text", "text": "File updated successfully." }
+            ]
+        });
+        match parse_session_update(&claude_result) {
+            Some(SessionUpdate::ToolCallUpdate {
+                name,
+                title,
+                kind,
+                output,
+                ..
+            }) => {
+                assert!(name.is_none());
+                assert!(title.is_none());
+                assert!(kind.is_none());
+                assert_eq!(output.as_deref(), Some("File updated successfully."));
+            }
+            other => panic!("expected ToolCallUpdate, got {other:?}"),
+        }
+
+        // 3. Codex 独立 `_meta.terminal_output_delta` 帧解析为增量输出
+        let codex_delta = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_cmd_1",
+            "_meta": {
+                "terminal_output_delta": { "data": "running 12 tests\n" }
             }
         });
-        let req = parse_elicitation_request(&json!(7), &params);
-        assert_eq!(req.mode, "form");
-        assert_eq!(req.fields.len(), 2);
-        assert_eq!(req.fields[0].key, "q0");
-        assert!(req.fields[0].required);
-        assert_eq!(req.fields[0].other_key.as_deref(), Some("q0_other"));
-        assert!(matches!(
-            req.fields[0].kind,
-            ElicitationFieldKind::SingleSelect(ref opts) if opts.len() == 2
-        ));
-        assert_eq!(req.fields[1].key, "q10");
-        assert!(matches!(
-            req.fields[1].kind,
-            ElicitationFieldKind::MultiSelect { ref options, .. } if options.len() == 2
-        ));
+        match parse_session_update(&codex_delta) {
+            Some(SessionUpdate::ToolCallOutputDelta { call_id, chunk }) => {
+                assert_eq!(call_id, "call_cmd_1");
+                assert_eq!(chunk, "running 12 tests\n");
+            }
+            other => panic!("expected ToolCallOutputDelta, got {other:?}"),
+        }
     }
 }
 

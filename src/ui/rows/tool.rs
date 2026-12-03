@@ -81,7 +81,14 @@ pub(super) fn build_tool(
                 }
             });
         format!("{kind_label} · {display_name}")
-    } else if clean_title.eq_ignore_ascii_case(name) || clean_title.is_empty() {
+    } else if clean_title.is_empty()
+        || clean_title.eq_ignore_ascii_case(kind_label)
+        || (clean_title.eq_ignore_ascii_case(name)
+            && (kind_label.eq_ignore_ascii_case(name)
+                || crate::acp::tool_norm::is_placeholder_name(name)))
+    {
+        kind_label.to_string()
+    } else if clean_title.eq_ignore_ascii_case(name) {
         format!("{kind_label} · {name}")
     } else {
         format!("{kind_label} · {clean_title}")
@@ -440,6 +447,8 @@ pub(super) fn build_tool(
         && let Some(path) = input["Path"]
             .as_str()
             .or_else(|| input["path"].as_str())
+            .or_else(|| input["file_path"].as_str())
+            .or_else(|| input["filePath"].as_str())
     {
         let section = FoldSection::ToolPath;
         push_detail_lines(
