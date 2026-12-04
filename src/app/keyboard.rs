@@ -89,6 +89,18 @@ impl App {
             self.paste_from_clipboard(false);
             return;
         }
+        // Alt+1..9 一键切入右侧边栏对应序号的 Worker（阻塞待审与报错已自动置顶）
+        if key.modifiers == KeyModifiers::ALT
+            && let KeyCode::Char(ch @ '1'..='9') = key.code
+        {
+            let idx = (ch as u8 - b'0') as usize;
+            if self.switch_to_worker_by_hotkey(idx) {
+                self.windows_paste.reset();
+                self.selection = None;
+                self.dragging = false;
+                return;
+            }
+        }
         match (key.code, key.modifiers) {
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
                 self.windows_paste.reset();

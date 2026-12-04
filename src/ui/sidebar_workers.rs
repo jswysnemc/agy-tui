@@ -1,5 +1,5 @@
-//! 【Worker 编排】【侧边栏独立分区渲染】在右侧边栏中将 Worker 会话与普通会话分离展示，
-//! 清晰呈现每个 Worker 的实时状态（待输入 / 运行中 / 已完成 / 空闲 / 已关闭）以及所绑定的 ACP 协议与模型。
+//! 【Worker 编排】【侧边栏独立分区渲染】在右侧边栏中将 Worker 会话与普通会话分离展示：
+//! 顶部常驻总览锚点（跑/审/错/完）、待审与报错置顶高亮、1-9 快捷编号、单行心跳动作/耗时与快捷刹车提示。
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -15,7 +15,7 @@ use crate::ui::HoverTarget;
 /// 参数:
 /// - `lines`: 侧边栏待输出行缓冲区
 /// - `session_marks`: `(行索引, slot_key)` 点击热区集合（复用会话切换通道）
-/// - `workers`: 排序后的 Worker 快照列表
+/// - `workers`: 排序后的 Worker 快照列表（待审与报错已置顶）
 /// - `w`: 侧边栏内容区列宽
 /// - `spinner`: 当前帧的旋转指示符
 /// - `hover`: 当前鼠标悬停目标
@@ -33,15 +33,28 @@ pub(super) fn append_workers_section(
         return;
     }
 
+    // 1. 顶部常驻总览锚点（如 `Workers (4) · 2跑 · 1审 · 1错 · 1完`）
     lines.push(Line::default());
     let waiting_cnt = workers
         .iter()
-        .filter(|item| item.status == SessionLiveStatus::WaitingInput)
+        .filter(|item| !item.closed && item.status == SessionLiveStatus::WaitingInput)
+        .count();
+    let error_cnt = workers
+        .iter()
+        .filter(|item| item.has_error && item.status != SessionLiveStatus::WaitingInput)
         .count();
     let running_cnt = workers
         .iter()
-        .filter(|item| item.status == SessionLiveStatus::Running)
+        .filter(|item| !item.closed && item.status == SessionLiveStatus::Running)
         .count();
+    let done_cnt = workers
+        .iter()
+        .filter(|item| {
+            !item.has_error
+                && (item.closed || matches!(item.status, SessionLiveStatus::ActiveIdle { .. }))
+        })
+        .count();
+
     let mut header_spans = vec![Span::styled(
         format!("Workers ({})", workers.len()),
         theme::side_title(),
@@ -49,18 +62,29 @@ pub(super) fn append_workers_section(
     if waiting_cnt > 0 {
         header_spans.push(Span::styled(" · ", theme::faint()));
         header_spans.push(Span::styled(
-            format!("{waiting_cnt}待输入"),
+            format!("{waiting_cnt}审"),
             theme::warn().add_modifier(Modifier::BOLD),
+        ));
+    }
+    if error_cnt > 0 {
+        header_spans.push(Span::styled(" · ", theme::faint()));
+        header_spans.push(Span::styled(
+            format!("{error_cnt}错"),
+            theme::error().add_modifier(Modifier::BOLD),
         ));
     }
     if running_cnt > 0 {
         header_spans.push(Span::styled(" · ", theme::faint()));
-        header_spans.push(Span::styled(format!("{running_cnt}运行"), theme::accent()));
+        header_spans.push(Span::styled(format!("{running_cnt}跑"), theme::good()));
+    }
+    if done_cnt > 0 && (running_cnt > 0 || waiting_cnt > 0 || error_cnt > 0) {
+        header_spans.push(Span::styled(" · ", theme::faint()));
+        header_spans.push(Span::styled(format!("{done_cnt}完"), theme::dim()));
     }
     lines.push(Line::from(header_spans));
 
     let content_room = usize::from(w.saturating_sub(4));
-    for item in workers.iter().take(10) {
+    for (idx, item) in workers.iter().take(10).enumerate() {
         let is_cur = item.is_current;
         let is_hover =
             matches!(hover, HoverTarget::SidebarSession(sid) if sid == &item.slot_key);
@@ -73,14 +97,39 @@ pub(super) fn append_workers_section(
             Span::styled("❱ ", theme::accent_bold().patch(row_bg))
         } else if is_hover {
             Span::styled("› ", theme::accent().patch(row_bg))
+        } else if idx < 9 {
+            Span::styled(format!("{} ", idx + 1), theme::faint().patch(row_bg))
         } else {
             Span::styled("  ", row_bg)
         };
-        let (status_sym, status_sym_style, right_tag, right_style) = if item.closed {
+
+        let elapsed_tag = item.elapsed_secs.map(format_compact_elapsed);
+        let (status_sym, status_sym_style, right_tag, right_style) = if item.status
+            == SessionLiveStatus::WaitingInput
+            && !item.closed
+        {
+            (
+                "◈ ",
+                theme::warn().add_modifier(Modifier::BOLD).patch(row_bg),
+                "待审".to_string(),
+                theme::warn().add_modifier(Modifier::BOLD).patch(row_bg),
+            )
+        } else if item.has_error {
+            (
+                "✖ ",
+                theme::error().add_modifier(Modifier::BOLD).patch(row_bg),
+                if item.closed {
+                    "异常".to_string()
+                } else {
+                    "报错".to_string()
+                },
+                theme::error().add_modifier(Modifier::BOLD).patch(row_bg),
+            )
+        } else if item.closed {
             (
                 "○ ",
                 theme::faint().patch(row_bg),
-                "已关闭".to_string(),
+                elapsed_tag.unwrap_or_else(|| "已关".into()),
                 theme::faint().patch(row_bg),
             )
         } else {
@@ -88,7 +137,7 @@ pub(super) fn append_workers_section(
                 SessionLiveStatus::WaitingInput => (
                     "◈ ",
                     theme::warn().add_modifier(Modifier::BOLD).patch(row_bg),
-                    "待输入".to_string(),
+                    "待审".to_string(),
                     theme::warn().add_modifier(Modifier::BOLD).patch(row_bg),
                 ),
                 SessionLiveStatus::Running => (
@@ -98,24 +147,22 @@ pub(super) fn append_workers_section(
                         "◑" => "◑ ",
                         _ => "◒ ",
                     },
-                    if is_cur {
-                        theme::accent_bold().patch(row_bg)
-                    } else {
-                        theme::accent().patch(row_bg)
-                    },
-                    "运行中".to_string(),
-                    theme::accent().patch(row_bg),
+                    theme::good().add_modifier(Modifier::BOLD).patch(row_bg),
+                    elapsed_tag.unwrap_or_else(|| "运行".into()),
+                    theme::good().patch(row_bg),
                 ),
                 SessionLiveStatus::ActiveIdle { unread_done: true } => (
                     "● ",
                     theme::good().add_modifier(Modifier::BOLD).patch(row_bg),
-                    "已完成".to_string(),
+                    elapsed_tag
+                        .map(|t| format!("完 {t}"))
+                        .unwrap_or_else(|| "已完成".into()),
                     theme::good().patch(row_bg),
                 ),
                 SessionLiveStatus::ActiveIdle { unread_done: false } => (
                     "● ",
-                    theme::good().patch(row_bg),
-                    "空闲".to_string(),
+                    theme::dim().patch(row_bg),
+                    elapsed_tag.unwrap_or_else(|| "空闲".into()),
                     if is_hover {
                         theme::text().patch(row_bg)
                     } else {
@@ -125,7 +172,7 @@ pub(super) fn append_workers_section(
                 SessionLiveStatus::Inactive => (
                     "○ ",
                     theme::faint().patch(row_bg),
-                    "已关闭".to_string(),
+                    "已关".to_string(),
                     theme::faint().patch(row_bg),
                 ),
             }
@@ -133,11 +180,14 @@ pub(super) fn append_workers_section(
 
         let title_style = if is_hover || is_cur {
             theme::text().add_modifier(Modifier::BOLD).patch(row_bg)
+        } else if item.status == SessionLiveStatus::WaitingInput && !item.closed {
+            theme::warn().add_modifier(Modifier::BOLD).patch(row_bg)
+        } else if item.has_error {
+            theme::error().patch(row_bg)
         } else if item.closed {
             theme::faint().patch(row_bg)
         } else {
             match item.status {
-                SessionLiveStatus::WaitingInput => theme::warn().patch(row_bg),
                 SessionLiveStatus::Running
                 | SessionLiveStatus::ActiveIdle { unread_done: true } => {
                     theme::text().patch(row_bg)
@@ -145,11 +195,12 @@ pub(super) fn append_workers_section(
                 SessionLiveStatus::ActiveIdle { unread_done: false } => {
                     theme::dim().patch(row_bg)
                 }
+                SessionLiveStatus::WaitingInput => theme::warn().patch(row_bg),
                 SessionLiveStatus::Inactive => theme::faint().patch(row_bg),
             }
         };
 
-        // 1. 首行：状态图标 + Worker 名称 + 右侧状态徽标
+        // 2. 首行：编号/焦点 + 状态色标 + Worker 名称 + 右侧状态/耗时
         let right_w = right_tag.width();
         let name_room = content_room.saturating_sub(right_w + 1).max(4);
         let clipped_name = linebreak::clip(&item.name, name_room as u16);
@@ -171,12 +222,8 @@ pub(super) fn append_workers_section(
             hover_bg,
         ));
 
-        // 2. 次行：ACP 协议与模型短标签（同样支持点击切换）
-        let meta_text = if item.model_label.trim().is_empty() || item.model_label == "连接中…" {
-            item.acp_label.clone()
-        } else {
-            format!("{} · {}", item.acp_label, item.model_label)
-        };
+        // 3. 次行：单行心跳（优先展示当前动作；否则展示 ACP/模型/分组）与聚焦快捷刹车提示
+        let meta_text = build_worker_subline(item);
         let meta_style = if is_hover {
             theme::dim().patch(row_bg)
         } else {
@@ -193,6 +240,50 @@ pub(super) fn append_workers_section(
             is_hover,
             hover_bg,
         ));
+    }
+
+    // 4. 底部紧凑快捷键提示（仅在多 Worker 或存在运行中 Worker 时提示 Alt+1..9 秒切与 Esc 刹车）
+    if workers.len() > 1 || running_cnt > 0 || waiting_cnt > 0 {
+        let hint = if workers.iter().any(|item| item.is_current && item.status == SessionLiveStatus::Running) {
+            "  Alt+1..9 切入 · Esc 中断"
+        } else {
+            "  Alt+1..9 秒切聚焦"
+        };
+        lines.push(Line::styled(
+            linebreak::clip(hint, w),
+            theme::faint(),
+        ));
+    }
+}
+
+fn build_worker_subline(item: &SidebarWorkerItem) -> String {
+    if let Some(action) = item
+        .current_action
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !item.closed
+    {
+        return format!("{} · {}", item.acp_label, action);
+    }
+    let mut parts = vec![item.acp_label.clone()];
+    if let Some(r) = &item.role {
+        parts.push(r.clone());
+    }
+    if !item.model_label.trim().is_empty() && item.model_label != "连接中…" {
+        parts.push(item.model_label.clone());
+    }
+    if let Some(g) = &item.group {
+        parts.push(format!("#{g}"));
+    }
+    parts.join(" · ")
+}
+
+fn format_compact_elapsed(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m{}s", secs / 60, secs % 60)
     }
 }
 

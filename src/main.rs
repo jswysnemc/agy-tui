@@ -59,7 +59,7 @@ use crate::worker::{WorkerControlCall, cli::WorkerCliArgs, server::WorkerControl
 enum RootCommand {
     /// 微信接入管理与发文件子命令（login / send-file / send-text / status）
     Wechat(WechatCliArgs),
-    /// 供运行中的 Agent 调用的 Worker 并行会话编排子命令（spawn / send / list / status / cancel / close）
+    /// 供运行中的 Agent 调用的 Worker 并行会话编排子命令（spawn / send / wait / backends / merge / list / status / cancel / close）
     Worker(WorkerCliArgs),
 }
 

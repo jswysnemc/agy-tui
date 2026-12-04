@@ -76,6 +76,41 @@ pub fn clip_cache_dir() -> Option<PathBuf> {
         .or_else(|| Some(std::env::temp_dir().join(APP_DIR_NAME).join("clips")))
 }
 
+/// 返回 Worker 自定义角色模板配置文件路径（`worker-roles.json`）。
+///
+/// 返回:
+/// - Unix: `$XDG_CONFIG_HOME/agy-tui/worker-roles.json` 或 `~/.config/agy-tui/worker-roles.json`
+/// - Windows: `%APPDATA%\agy-tui\worker-roles.json`
+pub fn worker_roles_path() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("worker-roles.json"))
+}
+
+/// 返回 Worker 运行产物与协作树审计落盘根目录。
+///
+/// 返回:
+/// - Unix: `$XDG_CACHE_HOME/agy-tui/worker-runs` 或 `~/.cache/agy-tui/worker-runs`
+/// - Windows: `%LOCALAPPDATA%\agy-tui\worker-runs`（回退系统临时目录）
+pub fn worker_runs_dir() -> PathBuf {
+    cache_dir()
+        .map(|d| d.join("worker-runs"))
+        .unwrap_or_else(|| std::env::temp_dir().join(APP_DIR_NAME).join("worker-runs"))
+}
+
+/// 返回 Worker 隔离 Git Worktree 存放根目录。
+///
+/// 返回:
+/// - Unix: `$XDG_CACHE_HOME/agy-tui/worker-worktrees` 或 `~/.cache/agy-tui/worker-worktrees`
+/// - Windows: `%LOCALAPPDATA%\agy-tui\worker-worktrees`（回退系统临时目录）
+pub fn worker_worktrees_dir() -> PathBuf {
+    cache_dir()
+        .map(|d| d.join("worker-worktrees"))
+        .unwrap_or_else(|| {
+            std::env::temp_dir()
+                .join(APP_DIR_NAME)
+                .join("worker-worktrees")
+        })
+}
+
 /// 折叠用户主目录前缀为 `~`（仅匹配完整路径边界，避免误替换相似前缀）。
 ///
 /// 参数:

@@ -1,16 +1,60 @@
 //! 【Worker 编排】【多 ACP 后端池】维护按 `backend_id` 索引的独立 Worker ACP 客户端集合、
-//! 控制通道环境参数、`--wait` 阻塞等待通道与后端优雅回收。
+//! 控制通道环境参数、`--wait` / Fan-in 屏障等待通道、合批回调缓冲与后端优雅回收。
 
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Instant;
 
 use anyhow::Result;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::acp::{AcpClient, AcpCommand, AcpEvent};
+use crate::worker::artifacts::new_run_id;
 use crate::worker::{
     DEFAULT_MAX_DEPTH, DEFAULT_MAX_WORKERS, ENV_CALLER_SESSION, ENV_CTL_ADDR, ENV_CTL_TOKEN,
     ENV_WORKER_DEPTH, WorkerRpcResponse,
 };
+
+/// 挂起的 Fan-in 屏障等待者（来自 `agy-tui worker wait <targets...> [--group]`）。
+pub struct BarrierWaiter {
+    /// 目标 `worker_id` 列表（已规范化去重）
+    pub target_ids: Vec<String>,
+    /// 可选批次分组名（用于汇总标题展示）
+    pub group: Option<String>,
+    /// 可选屏障超时截止时间
+    pub deadline: Option<Instant>,
+    /// 完成后返回聚合结果的回复通道
+    pub reply: oneshot::Sender<WorkerRpcResponse>,
+}
+
+/// 异步合批回调分组键（按父会话 + 分组名隔离，未分组共享同一去抖桶）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CallbackBatchKey {
+    pub parent_session_id: String,
+    pub group: Option<String>,
+}
+
+/// 单条等待合批投递给父会话的 Worker 完成回执。
+#[derive(Debug, Clone)]
+pub struct PendingCallbackEntry {
+    pub worker_id: String,
+    pub turn: usize,
+    pub name: String,
+    pub acp_label: String,
+    pub model_label: String,
+    pub status_word: String,
+    pub duration_ms: Option<u64>,
+    pub changed_files: Vec<String>,
+    pub artifact_path: Option<String>,
+    pub body: String,
+}
+
+/// 正在蓄积合批推送的回调批次。
+#[derive(Debug, Clone)]
+pub struct PendingCallbackBatch {
+    pub entries: Vec<PendingCallbackEntry>,
+    pub flush_at: Instant,
+}
 
 /// 挂载在 `App` 上的多 ACP Worker 运行时管理器。
 pub struct WorkerManager {
@@ -30,6 +74,14 @@ pub struct WorkerManager {
     next_worker_seq: u64,
     /// 正在通过 `--wait` 阻塞等待对应 Worker 本轮结束的 CLI 请求回复通道
     pub wait_replies: HashMap<String, Vec<oneshot::Sender<WorkerRpcResponse>>>,
+    /// 正在通过 `worker wait` 阻塞等待多个 Worker 或分组的 Fan-in 屏障集合
+    pub barrier_waiters: Vec<BarrierWaiter>,
+    /// 待合批推送给父会话的异步回调缓冲
+    pub pending_batches: HashMap<CallbackBatchKey, PendingCallbackBatch>,
+    /// 本次运行期唯一的协作树审计 ID
+    pub run_id: String,
+    /// Artifact 与协作树时间线根目录
+    pub runs_root: PathBuf,
     pub max_workers: usize,
     pub max_depth: usize,
 }
@@ -46,6 +98,10 @@ impl Default for WorkerManager {
             next_backend_id: 1,
             next_worker_seq: 1,
             wait_replies: HashMap::new(),
+            barrier_waiters: Vec::new(),
+            pending_batches: HashMap::new(),
+            run_id: new_run_id(),
+            runs_root: crate::paths::worker_runs_dir(),
             max_workers: DEFAULT_MAX_WORKERS,
             max_depth: DEFAULT_MAX_DEPTH,
         }
@@ -173,6 +229,8 @@ impl WorkerManager {
     /// 优雅关闭全部存活的 Worker ACP 后端进程（TUI 退出时调用）。
     pub async fn shutdown_all(&mut self) {
         self.backend_to_slot.clear();
+        self.barrier_waiters.clear();
+        self.pending_batches.clear();
         let clients: Vec<AcpClient> = self.clients.drain().map(|(_, c)| c).collect();
         for client in clients {
             client.shutdown().await;
@@ -198,5 +256,21 @@ impl WorkerManager {
             }
         }
         delivered
+    }
+
+    /// 判断当前是否存在挂起的屏障等待或待冲刷合批回调（供主循环调度定时唤醒）。
+    ///
+    /// 返回:
+    /// - 有待处理批处理或屏障时返回 `true`
+    pub fn has_pending_orchestration(&self) -> bool {
+        !self.pending_batches.is_empty() || !self.barrier_waiters.is_empty()
+    }
+}
+
+impl Drop for WorkerManager {
+    fn drop(&mut self) {
+        // 兜底释放全部残留 Worker 客户端（AcpClient::drop 会发送 SIGTERM 到独立进程组）
+        self.backend_to_slot.clear();
+        self.clients.clear();
     }
 }

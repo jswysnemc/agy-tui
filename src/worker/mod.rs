@@ -1,14 +1,21 @@
 //! 【Worker 编排】【协议与预设模型】定义 `agy-tui worker` 子命令与 TUI 主进程本地控制通道之间
 //! 的 RPC 请求/响应结构、ACP 后端别名解析、环境变量约定与权限策略。
 
+pub mod artifacts;
+pub mod backends;
 pub mod cli;
+pub mod policy;
+pub mod roles;
 pub mod server;
+pub mod worktree;
 
 use std::path::Path;
 
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
+
+use self::backends::WorkerCapabilitiesSnapshot;
 
 /// TUI 注入给 ACP 子进程的本地控制服务地址环境变量（格式：`127.0.0.1:<port>`）。
 pub const ENV_CTL_ADDR: &str = "AGY_TUI_CTL";
@@ -31,6 +38,8 @@ pub enum WorkerPermissionPolicy {
     /// 交由用户在右侧栏点击 Worker 后手动审批（默认，最安全）
     #[default]
     Ask,
+    /// 自动放行只读检索类工具，写入文件或执行命令仍交由人工审批
+    Readonly,
     /// 自动选择首个允许项放行（适合受控/只读或沙盒内无人值守任务）
     Auto,
     /// 自动拒绝所有权限审批请求
@@ -45,6 +54,7 @@ impl WorkerPermissionPolicy {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Ask => "ask",
+            Self::Readonly => "readonly",
             Self::Auto => "auto",
             Self::Deny => "deny",
         }
@@ -194,7 +204,14 @@ pub fn parse_command_line(cmd: &str) -> (String, Vec<String>) {
     (program, parts)
 }
 
-fn binary_exists_in_path(name: &str) -> bool {
+/// 检查指定可执行程序名是否存在于当前进程 `PATH` 中。
+///
+/// 参数:
+/// - `name`: 可执行程序名（不含扩展名）
+///
+/// 返回:
+/// - 找到返回 `true`
+pub(crate) fn binary_exists_in_path(name: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
@@ -232,9 +249,21 @@ pub enum WorkerRpcRequest {
         #[serde(default)]
         name: Option<String>,
         #[serde(default)]
+        role: Option<String>,
+        #[serde(default)]
+        group: Option<String>,
+        #[serde(default)]
         prompt: Option<String>,
         #[serde(default)]
-        permission: WorkerPermissionPolicy,
+        permission: Option<WorkerPermissionPolicy>,
+        #[serde(default)]
+        readonly: bool,
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+        #[serde(default)]
+        worktree: bool,
         #[serde(default)]
         oneshot: bool,
         #[serde(default)]
@@ -248,7 +277,28 @@ pub enum WorkerRpcRequest {
         target: String,
         prompt: String,
         #[serde(default)]
+        timeout_secs: Option<u64>,
+        #[serde(default)]
         wait: bool,
+    },
+    /// Fan-in 屏障等待：阻塞直到指定 Worker 列表或分组全部完成（或超时）并汇总返回
+    Wait {
+        #[serde(default)]
+        targets: Vec<String>,
+        #[serde(default)]
+        group: Option<String>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+    },
+    /// 探测本机可用 ACP 后端、并发配额与已注册角色预设
+    Backends,
+    /// 将指定隔离 worktree Worker 的代码变更安全合并回源仓库
+    Merge {
+        target: String,
+        #[serde(default)]
+        squash: bool,
+        #[serde(default)]
+        keep: bool,
     },
     List,
     Status {
@@ -274,7 +324,7 @@ pub struct WorkerRpcEnvelope {
     pub request: WorkerRpcRequest,
 }
 
-/// Worker 简要状态快照（用于 `list` / `spawn` / `status` 返回）。
+/// Worker 结构化状态快照（用于 `list` / `spawn` / `status` / `wait` 返回）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerSummary {
     pub worker_id: String,
@@ -290,6 +340,30 @@ pub struct WorkerSummary {
     pub oneshot: bool,
     pub depth: usize,
     pub turns_completed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub tool_calls_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_stat: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_reply: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -308,6 +382,8 @@ pub enum WorkerRpcResponse {
         workers: Vec<WorkerSummary>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capabilities: Option<WorkerCapabilitiesSnapshot>,
     },
     Err {
         message: String,

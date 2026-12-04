@@ -9,6 +9,7 @@ use crate::background::BackgroundTracker;
 use crate::input::InputEditor;
 use crate::transcript::{EntryKind, Transcript, short_id};
 use crate::worker::WorkerPermissionPolicy;
+use crate::worker::worktree::WorktreeHandle;
 
 use super::{ElicitationState, InFlightPrompt, PendingImage, QueuedMessage};
 
@@ -60,10 +61,15 @@ pub struct WorkerMeta {
     pub parent_session_id: String,
     pub acp_label: String,
     pub acp_cmd: String,
+    pub role: Option<String>,
+    pub group: Option<String>,
+    pub scope: Option<String>,
     pub requested_model: Option<String>,
     pub requested_effort: Option<String>,
     pub requested_mode: Option<String>,
     pub permission_policy: WorkerPermissionPolicy,
+    pub timeout_secs: Option<u64>,
+    pub worktree: Option<WorktreeHandle>,
     pub oneshot: bool,
     pub depth: usize,
     /// 等待 `SetConfigOption` 返回的确认计数，归零后自动派发待发指令
@@ -71,6 +77,26 @@ pub struct WorkerMeta {
     /// 是否已完成关闭（`--oneshot` 结束后进程退出，槽位保留只读复盘）
     pub closed: bool,
     pub turns_completed: usize,
+    /// 已被 `--wait`、`worker wait` 或 `status --last` 消费的最高轮次，用于抑制重复异步回调
+    pub consumed_turn: usize,
+    /// 本轮开始执行的单调时间戳（用于计算耗时与硬超时熔断）
+    pub turn_started_at: Option<Instant>,
+    /// 最近一轮总耗时（毫秒）
+    pub last_duration_ms: Option<u64>,
+    /// 本轮/累计工具调用次数
+    pub tool_calls_count: usize,
+    /// 最近一轮结束原因（`completed` / `timeout` / `cancelled` / `error` / `rejected`）
+    pub exit_reason: Option<String>,
+    /// 最近一轮落盘 Artifact 文件路径
+    pub last_artifact_path: Option<String>,
+    /// 最近一轮采集到的改动文件与 diff 统计
+    pub changed_files: Vec<String>,
+    pub diff_stat: Option<String>,
+    /// 开始等待人工审批/提问的时间戳及是否已推送超时告警
+    pub waiting_approval_since: Option<Instant>,
+    pub approval_alerted: bool,
+    /// 侧栏心跳展示用的最近一次动作摘要（如工具标题）
+    pub current_action: Option<String>,
     pub last_reply: Option<String>,
     pub last_error: Option<String>,
 }
@@ -82,8 +108,13 @@ pub struct SidebarWorkerItem {
     pub name: String,
     pub acp_label: String,
     pub model_label: String,
+    pub role: Option<String>,
+    pub group: Option<String>,
     pub is_current: bool,
     pub closed: bool,
+    pub has_error: bool,
+    pub elapsed_secs: Option<u64>,
+    pub current_action: Option<String>,
     pub status: SessionLiveStatus,
 }
 

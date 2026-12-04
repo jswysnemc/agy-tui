@@ -19,9 +19,13 @@ mod wechat_commands;
 mod wechat_sessions;
 #[cfg(test)]
 mod wechat_tests;
+mod worker_batch;
 mod worker_events;
+mod worker_lifecycle;
 mod worker_reply;
 mod workers;
+#[cfg(test)]
+mod workers_orchestration_tests;
 #[cfg(test)]
 mod workers_tests;
 
@@ -319,6 +323,7 @@ impl App {
         self.background.has_running()
             || (!self.connecting && self.subagents.watching())
             || self.has_running_parallel_session()
+            || self.workers.has_pending_orchestration()
     }
 
     /// 判断当前是否处于生成动效活跃态（包含前台回合与后台任务唤醒后的异步续答）。
@@ -359,6 +364,9 @@ impl App {
         if let Some(bg_delay) = self.next_parallel_timer_delay() {
             consider(bg_delay);
         }
+        if let Some(w_delay) = self.next_worker_timer_delay() {
+            consider(w_delay);
+        }
         min_delay
     }
 
@@ -369,6 +377,7 @@ impl App {
     pub fn tick_timers(&mut self) -> bool {
         let mut changed = !self.connecting && self.subagents.poll(self.transcript.session_id.as_deref());
         changed |= self.tick_parallel_session_timers();
+        changed |= self.tick_worker_timers();
         // 1. 清理超时 3 秒的 Toast，确保清除后空闲循环零空转
         if self
             .toast

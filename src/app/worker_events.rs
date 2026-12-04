@@ -1,7 +1,12 @@
 //! 【Worker 编排】【独立后端 ACP 事件路由】处理来自 Worker 独立 `AcpClient` 的初始化握手、
-//! 会话就绪、模型/思考等级/模式自动配置、权限策略判定以及 Turn 完成回传触发。
+//! 会话就绪、模型/思考等级/模式自动配置、权限分级/范围护栏判定、心跳动作采集以及 Turn 完成回传触发。
 
-use crate::acp::{AcpCommand, AcpEvent, ConfigOption, ModeInfo, PermissionRequest};
+use std::time::Instant;
+
+use crate::acp::{
+    AcpCommand, AcpEvent, ConfigOption, ModeInfo, PermissionRequest, SessionUpdate,
+};
+use crate::worker::policy::{PermissionDecision, evaluate_permission};
 use crate::worker::{WorkerPermissionPolicy, WorkerRpcResponse, parse_worker_slot_key};
 
 use super::App;
@@ -53,6 +58,7 @@ impl App {
             }
             AcpEvent::SessionsListed(_) => {}
             AcpEvent::Update { update, .. } => {
+                self.record_worker_update_telemetry(&slot_key, is_fg, &update);
                 if is_fg {
                     self.handle_session_update(update);
                 } else if let Some(slot) = self.parallel_sessions.get_mut(&slot_key) {
@@ -65,9 +71,19 @@ impl App {
             AcpEvent::ElicitationRequested(req) => {
                 if is_fg {
                     self.elicitation = Some(super::ElicitationState::new(req));
+                    if let Some(w) = &mut self.active_worker {
+                        w.waiting_approval_since = Some(Instant::now());
+                        w.approval_alerted = false;
+                        w.current_action = Some("等待提问回复".into());
+                    }
                 } else if let Some(slot) = self.parallel_sessions.get_mut(&slot_key) {
                     let name = slot.display_title();
                     slot.elicitation = Some(super::ElicitationState::new(req));
+                    if let Some(w) = &mut slot.worker {
+                        w.waiting_approval_since = Some(Instant::now());
+                        w.approval_alerted = false;
+                        w.current_action = Some("等待提问回复".into());
+                    }
                     self.toast(format!("Worker [{name}] 等待提问回复，点击右侧栏处理"), false);
                 }
             }
@@ -101,6 +117,55 @@ impl App {
             }
             AcpEvent::Disconnected(reason) => {
                 self.on_worker_disconnected(backend_id, &slot_key, is_fg, reason);
+            }
+        }
+    }
+
+    /// 采集 Worker 流式工具调用次数与最近动作摘要，供侧栏单行心跳与结构化契约使用。
+    fn record_worker_update_telemetry(
+        &mut self,
+        slot_key: &str,
+        is_fg: bool,
+        update: &SessionUpdate,
+    ) {
+        let (inc_tool, action_label) = match update {
+            SessionUpdate::ToolCall { title, name, .. } => {
+                let label = if !title.trim().is_empty() {
+                    title.trim().to_string()
+                } else {
+                    name.trim().to_string()
+                };
+                (true, (!label.is_empty()).then_some(label))
+            }
+            SessionUpdate::ToolCallUpdate { title, .. } => (
+                false,
+                title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+            ),
+            SessionUpdate::AgentMessageChunk(_) => (false, Some("生成回复".into())),
+            SessionUpdate::AgentThoughtChunk(_) => (false, Some("思考中".into())),
+            _ => return,
+        };
+
+        let meta = if is_fg {
+            self.active_worker.as_mut()
+        } else {
+            self.parallel_sessions
+                .get_mut(slot_key)
+                .and_then(|s| s.worker.as_mut())
+        };
+        if let Some(w) = meta {
+            if inc_tool {
+                w.tool_calls_count = w.tool_calls_count.saturating_add(1);
+            }
+            if let Some(act) = action_label {
+                w.current_action = Some(act);
+            }
+            if w.turn_started_at.is_none() && !w.closed {
+                w.turn_started_at = Some(Instant::now());
             }
         }
     }
@@ -295,30 +360,33 @@ impl App {
         is_fg: bool,
         req: PermissionRequest,
     ) {
-        let policy = if is_fg {
-            self.active_worker
-                .as_ref()
-                .map(|w| w.permission_policy)
-                .unwrap_or(WorkerPermissionPolicy::Ask)
+        let (policy, scope, cwd) = if is_fg {
+            (
+                self.active_worker
+                    .as_ref()
+                    .map(|w| w.permission_policy)
+                    .unwrap_or(WorkerPermissionPolicy::Ask),
+                self.active_worker.as_ref().and_then(|w| w.scope.clone()),
+                self.cwd.clone(),
+            )
         } else {
             self.parallel_sessions
                 .get(slot_key)
-                .and_then(|s| s.worker.as_ref())
-                .map(|w| w.permission_policy)
-                .unwrap_or(WorkerPermissionPolicy::Ask)
+                .map(|s| {
+                    (
+                        s.worker
+                            .as_ref()
+                            .map(|w| w.permission_policy)
+                            .unwrap_or(WorkerPermissionPolicy::Ask),
+                        s.worker.as_ref().and_then(|w| w.scope.clone()),
+                        s.cwd.clone(),
+                    )
+                })
+                .unwrap_or((WorkerPermissionPolicy::Ask, None, self.cwd.clone()))
         };
 
-        match policy {
-            WorkerPermissionPolicy::Auto => {
-                let option_id = req
-                    .options
-                    .iter()
-                    .find(|o| {
-                        let k = o.kind.to_ascii_lowercase();
-                        k.contains("allow") || k.contains("approve")
-                    })
-                    .or_else(|| req.options.first())
-                    .map(|o| o.option_id.clone());
+        match evaluate_permission(policy, scope.as_deref(), &cwd, &req) {
+            PermissionDecision::Allow(option_id) => {
                 if let Some(client) = self.client_for_backend(backend_id) {
                     client.send(AcpCommand::AnswerPermission {
                         rpc_id: req.rpc_id,
@@ -326,21 +394,38 @@ impl App {
                     });
                 }
             }
-            WorkerPermissionPolicy::Deny => {
+            PermissionDecision::Deny(reason) => {
                 if let Some(client) = self.client_for_backend(backend_id) {
                     client.send(AcpCommand::AnswerPermission {
                         rpc_id: req.rpc_id,
                         option_id: None,
                     });
                 }
+                if policy != WorkerPermissionPolicy::Deny {
+                    self.record_worker_notice(slot_key, is_fg, reason, true);
+                }
             }
-            WorkerPermissionPolicy::Ask => {
+            PermissionDecision::Ask => {
+                let req_title = req.title.clone();
                 if is_fg {
                     self.permission = Some((req, 0));
+                    if let Some(w) = &mut self.active_worker {
+                        w.waiting_approval_since = Some(Instant::now());
+                        w.approval_alerted = false;
+                        w.current_action = Some(format!("待审: {req_title}"));
+                    }
                 } else if let Some(slot) = self.parallel_sessions.get_mut(slot_key) {
                     let name = slot.display_title();
                     slot.permission = Some((req, 0));
-                    self.toast(format!("Worker [{name}] 等待权限审批，点击右侧栏处理"), false);
+                    if let Some(w) = &mut slot.worker {
+                        w.waiting_approval_since = Some(Instant::now());
+                        w.approval_alerted = false;
+                        w.current_action = Some(format!("待审: {req_title}"));
+                    }
+                    self.toast(
+                        format!("Worker [{name}] 等待权限审批，按 Alt+1..9 或点击右侧栏处理"),
+                        false,
+                    );
                 }
             }
         }
@@ -354,6 +439,7 @@ impl App {
                 let pending = w.pending_config_acks > 0;
                 w.pending_config_acks = 0;
                 w.last_error = Some(msg.clone());
+                w.exit_reason = Some("error".into());
                 pending
             } else {
                 false
@@ -364,6 +450,7 @@ impl App {
                 let pending = w.pending_config_acks > 0;
                 w.pending_config_acks = 0;
                 w.last_error = Some(msg.clone());
+                w.exit_reason = Some("error".into());
                 pending
             } else {
                 false
@@ -406,6 +493,9 @@ impl App {
             self.elicitation = None;
             if let Some(w) = &mut self.active_worker {
                 w.closed = true;
+                w.turn_started_at = None;
+                w.waiting_approval_since = None;
+                w.exit_reason = Some("disconnected".into());
                 w.last_error = Some(reason.clone());
             }
         } else if let Some(slot) = self.parallel_sessions.get_mut(slot_key) {
@@ -417,6 +507,9 @@ impl App {
             slot.elicitation = None;
             if let Some(w) = &mut slot.worker {
                 w.closed = true;
+                w.turn_started_at = None;
+                w.waiting_approval_since = None;
+                w.exit_reason = Some("disconnected".into());
                 w.last_error = Some(reason.clone());
             }
         }
@@ -428,6 +521,7 @@ impl App {
                 },
             );
         }
+        self.check_barrier_waiters();
     }
 
     fn record_worker_notice(&mut self, slot_key: &str, is_fg: bool, msg: String, is_error: bool) {
@@ -449,6 +543,9 @@ impl App {
                     .is_none_or(|w| w.pending_config_acks == 0 && !w.closed)
                 && let Some(msg) = self.queued_messages.pop_front()
             {
+                if let Some(w) = &mut self.active_worker {
+                    w.turn_started_at = Some(Instant::now());
+                }
                 self.dispatch_prompt(msg);
             }
         } else {
@@ -479,7 +576,6 @@ fn resolve_config_value(
             || c.category == target_kind
             || (target_kind == "thought_level" && c.id == "reasoning_effort")
     }) else {
-        // 部分自定义 ACP 后端不提前上报选项列表，此时直接按原始 ID 下发尝试
         return Ok((target_kind.to_string(), q.to_string(), false));
     };
 

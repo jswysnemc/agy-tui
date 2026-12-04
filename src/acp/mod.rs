@@ -385,6 +385,14 @@ impl AcpClient {
     }
 }
 
+impl Drop for AcpClient {
+    fn drop(&mut self) {
+        // 兜底释放孤儿 ACP 进程组，防止异常退出或提前丢弃句柄时遗留僵尸后台进程
+        let _ = self.cmd_tx.send(AcpCommand::Shutdown);
+        terminate_process_group(self.child_pid);
+    }
+}
+
 /// 终止独立会话进程组（Unix 下 `setsid()` 后的子进程 PID 即为其进程组 ID）。
 fn terminate_process_group(pid: Option<u32>) {
     #[cfg(unix)]

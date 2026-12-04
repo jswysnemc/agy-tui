@@ -1,20 +1,26 @@
-//! 【Worker 编排】【回传与状态聚合】负责 Worker Turn 结束自动提取最后一条正文回传创建者、
-//! 创建者会话反推、Worker 查询摘要与右侧边栏独立分区数据聚合。
+//! 【Worker 编排】【回传、Artifact 落盘与状态聚合】负责 Worker Turn 结束提取正文、
+//! 采集 Worktree 变更摘要、落盘 Artifact 与协作树时间线、合批/去重回传创建者以及侧边栏快照聚合。
 
 use crate::transcript::short_id;
+use crate::worker::artifacts::{
+    WorkerTimelineEvent, WorkerTurnArtifactMeta, append_timeline_event, format_compact_reply,
+    save_turn_artifact,
+};
+use crate::worker::worktree::collect_git_diff_summary;
 use crate::worker::{WorkerRpcResponse, WorkerSummary, parse_worker_slot_key, worker_slot_key};
 
+use super::acp_pool::PendingCallbackEntry;
 use super::session_slot::{
     SessionLiveStatus, SidebarWorkerItem, has_active_command_tool, last_turn_assistant_text,
 };
 use super::{App, QueuedMessage};
 
 impl App {
-    /// 【Worker 编排】【Turn 结束自动回传创建者】提取本轮最后一条助手正文，唤醒 `--wait` 等待者或回传创建者会话。
+    /// 【Worker 编排】【Turn 结束自动回传创建者】记录本轮耗时/改动/Artifact，唤醒 `--wait` 与 Fan-in 屏障或合批回传创建者。
     ///
     /// 参数:
     /// - `slot_key`: 完成本轮的 Worker 槽位键
-    /// - `stop_reason`: ACP 结束原因（`end_turn` / `rejected` / `cancelled` 等）
+    /// - `stop_reason`: ACP 结束原因（`end_turn` / `timeout` / `rejected` / `cancelled` 等）
     /// - `error_msg`: 失败时的错误信息（成功时为 `None`）
     pub(super) fn on_worker_turn_finished(
         &mut self,
@@ -32,34 +38,29 @@ impl App {
                     },
                 );
             }
+            self.check_barrier_waiters();
             return;
         }
 
+        let exit_reason = if lower_stop == "timeout" {
+            "timeout".to_string()
+        } else if lower_stop == "rejected" {
+            "rejected".to_string()
+        } else if error_msg.is_some() {
+            "error".to_string()
+        } else {
+            "completed".to_string()
+        };
+
+        // 1. 提取正文、更新轮次指标、采集 Worktree diff 摘要
         let is_fg = self.active_slot_key().as_deref() == Some(slot_key);
-        let (worker_id, name, parent_key, acp_label, model_label, oneshot, reply_text) = if is_fg {
+        let extracted = if is_fg {
             let text = last_turn_assistant_text(&self.transcript);
             let model_label = self.model_label();
             let Some(w) = self.active_worker.as_mut() else {
                 return;
             };
-            w.turns_completed = w.turns_completed.saturating_add(1);
-            if let Some(err) = error_msg {
-                w.last_error = Some(err.to_string());
-            } else {
-                w.last_error = None;
-                if let Some(t) = &text {
-                    w.last_reply = Some(t.clone());
-                }
-            }
-            (
-                w.worker_id.clone(),
-                w.name.clone(),
-                w.parent_session_id.clone(),
-                w.acp_label.clone(),
-                model_label,
-                w.oneshot,
-                text,
-            )
+            finalize_worker_meta(w, text, model_label, &exit_reason, error_msg)
         } else {
             let Some(slot) = self.parallel_sessions.get_mut(slot_key) else {
                 return;
@@ -69,68 +70,115 @@ impl App {
             let Some(w) = slot.worker.as_mut() else {
                 return;
             };
-            w.turns_completed = w.turns_completed.saturating_add(1);
-            if let Some(err) = error_msg {
-                w.last_error = Some(err.to_string());
-            } else {
-                w.last_error = None;
-                if let Some(t) = &text {
-                    w.last_reply = Some(t.clone());
-                }
-            }
-            (
-                w.worker_id.clone(),
-                w.name.clone(),
-                w.parent_session_id.clone(),
-                w.acp_label.clone(),
-                model_label,
-                w.oneshot,
-                text,
-            )
+            finalize_worker_meta(w, text, model_label, &exit_reason, error_msg)
         };
 
         let body = if let Some(err) = error_msg {
             format!("执行失败: {err}")
         } else {
-            reply_text
+            extracted
+                .reply_text
                 .clone()
                 .unwrap_or_else(|| "（本轮未产生助手正文回复）".into())
         };
-        let status_word = if error_msg.is_some() {
-            "failed"
-        } else {
-            "completed"
-        };
 
-        // 1. 若有 `--wait` 同步等待者，直接返回正文结果而不重复向创建者推送
+        // 2. Artifact-first：将本轮完整正文与结构化元数据落盘并追加协作树时间线
+        let meta_artifact = WorkerTurnArtifactMeta {
+            run_id: self.workers.run_id.clone(),
+            worker_id: extracted.worker_id.clone(),
+            name: extracted.name.clone(),
+            turn: extracted.turn,
+            acp: extracted.acp_label.clone(),
+            model: extracted.model_label.clone(),
+            role: extracted.role.clone(),
+            group: extracted.group.clone(),
+            exit_reason: exit_reason.clone(),
+            duration_ms: extracted.duration_ms.unwrap_or(0),
+            tool_calls_count: extracted.tool_calls_count,
+            changed_files: extracted.changed_files.clone(),
+            diff_stat: extracted.diff_stat.clone(),
+            worktree_branch: extracted.worktree_branch.clone(),
+            reply_chars: body.chars().count(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        let artifact_path = save_turn_artifact(&self.workers.runs_root, &meta_artifact, &body);
+        let artifact_path_str = artifact_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        if let Some(path_str) = &artifact_path_str {
+            if is_fg {
+                if let Some(w) = &mut self.active_worker {
+                    w.last_artifact_path = Some(path_str.clone());
+                }
+            } else if let Some(slot) = self.parallel_sessions.get_mut(slot_key)
+                && let Some(w) = &mut slot.worker
+            {
+                w.last_artifact_path = Some(path_str.clone());
+            }
+        }
+        append_timeline_event(
+            &self.workers.runs_root,
+            &WorkerTimelineEvent {
+                ts: chrono::Utc::now().to_rfc3339(),
+                run_id: self.workers.run_id.clone(),
+                event: "turn_finished".into(),
+                worker_id: extracted.worker_id.clone(),
+                name: extracted.name.clone(),
+                parent_session_id: extracted.parent_key.clone(),
+                group: extracted.group.clone(),
+                role: extracted.role.clone(),
+                duration_ms: extracted.duration_ms,
+                exit_reason: Some(exit_reason.clone()),
+                detail: artifact_path_str.clone(),
+            },
+        );
+
+        // 3. 若有 `--wait` 同步等待者，直接返回完整正文结果并标记已消费，抑制重复推送
         let summary = self.worker_summary_for_key(slot_key, true).map(Box::new);
         let wait_resp = if let Some(err) = error_msg {
             WorkerRpcResponse::Err {
-                message: format!("Worker {worker_id} ({name}) 执行失败: {err}"),
+                message: format!("Worker {} ({}) 执行失败: {err}", extracted.worker_id, extracted.name),
             }
         } else {
             WorkerRpcResponse::Ok {
-                message: format!("Worker {worker_id} ({name}) 已完成"),
+                message: format!("Worker {} ({}) 已完成", extracted.worker_id, extracted.name),
                 worker: summary,
                 workers: Vec::new(),
                 reply: Some(body.clone()),
+                capabilities: None,
             }
         };
-        let consumed_by_waiter = self.workers.resolve_waiters(&worker_id, wait_resp);
-
-        // 2. 异步模式：将本轮最后一条正文封装为回执投递给创建者会话（空闲立即唤醒，忙碌自动排队）
-        if !consumed_by_waiter && !parent_key.is_empty() {
-            let envelope = format!(
-                "[Worker 回复] name={name} id={worker_id} acp={acp_label} model={model_label} status={status_word}\n{body}"
-            );
-            let delivered = self.deliver_reply_to_parent(&parent_key, envelope);
-            if delivered {
-                self.toast(format!("Worker [{name}] 已完成并回复创建者"), false);
-            }
+        let consumed_by_waiter = self
+            .workers
+            .resolve_waiters(&extracted.worker_id, wait_resp);
+        if consumed_by_waiter {
+            self.mark_worker_turn_consumed(slot_key);
         }
 
-        // 3. 若标记了 `--oneshot`，释放子进程但保留只读记录供侧栏点击复盘
-        if oneshot {
+        // 4. 优先检查 Fan-in 屏障等待者（若所有目标已就绪则当场唤醒并标记已消费）
+        let waiting_in_barrier = self.has_barrier_waiting_for(&extracted.worker_id);
+        let _ = self.check_barrier_waiters();
+
+        // 5. 异步模式：按 Artifact-first 折叠超长正文，并走分组/去抖合批通道投递给创建者
+        if !consumed_by_waiter && !waiting_in_barrier && !extracted.parent_key.is_empty() {
+            let compact_body = format_compact_reply(&body, artifact_path.as_deref());
+            let entry = PendingCallbackEntry {
+                worker_id: extracted.worker_id.clone(),
+                turn: extracted.turn,
+                name: extracted.name.clone(),
+                acp_label: extracted.acp_label.clone(),
+                model_label: extracted.model_label.clone(),
+                status_word: exit_reason,
+                duration_ms: extracted.duration_ms,
+                changed_files: extracted.changed_files,
+                artifact_path: artifact_path_str,
+                body: compact_body,
+            };
+            self.enqueue_or_deliver_async_callback(&extracted.parent_key, extracted.group, entry);
+        }
+
+        // 6. 若标记了 `--oneshot`，释放子进程但保留只读记录供侧栏点击复盘
+        if extracted.oneshot {
             self.close_single_worker(slot_key, false);
         }
     }
@@ -280,23 +328,14 @@ impl App {
             } else {
                 live_status_code(self.current_session_live_status())
             };
-            return Some(WorkerSummary {
-                worker_id: w.worker_id.clone(),
-                name: w.name.clone(),
-                status: status.into(),
-                acp: w.acp_label.clone(),
-                acp_cmd: w.acp_cmd.clone(),
-                model: self.model_label(),
-                cwd: self.cwd.clone(),
-                parent_session_id: w.parent_session_id.clone(),
-                session_id: self.transcript.session_id.clone(),
-                permission: w.permission_policy,
-                oneshot: w.oneshot,
-                depth: w.depth,
-                turns_completed: w.turns_completed,
-                last_reply: include_last.then(|| w.last_reply.clone()).flatten(),
-                last_error: w.last_error.clone(),
-            });
+            return Some(build_summary_from_meta(
+                w,
+                status,
+                self.model_label(),
+                self.cwd.clone(),
+                self.transcript.session_id.clone(),
+                include_last,
+            ));
         }
         let slot = self.parallel_sessions.get(slot_key)?;
         let w = slot.worker.as_ref()?;
@@ -305,29 +344,20 @@ impl App {
         } else {
             live_status_code(slot.live_status())
         };
-        Some(WorkerSummary {
-            worker_id: w.worker_id.clone(),
-            name: w.name.clone(),
-            status: status.into(),
-            acp: w.acp_label.clone(),
-            acp_cmd: w.acp_cmd.clone(),
-            model: slot.model_label(),
-            cwd: slot.cwd.clone(),
-            parent_session_id: w.parent_session_id.clone(),
-            session_id: (!slot.session_id.is_empty()).then(|| slot.session_id.clone()),
-            permission: w.permission_policy,
-            oneshot: w.oneshot,
-            depth: w.depth,
-            turns_completed: w.turns_completed,
-            last_reply: include_last.then(|| w.last_reply.clone()).flatten(),
-            last_error: w.last_error.clone(),
-        })
+        Some(build_summary_from_meta(
+            w,
+            status,
+            slot.model_label(),
+            slot.cwd.clone(),
+            (!slot.session_id.is_empty()).then(|| slot.session_id.clone()),
+            include_last,
+        ))
     }
 
-    /// 构造右侧边栏「Workers」独立分区的实时展示列表（按 待输入 > 运行中 > 已完成 > 空闲 > 已关闭 排序）。
+    /// 构造右侧边栏「Workers」独立分区的实时展示列表（阻塞待审与报错自动置顶）。
     ///
     /// 返回:
-    /// - 排序后的 `SidebarWorkerItem` 列表
+    /// - 按 `待审(0) > 报错/超时(1) > 运行中(2) > 未读完成(3) > 空闲(4) > 已关闭(5)` 排序后的列表
     pub fn build_sidebar_workers(&self) -> Vec<SidebarWorkerItem> {
         let mut items: Vec<(u8, String, SidebarWorkerItem)> = Vec::new();
         if let Some(w) = &self.active_worker {
@@ -336,17 +366,31 @@ impl App {
             } else {
                 self.current_session_live_status()
             };
+            let has_error = w.last_error.is_some()
+                || matches!(
+                    w.exit_reason.as_deref(),
+                    Some("timeout" | "error" | "rejected" | "disconnected")
+                );
+            let elapsed_secs = w
+                .turn_started_at
+                .map(|t| t.elapsed().as_secs())
+                .or_else(|| w.last_duration_ms.map(|ms| ms / 1000));
             let key = worker_slot_key(&w.worker_id);
             items.push((
-                status.sort_rank(),
+                sidebar_worker_rank(status, w.closed, has_error),
                 w.worker_id.clone(),
                 SidebarWorkerItem {
                     slot_key: key,
                     name: w.name.clone(),
                     acp_label: w.acp_label.clone(),
                     model_label: self.model_label(),
+                    role: w.role.clone(),
+                    group: w.group.clone(),
                     is_current: true,
                     closed: w.closed,
+                    has_error,
+                    elapsed_secs,
+                    current_action: w.current_action.clone(),
                     status,
                 },
             ));
@@ -356,22 +400,55 @@ impl App {
                 continue;
             };
             let status = slot.live_status();
+            let has_error = w.last_error.is_some()
+                || matches!(
+                    w.exit_reason.as_deref(),
+                    Some("timeout" | "error" | "rejected" | "disconnected")
+                );
+            let elapsed_secs = w
+                .turn_started_at
+                .map(|t| t.elapsed().as_secs())
+                .or_else(|| w.last_duration_ms.map(|ms| ms / 1000));
             items.push((
-                status.sort_rank(),
+                sidebar_worker_rank(status, w.closed, has_error),
                 w.worker_id.clone(),
                 SidebarWorkerItem {
                     slot_key: key.clone(),
                     name: w.name.clone(),
                     acp_label: w.acp_label.clone(),
                     model_label: slot.model_label(),
+                    role: w.role.clone(),
+                    group: w.group.clone(),
                     is_current: false,
                     closed: w.closed,
+                    has_error,
+                    elapsed_secs,
+                    current_action: w.current_action.clone(),
                     status,
                 },
             ));
         }
         items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         items.into_iter().map(|(_, _, item)| item).collect()
+    }
+
+    /// 按侧栏排序序号（1-based，`Alt+1..9`）一键切换聚焦到对应 Worker。
+    ///
+    /// 参数:
+    /// - `one_based_index`: 1..=9 快捷序号
+    ///
+    /// 返回:
+    /// - 命中并触发切换返回 `true`
+    pub(super) fn switch_to_worker_by_hotkey(&mut self, one_based_index: usize) -> bool {
+        let Some(idx) = one_based_index.checked_sub(1) else {
+            return false;
+        };
+        let list = self.build_sidebar_workers();
+        let Some(target) = list.get(idx) else {
+            return false;
+        };
+        self.switch_or_load_session(target.slot_key.clone());
+        true
     }
 
     /// 返回前台若正在查看 Worker 时的顶部提示元信息 `(name, acp_label, parent_short_id, closed)`。
@@ -385,6 +462,139 @@ impl App {
             format!("#{}", short_id(&w.parent_session_id))
         };
         Some((w.name.clone(), w.acp_label.clone(), parent_short, w.closed))
+    }
+}
+
+struct FinishedTurnSnapshot {
+    worker_id: String,
+    name: String,
+    parent_key: String,
+    acp_label: String,
+    model_label: String,
+    role: Option<String>,
+    group: Option<String>,
+    worktree_branch: Option<String>,
+    oneshot: bool,
+    turn: usize,
+    duration_ms: Option<u64>,
+    tool_calls_count: usize,
+    changed_files: Vec<String>,
+    diff_stat: Option<String>,
+    reply_text: Option<String>,
+}
+
+fn finalize_worker_meta(
+    w: &mut super::session_slot::WorkerMeta,
+    reply_text: Option<String>,
+    model_label: String,
+    exit_reason: &str,
+    error_msg: Option<&str>,
+) -> FinishedTurnSnapshot {
+    w.turns_completed = w.turns_completed.saturating_add(1);
+    let duration_ms = w
+        .turn_started_at
+        .take()
+        .map(|t| t.elapsed().as_millis() as u64);
+    w.last_duration_ms = duration_ms;
+    w.waiting_approval_since = None;
+    w.approval_alerted = false;
+    w.current_action = None;
+    w.exit_reason = Some(exit_reason.to_string());
+    if let Some(err) = error_msg {
+        w.last_error = Some(err.to_string());
+    } else {
+        w.last_error = None;
+        if let Some(t) = &reply_text {
+            w.last_reply = Some(t.clone());
+        }
+    }
+    if let Some(wt) = &w.worktree {
+        let diff = collect_git_diff_summary(wt);
+        w.changed_files = diff.changed_files;
+        w.diff_stat = diff.diff_stat;
+    }
+    FinishedTurnSnapshot {
+        worker_id: w.worker_id.clone(),
+        name: w.name.clone(),
+        parent_key: w.parent_session_id.clone(),
+        acp_label: w.acp_label.clone(),
+        model_label,
+        role: w.role.clone(),
+        group: w.group.clone(),
+        worktree_branch: w.worktree.as_ref().map(|h| h.branch.clone()),
+        oneshot: w.oneshot,
+        turn: w.turns_completed,
+        duration_ms,
+        tool_calls_count: w.tool_calls_count,
+        changed_files: w.changed_files.clone(),
+        diff_stat: w.diff_stat.clone(),
+        reply_text,
+    }
+}
+
+fn build_summary_from_meta(
+    w: &super::session_slot::WorkerMeta,
+    status: &str,
+    model: String,
+    cwd: String,
+    session_id: Option<String>,
+    include_last: bool,
+) -> WorkerSummary {
+    let duration_ms = w
+        .turn_started_at
+        .map(|t| t.elapsed().as_millis() as u64)
+        .or(w.last_duration_ms);
+    WorkerSummary {
+        worker_id: w.worker_id.clone(),
+        name: w.name.clone(),
+        status: status.into(),
+        acp: w.acp_label.clone(),
+        acp_cmd: w.acp_cmd.clone(),
+        model,
+        cwd,
+        parent_session_id: w.parent_session_id.clone(),
+        session_id,
+        permission: w.permission_policy,
+        oneshot: w.oneshot,
+        depth: w.depth,
+        turns_completed: w.turns_completed,
+        role: w.role.clone(),
+        group: w.group.clone(),
+        scope: w.scope.clone(),
+        worktree_branch: w.worktree.as_ref().map(|h| h.branch.clone()),
+        worktree_path: w
+            .worktree
+            .as_ref()
+            .map(|h| h.worktree_path.to_string_lossy().into_owned()),
+        timeout_secs: w.timeout_secs,
+        duration_ms,
+        tool_calls_count: w.tool_calls_count,
+        changed_files: w.changed_files.clone(),
+        diff_stat: w.diff_stat.clone(),
+        exit_reason: w.exit_reason.clone(),
+        artifact_path: w.last_artifact_path.clone(),
+        last_reply: include_last.then(|| w.last_reply.clone()).flatten(),
+        last_error: w.last_error.clone(),
+    }
+}
+
+/// 计算侧栏 Worker 排序权重：待审(0) > 报错/超时(1) > 运行中(2) > 未读完成(3) > 空闲(4) > 已关闭(5)。
+const fn sidebar_worker_rank(status: SessionLiveStatus, closed: bool, has_error: bool) -> u8 {
+    if matches!(status, SessionLiveStatus::WaitingInput) {
+        return 0;
+    }
+    if has_error && !closed {
+        return 1;
+    }
+    if closed {
+        return if has_error { 4 } else { 5 };
+    }
+    match status {
+        SessionLiveStatus::WaitingInput => 0,
+        SessionLiveStatus::Running => 2,
+        SessionLiveStatus::ActiveIdle { unread_done: true } => 3,
+        SessionLiveStatus::ActiveIdle { unread_done: false } => 4,
+        SessionLiveStatus::Inactive => 5,
     }
 }
 
