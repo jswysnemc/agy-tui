@@ -303,6 +303,7 @@ mod tests {
         run_git(&repo, &["init"]).unwrap();
         run_git(&repo, &["config", "user.name", "tester"]).unwrap();
         run_git(&repo, &["config", "user.email", "tester@example.com"]).unwrap();
+        run_git(&repo, &["config", "core.autocrlf", "false"]).unwrap();
         std::fs::write(repo.join("hello.txt"), "v1\n").unwrap();
         run_git(&repo, &["add", "."]).unwrap();
         run_git(&repo, &["commit", "-m", "init"]).unwrap();
@@ -319,7 +320,12 @@ mod tests {
 
         let merged = merge_worktree(&handle, "coder", true).unwrap();
         assert!(merged.contains("squash"));
-        assert_eq!(std::fs::read_to_string(repo.join("hello.txt")).unwrap(), "v2\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("hello.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "v2\n"
+        );
         assert!(repo.join("extra.rs").is_file());
 
         remove_worktree(&handle);
