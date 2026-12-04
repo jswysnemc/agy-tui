@@ -39,6 +39,14 @@ pub struct BrokerEndpoint {
     pub pid: u32,
 }
 
+/// 长轮询同步游标快照（按账号隔离持久化，避免守护重启后丢失游标）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncCursor {
+    pub account_id: String,
+    pub get_updates_buf: String,
+    pub updated_at: String,
+}
+
 /// 进程级微信长轮询运行锁，退出时由操作系统自动释放。
 pub struct RuntimeLock {
     _file: File,
@@ -115,13 +123,73 @@ pub fn load_account(state_dir: &Path) -> Result<Option<WechatAccount>> {
     Ok(Some(account))
 }
 
-/// 【微信接入】【清除账号】删除本地保存的微信账号与上下文文件（退出登录用）。
+/// 【微信接入】【清除账号】删除本地保存的微信账号、游标与上下文文件（退出登录用）。
 ///
 /// 参数:
 /// - `state_dir`: 微信状态目录
 pub fn clear_account(state_dir: &Path) {
     let _ = std::fs::remove_file(account_path(state_dir));
     let _ = std::fs::remove_file(context_path(state_dir));
+    clear_sync_buf(state_dir);
+}
+
+/// 【微信接入】【读取同步游标】按账号加载最近一次持久化的 `get_updates_buf`。
+///
+/// 参数:
+/// - `state_dir`: 微信状态目录
+/// - `account_id`: 当前登录账号 ID
+///
+/// 返回:
+/// - 账号匹配且游标非空时返回 `Ok(Some(buf))`，否则返回 `Ok(None)`
+pub fn load_sync_buf(state_dir: &Path, account_id: &str) -> Result<Option<String>> {
+    let path = sync_buf_path(state_dir);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| format!("读取微信同步游标失败：{}", path.display()));
+        }
+    };
+    let Ok(cursor) = serde_json::from_str::<SyncCursor>(&raw) else {
+        return Ok(None);
+    };
+    if cursor.account_id == account_id && !cursor.get_updates_buf.trim().is_empty() {
+        Ok(Some(cursor.get_updates_buf))
+    } else {
+        Ok(None)
+    }
+}
+
+/// 【微信接入】【保存同步游标】持久化当前账号最新的 `get_updates_buf`。
+///
+/// 参数:
+/// - `state_dir`: 微信状态目录
+/// - `account_id`: 当前登录账号 ID
+/// - `buf`: 服务端返回的非空游标字符串
+///
+/// 返回:
+/// - 写入成功返回 `Ok(())`
+pub fn save_sync_buf(state_dir: &Path, account_id: &str, buf: &str) -> Result<()> {
+    if buf.trim().is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(state_dir)?;
+    write_json_atomic(
+        &sync_buf_path(state_dir),
+        &SyncCursor {
+            account_id: account_id.to_string(),
+            get_updates_buf: buf.to_string(),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        },
+    )
+}
+
+/// 【微信接入】【清理同步游标】删除本地缓存的长轮询游标文件。
+///
+/// 参数:
+/// - `state_dir`: 微信状态目录
+pub fn clear_sync_buf(state_dir: &Path) {
+    let _ = std::fs::remove_file(sync_buf_path(state_dir));
 }
 
 /// 【微信接入】【保存上下文】持久化最新入站消息的接收人与 `context_token`。
@@ -239,7 +307,11 @@ fn broker_path(state_dir: &Path) -> PathBuf {
     state_dir.join("broker.json")
 }
 
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+fn sync_buf_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("sync_buf.json")
+}
+
+pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let data = serde_json::to_vec_pretty(value)?;
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     std::fs::write(&tmp, data)
@@ -300,6 +372,13 @@ mod tests {
         );
         assert_eq!(recipient_context_token(&dir, "other").unwrap(), None);
 
+        save_sync_buf(&dir, "bot@im.bot", "cursor-v1").unwrap();
+        assert_eq!(
+            load_sync_buf(&dir, "bot@im.bot").unwrap().as_deref(),
+            Some("cursor-v1")
+        );
+        assert_eq!(load_sync_buf(&dir, "other@im.bot").unwrap(), None);
+
         let lock = RuntimeLock::try_acquire(&dir).unwrap();
         assert!(lock.is_some());
         drop(lock);
@@ -307,6 +386,7 @@ mod tests {
         clear_account(&dir);
         assert!(load_account(&dir).unwrap().is_none());
         assert!(load_context(&dir).unwrap().is_none());
+        assert!(load_sync_buf(&dir, "bot@im.bot").unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

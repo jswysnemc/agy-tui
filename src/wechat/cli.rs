@@ -10,6 +10,7 @@ use crate::app::UserPrefs;
 
 use super::client::WechatClient;
 use super::daemon::run_daemon;
+use super::diag::{daemon_log_path, load_daemon_health};
 use super::login::run_cli_login;
 use super::media::{OutboundMediaKind, send_local_media};
 use super::store::{default_state_dir, load_account, load_broker_endpoint, load_context};
@@ -123,6 +124,7 @@ pub async fn run_cli(args: WechatCliArgs) -> Result<()> {
             let account = load_account(&state_dir)?;
             let context = load_context(&state_dir)?;
             let endpoint = load_broker_endpoint(&state_dir)?;
+            let health = load_daemon_health(&state_dir).ok().flatten();
             println!(
                 "启动时默认自动接入：{}",
                 if prefs.wechat_enabled { "是" } else { "否（需传 --wechat 或会话内 /wechat on）" }
@@ -131,6 +133,20 @@ pub async fn run_cli(args: WechatCliArgs) -> Result<()> {
                 Some(ep) => println!("本地共享守护端点：127.0.0.1:{} (pid={})", ep.port, ep.pid),
                 None => println!("本地共享守护端点：未运行（将在有会话接入时自动拉起）"),
             }
+            if let Some(h) = health {
+                println!(
+                    "守护健康快照：状态={}，长轮询超时={}ms，连续失败={}，更新于 {}",
+                    h.status, h.poll_timeout_ms, h.consecutive_failures, h.updated_at
+                );
+                if let Some(ok_at) = h.last_ok_at {
+                    println!("最近轮询正常：{ok_at}");
+                }
+                if let Some(err) = h.last_error {
+                    let at = h.last_error_at.unwrap_or_default();
+                    println!("最近异常记录：{err} ({at})");
+                }
+            }
+            println!("守护诊断日志：{}", daemon_log_path(&state_dir).display());
             match account {
                 Some(acc) => {
                     println!("已登录账号：{}", acc.account_id);

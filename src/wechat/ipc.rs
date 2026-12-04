@@ -129,6 +129,10 @@ pub enum ClientToBroker {
         context_token: Option<String>,
         text: String,
     },
+    /// 客户端心跳探活帧（守护立即回复 `Pong`）
+    Ping,
+    /// 通知守护立即从磁盘热重载最新 `account.json`（扫码重登录后免重启生效）
+    ReloadAccount,
     /// 客户端主动注销断开
     Unregister,
 }
@@ -143,9 +147,15 @@ pub enum BrokerToClient {
         account_id: String,
         peer_user_id: Option<String>,
     },
-    /// 守护运行状态变更通知（如微信会话过期 -14）
+    /// 心跳应答帧
+    Pong,
+    /// 守护运行状态变更通知（如微信会话过期 -14、连续断网或自动恢复）
     DaemonStatus {
+        #[serde(default)]
+        healthy: bool,
         expired: bool,
+        #[serde(default)]
+        account_id: Option<String>,
         message: String,
     },
     /// 路由给本实例的微信入站消息（文本已剥离定向前缀并保持原样，图片已合并 `/end` 暂存）

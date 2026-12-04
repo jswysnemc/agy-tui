@@ -8,10 +8,14 @@ pub mod cli;
 pub mod client;
 pub mod commands;
 pub mod daemon;
+pub mod diag;
 pub mod inbound;
 pub mod ipc;
 pub mod login;
 pub mod media;
+pub mod poller;
+#[cfg(test)]
+mod poller_tests;
 pub mod router;
 pub mod store;
 

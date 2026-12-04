@@ -11,13 +11,13 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use super::client::random_wechat_uin;
+use super::client::{
+    ILINK_APP_CLIENT_VERSION, ILINK_APP_ID, build_resilient_http_client, random_wechat_uin,
+};
 use super::store::{
     DEFAULT_BASE_URL, DEFAULT_BOT_TYPE, DEFAULT_CDN_BASE_URL, WechatAccount, save_account,
 };
 
-const ILINK_APP_ID: &str = "bot";
-const ILINK_APP_CLIENT_VERSION: &str = "132102";
 const QR_POLL_TIMEOUT: Duration = Duration::from_secs(40);
 const TUI_LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -164,7 +164,7 @@ pub async fn run_cli_login(
     bot_type: Option<&str>,
     timeout_secs: u64,
 ) -> Result<WechatAccount> {
-    let http = reqwest::Client::new();
+    let http = build_resilient_http_client(Duration::from_secs(45), 2);
     let mut active_base = base_url
         .filter(|v| !v.trim().is_empty())
         .unwrap_or(DEFAULT_BASE_URL)
@@ -253,7 +253,7 @@ pub fn spawn_tui_login(
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
     tokio::spawn(async move {
-        let http = reqwest::Client::new();
+        let http = build_resilient_http_client(Duration::from_secs(45), 2);
         let mut active_base = DEFAULT_BASE_URL.to_string();
         // 1. 异步获取二维码并生成终端半块矩阵
         let qr = match fetch_qrcode(&http, &active_base, DEFAULT_BOT_TYPE).await {

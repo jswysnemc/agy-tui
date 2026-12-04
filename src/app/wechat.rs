@@ -348,12 +348,23 @@ impl App {
     pub fn handle_wechat_event(&mut self, ev: WechatEvent) {
         match ev {
             WechatEvent::StatusChanged(state) => {
+                if self.wechat.state == state {
+                    return;
+                }
+                let was_unhealthy = matches!(
+                    self.wechat.state,
+                    WechatBridgeState::SessionExpired { .. } | WechatBridgeState::Error(_)
+                );
                 let notice = match &state {
                     WechatBridgeState::Running {
                         instance_id,
                         account_id,
                     } => Some((
-                        format!("本会话已接入微信守护 #{instance_id}（{account_id}）"),
+                        if was_unhealthy {
+                            format!("微信守护连接已自动恢复 #{instance_id}（{account_id}）")
+                        } else {
+                            format!("本会话已接入微信守护 #{instance_id}（{account_id}）")
+                        },
                         false,
                     )),
                     WechatBridgeState::SessionExpired { .. } => {
@@ -401,11 +412,20 @@ impl App {
             WechatLoginEvent::Confirmed(account) => {
                 self.wechat.login_overlay = None;
                 self.wechat.enabled = true;
-                self.start_wechat_bridge();
-                self.toast(
-                    format!("微信登录成功（{}），本会话正在接入共享守护", account.account_id),
-                    false,
-                );
+                if let Some(bridge) = &self.wechat.bridge
+                    && bridge.reload_account()
+                {
+                    self.toast(
+                        format!("微信登录成功（{}），已热更新共享守护凭证", account.account_id),
+                        false,
+                    );
+                } else {
+                    self.start_wechat_bridge();
+                    self.toast(
+                        format!("微信登录成功（{}），本会话正在接入共享守护", account.account_id),
+                        false,
+                    );
+                }
             }
             WechatLoginEvent::Failed(err) => {
                 if let Some(overlay) = self.wechat.login_overlay.as_mut() {

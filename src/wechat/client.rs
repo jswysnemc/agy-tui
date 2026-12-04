@@ -1,4 +1,5 @@
-//! 【微信接入】【iLink 客户端】封装长轮询拉取、文本/媒体消息发送、上传签名获取与过期上下文重试。
+//! 【微信接入】【iLink 客户端】封装长轮询拉取、生命周期保活（notifyStart/notifyStop）、
+//! 文本/媒体消息发送、上传签名获取与过期上下文重试，并隔离长轮询与业务请求的 HTTP 连接池。
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -11,19 +12,40 @@ use serde_json::{Value, json};
 use super::store::{WechatAccount, recipient_context_token};
 
 pub const SESSION_EXPIRED_ERRCODE: i64 = -14;
+pub const DEFAULT_LONG_POLL_TIMEOUT_MS: u64 = 40_000;
 
+pub(crate) const ILINK_APP_ID: &str = "bot";
+pub(crate) const ILINK_APP_CLIENT_VERSION: &str = "196609";
+
+const ILINK_CHANNEL_VERSION: &str = concat!("3.0.1/agy-tui-", env!("CARGO_PKG_VERSION"));
 const DEFAULT_BOT_AGENT: &str = concat!("agy-tui/", env!("CARGO_PKG_VERSION"));
-const ILINK_APP_ID: &str = "bot";
-const ILINK_APP_CLIENT_VERSION: &str = "132102";
-const LONG_POLL_TIMEOUT: Duration = Duration::from_secs(40);
+const MIN_LONG_POLL_TIMEOUT_MS: u64 = 15_000;
+const MAX_LONG_POLL_TIMEOUT_MS: u64 = 120_000;
+const LONG_POLL_GRACE_MS: u64 = 5_000;
 const API_TIMEOUT: Duration = Duration::from_secs(15);
+const LIFECYCLE_START_TIMEOUT: Duration = Duration::from_secs(10);
+const LIFECYCLE_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const TCP_KEEPALIVE: Duration = Duration::from_secs(15);
+const POLL_POOL_IDLE: Duration = Duration::from_secs(45);
+const API_POOL_IDLE: Duration = Duration::from_secs(60);
 const CONTEXT_REFRESH_WAIT: Duration = Duration::from_secs(8);
 const MAX_TEXT_CHUNK_CHARS: usize = 3500;
 
-/// 微信官方机器人 iLink HTTP 客户端。
+/// `ilink/bot/getupdates` 单次长轮询调用结果。
+#[derive(Debug)]
+pub enum GetUpdatesOutcome {
+    /// 服务端正常返回 JSON 响应（可能包含消息、空列表或业务错误码）
+    Response(Value),
+    /// 客户端长轮询超时到期（服务端在窗口内无新消息，属正常空闲结束，保留原游标续询）
+    PollTimeout,
+}
+
+/// 微信官方机器人 iLink HTTP 客户端（长轮询与常规 API/CDN 分离独立连接池，防止互相阻塞）。
 #[derive(Debug, Clone)]
 pub struct WechatClient {
-    http: reqwest::Client,
+    poll_http: reqwest::Client,
+    api_http: reqwest::Client,
     base_url: String,
     cdn_base_url: String,
     token: String,
@@ -31,7 +53,7 @@ pub struct WechatClient {
 }
 
 impl WechatClient {
-    /// 【微信接入】【构造客户端】根据已保存账号创建 iLink HTTP 客户端。
+    /// 【微信接入】【构造客户端】根据已保存账号创建带保活与隔离连接池的 iLink HTTP 客户端。
     ///
     /// 参数:
     /// - `account`: 已登录的微信账号凭证
@@ -41,11 +63,28 @@ impl WechatClient {
     /// - 初始化后的 `WechatClient`
     pub fn from_account(account: &WechatAccount, state_dir: Option<PathBuf>) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            poll_http: build_resilient_http_client(POLL_POOL_IDLE, 2),
+            api_http: build_resilient_http_client(API_POOL_IDLE, 4),
             base_url: account.base_url.trim_end_matches('/').to_string(),
             cdn_base_url: account.cdn_base_url.trim_end_matches('/').to_string(),
             token: account.token.clone(),
             state_dir,
+        }
+    }
+
+    /// 【微信接入】【重建连接池】丢弃现有 TCP/TLS 连接池并创建全新客户端实例，
+    /// 用于网络切换、系统休眠唤醒或连续传输异常后的彻底自愈。
+    ///
+    /// 返回:
+    /// - 保留凭证配置但拥有全新连接池的 `WechatClient`
+    pub fn with_fresh_http(&self) -> Self {
+        Self {
+            poll_http: build_resilient_http_client(POLL_POOL_IDLE, 2),
+            api_http: build_resilient_http_client(API_POOL_IDLE, 4),
+            base_url: self.base_url.clone(),
+            cdn_base_url: self.cdn_base_url.clone(),
+            token: self.token.clone(),
+            state_dir: self.state_dir.clone(),
         }
     }
 
@@ -57,31 +96,70 @@ impl WechatClient {
         &self.cdn_base_url
     }
 
-    /// 返回底层复用的 HTTP 客户端引用（用于 CDN 下载/上传）。
+    /// 返回底层业务 HTTP 客户端引用（供 CDN 下载/上传复用，与长轮询通道隔离）。
     ///
     /// 返回:
     /// - `&reqwest::Client`
     pub fn http(&self) -> &reqwest::Client {
-        &self.http
+        &self.api_http
+    }
+
+    /// 【微信接入】【通知启动】调用 `ilink/bot/msg/notifystart` 声明渠道客户端上线或重建服务端会话。
+    ///
+    /// 返回:
+    /// - 服务端响应 JSON
+    pub async fn notify_start(&self) -> Result<Value> {
+        self.post_json(
+            &self.api_http,
+            "ilink/bot/msg/notifystart",
+            json!({ "base_info": self.base_info() }),
+            LIFECYCLE_START_TIMEOUT,
+            true,
+        )
+        .await
+    }
+
+    /// 【微信接入】【通知停止】调用 `ilink/bot/msg/notifystop` 在守护优雅退出时告知服务端下线。
+    ///
+    /// 返回:
+    /// - 服务端响应 JSON
+    pub async fn notify_stop(&self) -> Result<Value> {
+        self.post_json(
+            &self.api_http,
+            "ilink/bot/msg/notifystop",
+            json!({ "base_info": self.base_info() }),
+            LIFECYCLE_STOP_TIMEOUT,
+            false,
+        )
+        .await
     }
 
     /// 【微信接入】【长轮询拉取】调用 `ilink/bot/getupdates` 拉取新消息批次。
+    /// 客户端超时按长轮询正常空闲结束返回 `PollTimeout`，其余网络或协议错误如实上抛。
     ///
     /// 参数:
     /// - `updates_buf`: 上一次响应返回的同步游标
+    /// - `timeout`: 本次长轮询客户端等待超时时长
     ///
     /// 返回:
-    /// - 原始响应 JSON
-    pub async fn get_updates(&self, updates_buf: Option<&str>) -> Result<Value> {
-        self.post_json(
-            "ilink/bot/getupdates",
-            json!({
-                "get_updates_buf": updates_buf.unwrap_or_default(),
-                "base_info": self.base_info(),
-            }),
-            LONG_POLL_TIMEOUT,
-        )
-        .await
+    /// - `GetUpdatesOutcome::Response` 或 `GetUpdatesOutcome::PollTimeout`
+    pub async fn get_updates(
+        &self,
+        updates_buf: Option<&str>,
+        timeout: Duration,
+    ) -> Result<GetUpdatesOutcome> {
+        let payload = json!({
+            "get_updates_buf": updates_buf.unwrap_or_default(),
+            "base_info": self.base_info(),
+        });
+        match self
+            .post_json_raw(&self.poll_http, "ilink/bot/getupdates", payload, timeout, true)
+            .await
+        {
+            Ok(resp) => Ok(GetUpdatesOutcome::Response(resp)),
+            Err(PostJsonError::Timeout) => Ok(GetUpdatesOutcome::PollTimeout),
+            Err(PostJsonError::Other(err)) => Err(err),
+        }
     }
 
     /// 【微信接入】【上传签名】向 iLink 请求媒体 CDN 上传参数。
@@ -95,7 +173,7 @@ impl WechatClient {
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("base_info".to_string(), self.base_info());
         }
-        self.post_json("ilink/bot/getuploadurl", payload, API_TIMEOUT)
+        self.post_json(&self.api_http, "ilink/bot/getuploadurl", payload, API_TIMEOUT, true)
             .await
     }
 
@@ -165,7 +243,13 @@ impl WechatClient {
         });
 
         let response = self
-            .post_json("ilink/bot/sendmessage", payload.clone(), API_TIMEOUT)
+            .post_json(
+                &self.api_http,
+                "ilink/bot/sendmessage",
+                payload.clone(),
+                API_TIMEOUT,
+                true,
+            )
             .await?;
         if extract_api_error_code(&response).is_none() {
             return Ok(client_id);
@@ -196,7 +280,13 @@ impl WechatClient {
         };
         payload["msg"]["context_token"] = Value::String(fresh_token);
         let retry_resp = self
-            .post_json("ilink/bot/sendmessage", payload, API_TIMEOUT)
+            .post_json(
+                &self.api_http,
+                "ilink/bot/sendmessage",
+                payload,
+                API_TIMEOUT,
+                true,
+            )
             .await?;
         if extract_api_error_code(&retry_resp).is_some() {
             bail!("微信重试发送仍失败：{retry_resp}");
@@ -204,25 +294,56 @@ impl WechatClient {
         Ok(client_id)
     }
 
-    /// 【微信接入】【底层 POST】发送带 iLink 认证头的 JSON 请求，建连瞬时失败自动重试一次。
+    async fn post_json(
+        &self,
+        http: &reqwest::Client,
+        endpoint: &str,
+        payload: Value,
+        timeout: Duration,
+        retry_stale: bool,
+    ) -> Result<Value> {
+        match self
+            .post_json_raw(http, endpoint, payload, timeout, retry_stale)
+            .await
+        {
+            Ok(v) => Ok(v),
+            Err(PostJsonError::Timeout) => {
+                bail!("调用微信 iLink 接口超时（{}s）：{endpoint}", timeout.as_secs())
+            }
+            Err(PostJsonError::Other(err)) => Err(err),
+        }
+    }
+
+    /// 【微信接入】【底层 POST】发送带 iLink 认证头的 JSON 请求，建连或陈旧复用连接中断时短退避重试一次。
     ///
     /// 参数:
+    /// - `http`: 本次请求使用的 HTTP 客户端实例
     /// - `endpoint`: 相对路径（如 `ilink/bot/getupdates`）
     /// - `payload`: 请求体 JSON
-    /// - `timeout`: 请求超时时长
+    /// - `timeout`: 请求总超时时长
+    /// - `retry_stale`: 是否在连接或陈旧 Keep-Alive 中断时重试一次
     ///
     /// 返回:
-    /// - 解析后的响应 JSON
-    async fn post_json(&self, endpoint: &str, payload: Value, timeout: Duration) -> Result<Value> {
+    /// - 成功返回解析后的 JSON；超时返回 `PostJsonError::Timeout`，其余返回 `PostJsonError::Other`
+    async fn post_json_raw(
+        &self,
+        http: &reqwest::Client,
+        endpoint: &str,
+        payload: Value,
+        timeout: Duration,
+        retry_stale: bool,
+    ) -> std::result::Result<Value, PostJsonError> {
         let url = format!("{}/{}", self.base_url, endpoint);
-        let mut last_err = None;
+        let max_attempts = if retry_stale { 2 } else { 1 };
+        let mut last_err: Option<reqwest::Error> = None;
         let mut response = None;
-        // 1. 建连/TLS 握手瞬时失败时短退避重试一次
-        for attempt in 0..2 {
-            match self
-                .http
+
+        // 1. 建连/TLS 握手或复用陈旧 Keep-Alive 连接被对端重置时短退避重试一次
+        for attempt in 0..max_attempts {
+            let headers = self.headers().map_err(PostJsonError::Other)?;
+            match http
                 .post(&url)
-                .headers(self.headers()?)
+                .headers(headers)
                 .json(&payload)
                 .timeout(timeout)
                 .send()
@@ -232,7 +353,10 @@ impl WechatClient {
                     response = Some(resp);
                     break;
                 }
-                Err(err) if attempt == 0 && err.is_connect() => {
+                Err(err) if err.is_timeout() => {
+                    return Err(PostJsonError::Timeout);
+                }
+                Err(err) if attempt + 1 < max_attempts && is_retryable_transport_error(&err) => {
                     last_err = Some(err);
                     tokio::time::sleep(Duration::from_millis(300)).await;
                 }
@@ -242,20 +366,38 @@ impl WechatClient {
                 }
             }
         }
+
         let response = match response {
             Some(resp) => resp,
             None => {
-                return Err(last_err.unwrap())
-                    .with_context(|| format!("调用微信 iLink 接口失败：{endpoint}"));
+                let err = last_err.unwrap();
+                return Err(PostJsonError::Other(
+                    anyhow::Error::new(err)
+                        .context(format!("调用微信 iLink 接口失败：{endpoint}")),
+                ));
             }
         };
+
+        // 2. 读取完整响应体并区分读体超时与网络断开，禁止吞错成空字符串
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = match response.text().await {
+            Ok(text) => text,
+            Err(err) if err.is_timeout() => return Err(PostJsonError::Timeout),
+            Err(err) => {
+                return Err(PostJsonError::Other(
+                    anyhow::Error::new(err)
+                        .context(format!("读取微信接口 {endpoint} 响应体失败")),
+                ));
+            }
+        };
         if !status.is_success() {
-            bail!("微信接口 {endpoint} 返回 HTTP {status}: {body}");
+            return Err(PostJsonError::Other(anyhow::anyhow!(
+                "微信接口 {endpoint} 返回 HTTP {status}: {body}"
+            )));
         }
         serde_json::from_str::<Value>(&body)
             .with_context(|| format!("解析微信接口 {endpoint} 响应失败：{body}"))
+            .map_err(PostJsonError::Other)
     }
 
     fn headers(&self) -> Result<reqwest::header::HeaderMap> {
@@ -274,10 +416,72 @@ impl WechatClient {
 
     fn base_info(&self) -> Value {
         json!({
-            "channel_version": env!("CARGO_PKG_VERSION"),
+            "channel_version": ILINK_CHANNEL_VERSION,
             "bot_agent": DEFAULT_BOT_AGENT,
         })
     }
+}
+
+enum PostJsonError {
+    Timeout,
+    Other(anyhow::Error),
+}
+
+/// 【微信接入】【构造保活 HTTP 客户端】统一启用 TCP Keep-Alive、建连超时与空闲连接回收。
+///
+/// 参数:
+/// - `pool_idle`: 连接池最大空闲保留时长
+/// - `max_idle_per_host`: 单主机最大空闲连接数
+///
+/// 返回:
+/// - 配置完毕的 `reqwest::Client`
+pub(crate) fn build_resilient_http_client(
+    pool_idle: Duration,
+    max_idle_per_host: usize,
+) -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .tcp_keepalive(TCP_KEEPALIVE)
+        .tcp_nodelay(true)
+        .pool_idle_timeout(pool_idle)
+        .pool_max_idle_per_host(max_idle_per_host)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// 【微信接入】【计算动态长轮询超时】根据服务端返回的 `longpolling_timeout_ms` 附加安全宽限缓冲并限幅。
+///
+/// 参数:
+/// - `server_timeout_ms`: 服务端建议的长轮询超时（毫秒）
+///
+/// 返回:
+/// - 客户端应使用的长轮询等待时长（毫秒，限定在 15s~120s 之间）
+pub fn compute_next_poll_timeout_ms(server_timeout_ms: i64) -> Option<u64> {
+    if server_timeout_ms <= 0 {
+        return None;
+    }
+    let adjusted = (server_timeout_ms as u64).saturating_add(LONG_POLL_GRACE_MS);
+    Some(adjusted.clamp(MIN_LONG_POLL_TIMEOUT_MS, MAX_LONG_POLL_TIMEOUT_MS))
+}
+
+/// 判断一次底层 `reqwest` 传输错误是否属于建连瞬断或陈旧 Keep-Alive 连接被对端关闭，可安全短退避重试。
+fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
+    if err.is_timeout() {
+        return false;
+    }
+    if err.is_connect() {
+        return true;
+    }
+    if err.is_request() {
+        let lower = format!("{err:#}").to_ascii_lowercase();
+        return lower.contains("connection closed")
+            || lower.contains("reset by peer")
+            || lower.contains("broken pipe")
+            || lower.contains("incomplete message")
+            || lower.contains("unexpected eof")
+            || lower.contains("channel closed");
+    }
+    false
 }
 
 /// 【微信接入】【错误码提取】检查 iLink 响应中的 `ret` 与 `errcode`，识别非零业务错误（含 -14 会话过期）。
@@ -369,6 +573,15 @@ mod tests {
         assert_eq!(extract_api_error_code(&json!({"ret": 0, "errcode": 0})), None);
         assert_eq!(extract_api_error_code(&json!({"ret": -2})), Some(-2));
         assert_eq!(extract_api_error_code(&json!({"errcode": -14})), Some(-14));
+    }
+
+    #[test]
+    fn adapts_and_clamps_server_longpolling_timeout() {
+        assert_eq!(compute_next_poll_timeout_ms(0), None);
+        assert_eq!(compute_next_poll_timeout_ms(-1), None);
+        assert_eq!(compute_next_poll_timeout_ms(35_000), Some(40_000));
+        assert_eq!(compute_next_poll_timeout_ms(5_000), Some(15_000));
+        assert_eq!(compute_next_poll_timeout_ms(300_000), Some(120_000));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! 【微信接入】【入站消息与媒体解密】解析 iLink 入站消息 JSON，并下载/AES-128-ECB 解密微信图片与附件。
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use aes::cipher::{BlockDecryptMut, KeyInit, block_padding::Pkcs7};
 use anyhow::{Context, Result, bail};
@@ -12,6 +13,8 @@ use crate::clipboard::LoadedImage;
 use super::client::WechatClient;
 
 const MAX_INBOUND_MEDIA_BYTES: usize = 32 * 1024 * 1024;
+const MEDIA_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+const MEDIA_DOWNLOAD_ATTEMPTS: usize = 2;
 
 type Aes128EcbDecryptor = ecb::Decryptor<aes::Aes128>;
 
@@ -115,13 +118,37 @@ pub async fn download_inbound_media(
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("微信媒体缺少可下载参数"))?;
     let url = resolve_download_url(client, download)?;
-    // 1. 拉取 CDN 字节流并做体积上限防护
-    let resp = client
-        .http()
-        .get(&url)
-        .send()
-        .await
-        .context("下载微信附件失败")?;
+    // 1. 拉取 CDN 字节流并做超时、瞬时重试与体积上限防护，避免慢下载永久卡死长轮询
+    let mut last_err = None;
+    let mut resp = None;
+    for attempt in 0..MEDIA_DOWNLOAD_ATTEMPTS {
+        match client
+            .http()
+            .get(&url)
+            .timeout(MEDIA_DOWNLOAD_TIMEOUT)
+            .send()
+            .await
+        {
+            Ok(r) => {
+                resp = Some(r);
+                break;
+            }
+            Err(err) if attempt + 1 < MEDIA_DOWNLOAD_ATTEMPTS => {
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
+        }
+    }
+    let resp = match resp {
+        Some(r) => r,
+        None => {
+            return Err(last_err.unwrap()).context("下载微信附件失败");
+        }
+    };
     if !resp.status().is_success() {
         bail!("下载微信附件返回 HTTP {}", resp.status());
     }
@@ -130,7 +157,7 @@ pub async fn download_inbound_media(
     {
         bail!("微信附件超过 32MB 上限");
     }
-    let mut bytes = resp.bytes().await?.to_vec();
+    let mut bytes = resp.bytes().await.context("读取微信附件内容失败")?.to_vec();
     if bytes.len() > MAX_INBOUND_MEDIA_BYTES {
         bail!("微信附件超过 32MB 上限");
     }

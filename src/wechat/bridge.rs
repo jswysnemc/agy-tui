@@ -1,6 +1,7 @@
 //! 【微信接入】【TUI 异步客户端】负责发现或异步拉起独立的 `agy-tui wechat daemon` 守护进程，
-//! 通过本地 IPC 注册当前 `agy-tui` 实例、同步会话状态、收发微信消息并在断线时自动重连。
+//! 通过本地 IPC 注册当前 `agy-tui` 实例、周期心跳探活、同步会话状态、收发微信消息并在断线时无损重连。
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -22,7 +23,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
 const REGISTER_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const DAEMON_BOOT_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const DAEMON_BOOT_MAX_ATTEMPTS: usize = 30;
-const RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
+const RECONNECT_BACKOFF_BASE_SECS: u64 = 1;
+const RECONNECT_BACKOFF_MAX_SECS: u64 = 10;
+const MAX_PENDING_OUTBOUND: usize = 16;
+const RECONNECT_ERROR_NOTIFY_THRESHOLD: u32 = 3;
 
 /// 注册到 Broker 时携带的当前会话初始元数据。
 #[derive(Debug, Clone)]
@@ -112,6 +118,14 @@ impl WechatBridgeHandle {
             .is_ok()
     }
 
+    /// 通知共享守护进程立即从磁盘热重载最新微信登录凭证（扫码重登录后免重启生效）。
+    ///
+    /// 返回:
+    /// - 成功入队返回 `true`
+    pub fn reload_account(&self) -> bool {
+        self.cmd_tx.send(ClientToBroker::ReloadAccount).is_ok()
+    }
+
     /// 优雅通知 Broker 注销当前实例并关闭本地客户端协程。
     pub fn stop(&self) {
         let _ = self.cmd_tx.send(ClientToBroker::Unregister);
@@ -181,6 +195,9 @@ async fn run_bridge_loop(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut ever_connected = false;
+    let mut consecutive_failures: u32 = 0;
+    let mut force_respawn = false;
+    let mut pending_outbound: VecDeque<ClientToBroker> = VecDeque::new();
 
     loop {
         if *shutdown_rx.borrow() {
@@ -192,24 +209,33 @@ async fn run_bridge_loop(
             break;
         }
 
-        // 2. 尝试连接既有 Broker，不存在或不可达时异步拉起独立守护进程
-        let connected = match connect_or_spawn_broker(&state_dir, &mut shutdown_rx).await {
-            Ok(Some(pair)) => pair,
-            Ok(None) => break,
-            Err(err) => {
-                let _ = event_tx.send(WechatEvent::StatusChanged(WechatBridgeState::Error(
-                    format!("{err:#}"),
-                )));
-                sleep_or_shutdown(&mut shutdown_rx, RECONNECT_BACKOFF).await;
-                continue;
-            }
-        };
+        // 2. 尝试连接既有 Broker；不可达或上次握手遇到失效端点时异步拉起新守护进程
+        let connected =
+            match connect_or_spawn_broker(&state_dir, force_respawn, &mut shutdown_rx).await {
+                Ok(Some(pair)) => {
+                    force_respawn = false;
+                    pair
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    if !ever_connected || consecutive_failures >= RECONNECT_ERROR_NOTIFY_THRESHOLD {
+                        let _ = event_tx.send(WechatEvent::StatusChanged(WechatBridgeState::Error(
+                            format!("{err:#}"),
+                        )));
+                    }
+                    let delay = compute_reconnect_backoff(consecutive_failures);
+                    sleep_or_shutdown(&mut shutdown_rx, delay).await;
+                    continue;
+                }
+            };
 
-        // 3. 建立单次会话连接并收发帧；若非主动停机断开则自动重连
+        // 3. 建立单次会话连接并收发帧；断线后暂存未送达出站帧并指数退避重连
         match run_connected_session(
             connected.0,
             connected.1,
             &mut meta,
+            &mut pending_outbound,
             &event_tx,
             &mut cmd_rx,
             &mut shutdown_rx,
@@ -219,22 +245,28 @@ async fn run_bridge_loop(
             Ok(SessionExit::RequestedShutdown) => break,
             Ok(SessionExit::Disconnected) => {
                 ever_connected = true;
+                consecutive_failures = 1;
                 if *shutdown_rx.borrow() {
                     break;
                 }
                 let _ = event_tx.send(WechatEvent::StatusChanged(WechatBridgeState::Starting));
-                sleep_or_shutdown(&mut shutdown_rx, RECONNECT_BACKOFF).await;
+                let delay = compute_reconnect_backoff(consecutive_failures);
+                sleep_or_shutdown(&mut shutdown_rx, delay).await;
             }
             Err(err) => {
                 if *shutdown_rx.borrow() {
                     break;
                 }
-                if !ever_connected {
+                // 注册握手失败说明 broker.json 指向失效端口或失活进程，下轮强制拉起新守护
+                force_respawn = true;
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                if !ever_connected || consecutive_failures >= RECONNECT_ERROR_NOTIFY_THRESHOLD {
                     let _ = event_tx.send(WechatEvent::StatusChanged(WechatBridgeState::Error(
                         format!("{err:#}"),
                     )));
                 }
-                sleep_or_shutdown(&mut shutdown_rx, RECONNECT_BACKOFF).await;
+                let delay = compute_reconnect_backoff(consecutive_failures);
+                sleep_or_shutdown(&mut shutdown_rx, delay).await;
             }
         }
     }
@@ -249,10 +281,12 @@ async fn run_connected_session(
     stream: TcpStream,
     token: String,
     meta: &mut InitialSessionMeta,
+    pending_outbound: &mut VecDeque<ClientToBroker>,
     event_tx: &mpsc::UnboundedSender<WechatEvent>,
     cmd_rx: &mut mpsc::UnboundedReceiver<ClientToBroker>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<SessionExit> {
+    let _ = stream.set_nodelay(true);
     let (read_half, mut write_half) = stream.into_split();
     let mut lines = BufReader::new(read_half).lines();
 
@@ -277,7 +311,7 @@ async fn run_connected_session(
         serde_json::from_str(&first_line).context("解析微信守护注册响应失败")?;
     let BrokerToClient::Registered {
         instance_id,
-        account_id,
+        mut account_id,
         ..
     } = first_frame
     else {
@@ -289,7 +323,20 @@ async fn run_connected_session(
         account_id: account_id.clone(),
     }));
 
-    // 2. 双向转发主循环：上行同步状态与出站消息，下行接收路由入站消息与守护告警
+    // 2. 重连成功后先冲刷上次断线时暂存的出站帧，避免回复或热重载通知丢失
+    while let Some(queued) = pending_outbound.pop_front() {
+        if write_frame(&mut write_half, &queued).await.is_err() {
+            pending_outbound.push_front(queued);
+            return Ok(SessionExit::Disconnected);
+        }
+    }
+
+    // 3. 双向转发主循环：上行同步状态与出站消息，下行接收路由入站消息，周期发送 Ping/Pong 探活
+    let mut heartbeat_tick = tokio::time::interval(HEARTBEAT_INTERVAL);
+    heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    heartbeat_tick.tick().await;
+    let mut pong_deadline: Option<tokio::time::Instant> = None;
+
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -297,6 +344,18 @@ async fn run_connected_session(
                     let _ = write_frame(&mut write_half, &ClientToBroker::Unregister).await;
                     return Ok(SessionExit::RequestedShutdown);
                 }
+            }
+            _ = heartbeat_tick.tick() => {
+                if pong_deadline.is_none() {
+                    if write_frame(&mut write_half, &ClientToBroker::Ping).await.is_err() {
+                        return Ok(SessionExit::Disconnected);
+                    }
+                    pong_deadline = Some(tokio::time::Instant::now() + HEARTBEAT_TIMEOUT);
+                }
+            }
+            _ = sleep_until_opt(pong_deadline) => {
+                // 心跳超期无应答，判定本地守护僵死并触发重连或重启
+                return Ok(SessionExit::Disconnected);
             }
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else {
@@ -322,11 +381,11 @@ async fn run_connected_session(
                 }
                 let is_unregister = matches!(cmd, ClientToBroker::Unregister);
                 if write_frame(&mut write_half, &cmd).await.is_err() {
-                    return Ok(if is_unregister {
-                        SessionExit::RequestedShutdown
-                    } else {
-                        SessionExit::Disconnected
-                    });
+                    if is_unregister {
+                        return Ok(SessionExit::RequestedShutdown);
+                    }
+                    stash_retryable_cmd(pending_outbound, cmd);
+                    return Ok(SessionExit::Disconnected);
                 }
                 if is_unregister {
                     return Ok(SessionExit::RequestedShutdown);
@@ -336,6 +395,8 @@ async fn run_connected_session(
                 let Ok(Some(line)) = next_line else {
                     return Ok(SessionExit::Disconnected);
                 };
+                // 收到守护侧任意有效帧均证明链路存活，清除挂起的心跳超时
+                pong_deadline = None;
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -364,8 +425,21 @@ async fn run_connected_session(
                             return Ok(SessionExit::RequestedShutdown);
                         }
                     }
-                    BrokerToClient::DaemonStatus { expired, message } => {
-                        let st = if expired {
+                    BrokerToClient::DaemonStatus {
+                        healthy,
+                        expired,
+                        account_id: updated_acc,
+                        message,
+                    } => {
+                        if let Some(acc) = updated_acc.filter(|s| !s.trim().is_empty()) {
+                            account_id = acc;
+                        }
+                        let st = if healthy {
+                            WechatBridgeState::Running {
+                                instance_id,
+                                account_id: account_id.clone(),
+                            }
+                        } else if expired {
                             WechatBridgeState::SessionExpired {
                                 account_id: account_id.clone(),
                             }
@@ -377,23 +451,49 @@ async fn run_connected_session(
                     BrokerToClient::OutboundError { error } => {
                         let _ = event_tx.send(WechatEvent::OutboundError(error));
                     }
-                    BrokerToClient::Registered { .. } => {}
+                    BrokerToClient::Pong | BrokerToClient::Registered { .. } => {}
                 }
             }
         }
     }
 }
 
-/// 尝试连接已有 Broker；不可达时拉起独立 `agy-tui wechat daemon` 子进程并等待其就绪。
+/// 在断线瞬间保留重要出站或凭证热重载指令，供重连成功后补发。
+fn stash_retryable_cmd(queue: &mut VecDeque<ClientToBroker>, cmd: ClientToBroker) {
+    if !matches!(
+        cmd,
+        ClientToBroker::SendOutbound { .. }
+            | ClientToBroker::SendDirect { .. }
+            | ClientToBroker::ReloadAccount
+    ) {
+        return;
+    }
+    while queue.len() >= MAX_PENDING_OUTBOUND {
+        queue.pop_front();
+    }
+    queue.push_back(cmd);
+}
+
+/// 尝试连接已有 Broker；不可达或需要强制重建时拉起独立 `agy-tui wechat daemon` 子进程并等待其就绪。
 async fn connect_or_spawn_broker(
     state_dir: &Path,
+    force_respawn: bool,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<Option<(TcpStream, String)>> {
-    if let Some(pair) = try_connect_existing(state_dir).await {
+    let previous_ep = load_broker_endpoint(state_dir).ok().flatten();
+    if !force_respawn
+        && let Some(pair) = try_connect_existing(state_dir, None).await
+    {
         return Ok(Some(pair));
     }
 
     spawn_detached_daemon()?;
+
+    let ignored = if force_respawn {
+        previous_ep.map(|ep| (ep.port, ep.token))
+    } else {
+        None
+    };
 
     for _ in 0..DAEMON_BOOT_MAX_ATTEMPTS {
         if *shutdown_rx.borrow() {
@@ -403,16 +503,29 @@ async fn connect_or_spawn_broker(
         if *shutdown_rx.borrow() {
             return Ok(None);
         }
-        if let Some(pair) = try_connect_existing(state_dir).await {
+        if let Some(pair) = try_connect_existing(state_dir, ignored.as_ref()).await {
             return Ok(Some(pair));
         }
     }
     bail!("启动微信守护进程超时，请检查账号凭证或手动运行 `agy-tui wechat status`")
 }
 
-async fn try_connect_existing(state_dir: &Path) -> Option<(TcpStream, String)> {
+async fn try_connect_existing(
+    state_dir: &Path,
+    ignore_endpoint: Option<&(u16, String)>,
+) -> Option<(TcpStream, String)> {
     let ep = load_broker_endpoint(state_dir).ok()??;
     if ep.port == 0 || ep.token.trim().is_empty() {
+        return None;
+    }
+    if let Some((bad_port, bad_token)) = ignore_endpoint
+        && ep.port == *bad_port
+        && ep.token == *bad_token
+    {
+        return None;
+    }
+    // 1. Unix 下先校验守护 PID 是否仍存活，直接跳过陈旧 broker.json 避免误连被复用的端口
+    if !is_pid_alive(ep.pid) {
         return None;
     }
     let stream = tokio::time::timeout(
@@ -425,8 +538,25 @@ async fn try_connect_existing(state_dir: &Path) -> Option<(TcpStream, String)> {
     Some((stream, ep.token))
 }
 
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let res = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if res == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+fn is_pid_alive(pid: u32) -> bool {
+    pid != 0
+}
+
 /// 【微信接入】【脱离终端拉起守护】以独立会话进程方式启动 `agy-tui wechat daemon`，
-/// 避免首个 `agy-tui` 退出时连带杀死仍在服务其他实例的共享守护进程。
+/// 并通过轻量回收线程等待退出，避免首个 `agy-tui` 退出影响守护或残留僵尸进程。
 fn spawn_detached_daemon() -> Result<()> {
     let exe = std::env::current_exe().context("无法获取当前 agy-tui 可执行文件路径")?;
     let mut cmd = std::process::Command::new(exe);
@@ -456,8 +586,22 @@ fn spawn_detached_daemon() -> Result<()> {
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
 
-    let _child = cmd.spawn().context("无法拉起独立微信守护进程")?;
+    let mut child = cmd.spawn().context("无法拉起独立微信守护进程")?;
+    let _ = std::thread::Builder::new()
+        .name("wechat-daemon-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
     Ok(())
+}
+
+/// 计算本地桥接重连的指数退避时长（1s -> 2s -> 4s -> 8s -> 10s）。
+fn compute_reconnect_backoff(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(4);
+    let secs = RECONNECT_BACKOFF_BASE_SECS
+        .saturating_mul(1u64 << shift)
+        .min(RECONNECT_BACKOFF_MAX_SECS);
+    Duration::from_secs(secs)
 }
 
 async fn write_frame(
@@ -471,9 +615,53 @@ async fn write_frame(
     Ok(())
 }
 
+async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(dl) => tokio::time::sleep_until(dl).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 async fn sleep_or_shutdown(shutdown_rx: &mut watch::Receiver<bool>, delay: Duration) {
     tokio::select! {
         _ = shutdown_rx.changed() => {}
         _ = tokio::time::sleep(delay) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_backoff_grows_exponentially_with_cap() {
+        assert_eq!(compute_reconnect_backoff(1), Duration::from_secs(1));
+        assert_eq!(compute_reconnect_backoff(2), Duration::from_secs(2));
+        assert_eq!(compute_reconnect_backoff(3), Duration::from_secs(4));
+        assert_eq!(compute_reconnect_backoff(4), Duration::from_secs(8));
+        assert_eq!(compute_reconnect_backoff(5), Duration::from_secs(10));
+        assert_eq!(compute_reconnect_backoff(20), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn stashes_only_retryable_outbound_and_reload_cmds_with_cap() {
+        let mut q = VecDeque::new();
+        stash_retryable_cmd(&mut q, ClientToBroker::Ping);
+        assert!(q.is_empty());
+
+        for i in 0..(MAX_PENDING_OUTBOUND + 4) {
+            stash_retryable_cmd(
+                &mut q,
+                ClientToBroker::SendOutbound {
+                    kind: OutboundKind::TurnReply,
+                    text: format!("msg-{i}"),
+                },
+            );
+        }
+        assert_eq!(q.len(), MAX_PENDING_OUTBOUND);
+        match q.front() {
+            Some(ClientToBroker::SendOutbound { text, .. }) => assert_eq!(text, "msg-4"),
+            other => panic!("unexpected front item: {other:?}"),
+        }
     }
 }
