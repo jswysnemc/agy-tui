@@ -37,14 +37,27 @@ impl App {
                 self.selection = None;
                 self.hover = HoverTarget::None;
                 self.dragging = false;
-                self.scroll_up(3);
+                if rect_contains(self.last_hits.sidebar.area, mouse.column, mouse.row)
+                    && self.last_hits.sidebar.max_scroll > 0
+                {
+                    self.sidebar_scroll = self.sidebar_scroll.saturating_sub(3);
+                } else {
+                    self.scroll_up(3);
+                }
                 true
             }
             MouseEventKind::ScrollDown => {
                 self.selection = None;
                 self.hover = HoverTarget::None;
                 self.dragging = false;
-                self.scroll_down(3);
+                if rect_contains(self.last_hits.sidebar.area, mouse.column, mouse.row)
+                    && self.last_hits.sidebar.max_scroll > 0
+                {
+                    self.sidebar_scroll =
+                        (self.sidebar_scroll + 3).min(self.last_hits.sidebar.max_scroll);
+                } else {
+                    self.scroll_down(3);
+                }
                 true
             }
             MouseEventKind::Down(MouseButton::Left) => {
@@ -105,6 +118,7 @@ impl App {
                 if self.dragging_scrollbar {
                     self.dragging_scrollbar = false;
                     self.scroll_to_scrollbar_row(row);
+                    self.hover = self.resolve_hover_target(col, row);
                     return true;
                 }
                 if self.dragging {
@@ -162,11 +176,17 @@ impl App {
         {
             return HoverTarget::HomeSession(sid.clone());
         }
-        // 1. 顶部黏性用户条、底部停靠任务条、「回到底部」按钮与底栏用量单元格
+        // 1. 顶部右侧 `more` 弹窗入口、顶部黏性用户条、正文右侧滚动条、底部停靠任务条、「回到底部」按钮与底栏芯片
+        if rect_contains(self.last_hits.sticky_prompt.more_area, col, row) {
+            return HoverTarget::TopMore;
+        }
         if let Some(eid) = self.last_hits.sticky_prompt.entry_id
             && rect_contains(self.last_hits.sticky_prompt.area, col, row)
         {
             return HoverTarget::StickyUserPrompt(eid);
+        }
+        if rect_contains(self.last_hits.scrollbar, col, row) {
+            return HoverTarget::Scrollbar;
         }
         if rect_contains(self.last_hits.todo_bar_toggle, col, row) {
             return HoverTarget::TodoBarToggle;
@@ -174,10 +194,13 @@ impl App {
         if rect_contains(self.last_hits.bottom_button, col, row) {
             return HoverTarget::BottomButton;
         }
-        if rect_contains(self.last_hits.usage_cell, col, row) {
+        if let Some(chip) = self.last_hits.footer.hit_chip(col, row) {
+            return HoverTarget::FooterChip(chip);
+        }
+        if rect_contains(self.last_hits.footer.usage_cell, col, row) {
             return HoverTarget::UsageCell;
         }
-        // 2. 右侧边栏紧凑交互项（任务清单、子代理、后台任务、上下文进度区、跳转消息、最近会话）
+        // 2. 右侧边栏紧凑交互项（待办、子代理、后台任务、上下文进度区、最近会话）
         let side = &self.last_hits.sidebar;
         if side.area.width > 0 && col >= side.area.x && col < side.area.right() {
             if rect_contains(side.todo_area, col, row) {
@@ -191,9 +214,6 @@ impl App {
             }
             if rect_contains(side.context_area, col, row) {
                 return HoverTarget::SidebarContext;
-            }
-            if let Some((_, eid)) = side.jump_rows.iter().find(|(y, _)| *y == row) {
-                return HoverTarget::SidebarJump(*eid);
             }
             if let Some((_, sid)) = side.session_rows.iter().find(|(y, _)| *y == row) {
                 return HoverTarget::SidebarSession(sid.clone());
@@ -353,8 +373,11 @@ impl App {
                     self.open_config_picker("thought_level", "选择思考等级", PickerKind::Effort)
                 }
                 HomeAction::Mode => self.open_mode_picker(),
+                HomeAction::Queue => self.open_queue_picker(),
                 HomeAction::Resume => self.open_resume_picker(),
                 HomeAction::Theme => self.open_theme_picker(),
+                HomeAction::Todos => self.open_todos_picker(),
+                HomeAction::Thought => self.open_thought_picker(),
                 HomeAction::Help => self.open_help_picker(),
             }
             return;
@@ -368,6 +391,11 @@ impl App {
             .cloned()
         {
             self.load_session(sid);
+            return;
+        }
+        // 0.35 顶部右侧 `more` 按钮点击打开用户消息跳转弹窗
+        if rect_contains(self.last_hits.sticky_prompt.more_area, col, row) {
+            self.open_user_messages_picker();
             return;
         }
         // 0.4 顶部黏性上条用户消息点击展开并跳转至完整用户消息位置
@@ -411,14 +439,27 @@ impl App {
             self.jump_to_bottom();
             return;
         }
-        if rect_contains(self.last_hits.usage_cell, col, row)
+        if let Some(chip) = self.last_hits.footer.hit_chip(col, row) {
+            match chip {
+                crate::ui::FooterChip::Model => {
+                    self.open_config_picker("model", "选择模型", PickerKind::Model)
+                }
+                crate::ui::FooterChip::Effort => {
+                    self.open_config_picker("thought_level", "选择思考等级", PickerKind::Effort)
+                }
+                crate::ui::FooterChip::Mode => self.open_mode_picker(),
+                crate::ui::FooterChip::Queue => self.open_queue_picker(),
+            }
+            return;
+        }
+        if rect_contains(self.last_hits.footer.usage_cell, col, row)
             || rect_contains(self.last_hits.sidebar.context_area, col, row)
         {
             self.open_status_picker();
             return;
         }
 
-        // 1. 点击侧边栏后台任务 / 跳转消息 / 切换最近会话
+        // 1. 点击侧边栏后台任务 / 切换最近会话
         if self.last_hits.sidebar.area.width > 0
             && col >= self.last_hits.sidebar.area.x
             && col < self.last_hits.sidebar.area.right()
@@ -427,19 +468,6 @@ impl App {
                 .last_hits
                 .sidebar
                 .bg_rows
-                .iter()
-                .find(|(y, _)| *y == row)
-            {
-                if let Some(&target_row) = self.last_hits.entry_starts.get(eid) {
-                    self.auto_follow = false;
-                    self.scroll = target_row;
-                }
-                return;
-            }
-            if let Some((_, eid)) = self
-                .last_hits
-                .sidebar
-                .jump_rows
                 .iter()
                 .find(|(y, _)| *y == row)
             {
@@ -493,7 +521,7 @@ impl App {
 
 
     /// 打开指定用户消息中的图片（优先打开本地原路径，仅有内存 Base64 时自动落盘临时文件再交由 xdg-open）。
-    fn open_user_image_entry(&mut self, entry_id: u64, image_index: usize) {
+    pub(super) fn open_user_image_entry(&mut self, entry_id: u64, image_index: usize) {
         let Some(chip) = self.transcript.user_image_chip(entry_id, image_index).cloned() else {
             return;
         };
@@ -523,7 +551,7 @@ impl App {
                     .mime_type
                     .clone()
                     .unwrap_or_else(|| "image/png".to_string()),
-                data: data.to_string(),
+                data: std::sync::Arc::from(data),
                 path: None,
             };
             let tmp = std::env::temp_dir()
@@ -538,7 +566,7 @@ impl App {
     }
 
     /// 打开指定工具条目中的图片（优先打开本地路径，仅有内存 Base64 时落盘临时文件交由 xdg-open 打开）。
-    fn open_tool_image_entry(&mut self, entry_id: u64, image_index: usize) {
+    pub(super) fn open_tool_image_entry(&mut self, entry_id: u64, image_index: usize) {
         let Some(img) = self.transcript.tool_image_item(entry_id, image_index).cloned() else {
             return;
         };
@@ -568,7 +596,7 @@ impl App {
                     .mime_type
                     .clone()
                     .unwrap_or_else(|| "image/png".to_string()),
-                data: data.to_string(),
+                data: std::sync::Arc::from(data),
                 path: None,
             };
             let tmp = std::env::temp_dir()
@@ -580,85 +608,6 @@ impl App {
             }
         }
         self.toast("图片原文件不可用", true);
-    }
-
-    /// 【正文】【执行操作条按钮】按屏幕坐标命中并触发行内展开/查看完整文件/收起按钮。
-    fn click_inline_button_at(&mut self, col: u16, row: u16) -> bool {
-        if !rect_contains(self.last_hits.body_text, col, row) {
-            return false;
-        }
-        let Some((entry_id, buttons)) = self.last_hits.inline_buttons.get(&row).cloned() else {
-            return false;
-        };
-        let rel_col = col.saturating_sub(self.last_hits.body.x);
-        let Some(btn) = buttons
-            .iter()
-            .find(|b| rel_col >= b.col_start && rel_col < b.col_end)
-        else {
-            return false;
-        };
-
-        // 1. 固定视口起点，避免展开或收起时将当前阅读位置推离屏幕
-        if self.auto_follow {
-            self.scroll = self
-                .last_hits
-                .total_body_rows
-                .saturating_sub(self.last_hits.visible_body_rows);
-        }
-        self.auto_follow = false;
-        self.selection = None;
-        self.hover = HoverTarget::None;
-
-        // 2. 按按钮语义执行对应操作
-        match btn.action {
-            crate::ui::rows::InlineAction::RevealStep { section, step } => {
-                self.transcript.reveal_fold_by(entry_id, section, step, false);
-            }
-            crate::ui::rows::InlineAction::RevealAll { section } => {
-                self.transcript.reveal_fold(entry_id, section, true);
-            }
-            crate::ui::rows::InlineAction::ReadFullFile => {
-                self.transcript.enable_read_full_file(entry_id);
-            }
-            crate::ui::rows::InlineAction::CollapseEntry => {
-                self.transcript.set_entry_expanded(entry_id, false);
-                if let Some(&start) = self.last_hits.entry_starts.get(&entry_id)
-                    && self.scroll > start
-                {
-                    self.scroll = start;
-                }
-            }
-            crate::ui::rows::InlineAction::ToggleUserImages => {
-                self.transcript.toggle_user_images_all(entry_id);
-            }
-            crate::ui::rows::InlineAction::OpenUserImage { image_index } => {
-                self.open_user_image_entry(entry_id, image_index);
-            }
-            crate::ui::rows::InlineAction::ToggleToolImages => {
-                self.transcript.toggle_tool_images_collapsed(entry_id);
-            }
-            crate::ui::rows::InlineAction::OpenToolImage { image_index } => {
-                self.open_tool_image_entry(entry_id, image_index);
-            }
-        }
-        true
-    }
-
-    /// 【正文】【展开折叠行】右键点击整条折叠行时展开该分区全部剩余内容。
-    fn reveal_fold_at(&mut self, col: u16, row: u16, all: bool) -> bool {
-        if !rect_contains(self.last_hits.body_text, col, row) {
-            return false;
-        }
-        let Some(&(entry, section)) = self.last_hits.fold_rows.get(&row) else { return false };
-        // 1. 固定当前视口起点，新增内容不会把点击位置推离屏幕
-        if self.auto_follow {
-            self.scroll = self.last_hits.total_body_rows.saturating_sub(self.last_hits.visible_body_rows);
-        }
-        self.auto_follow = false;
-        self.selection = None;
-        self.hover = HoverTarget::None;
-        self.transcript.reveal_fold(entry, section, all);
-        true
     }
 
     fn jump_to_bottom(&mut self) {

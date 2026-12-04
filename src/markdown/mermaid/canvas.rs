@@ -255,6 +255,12 @@ impl Canvas {
         }
         let right = x + w - 1;
         let bottom = y + h - 1;
+        // 先清空框内格，避免先绘制的连线从节点内部透出
+        for row in (y + 1)..bottom {
+            for col in (x + 1)..right {
+                self.clear_cell(col, row);
+            }
+        }
         let (tl, tr, bl, br) = if rounded {
             ('╭', '╮', '╰', '╯')
         } else {

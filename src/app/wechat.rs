@@ -44,7 +44,7 @@ impl WechatLoginOverlay {
     }
 
     #[cfg(test)]
-    pub(super) fn new_for_test(
+    pub(crate) fn new_for_test(
         phase: WechatLoginPhase,
         qr_url: String,
         qr_lines: Vec<String>,

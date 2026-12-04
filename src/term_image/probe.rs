@@ -25,11 +25,7 @@ const KITTY_QUERY_ID: u32 = 314_159_265;
 #[cfg(not(windows))]
 const KITTY_QUERY: &[u8] = b"\x1b_Gi=314159265,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\";
 #[cfg(not(windows))]
-const CELL_SIZE_QUERY: &[u8] = b"\x1b[16t";
-#[cfg(not(windows))]
 const PROBE_TIMEOUT: Duration = Duration::from_millis(200);
-#[cfg(not(windows))]
-const CELL_PROBE_TIMEOUT: Duration = Duration::from_millis(120);
 
 /// 启动探针缓存的终端图形能力与格像素尺寸。
 #[derive(Clone, Copy, Default)]
@@ -119,24 +115,19 @@ pub fn initialize_terminal_graphics() -> Vec<Event> {
         }
 
         let need_kitty_probe = !known_kitty_graphics_env() && !supports_sixel_env();
-        let need_cell_probe = ioctl_cell_pixel_size().is_none();
-        if !need_kitty_probe && !need_cell_probe {
+        // crossterm 0.28 解析器会丢弃 CSI 16t 应答，Unix 格像素仅依赖 ioctl(TIOCGWINSZ) 与默认回退，
+        // 避免无谓空等 120ms 启动超时。
+        if !need_kitty_probe {
             let _ = PROBED.set(ProbedCapabilities::default());
             return Vec::new();
         }
 
-        // 3. 在 raw mode 下同步完成有界探测（仅 120~200ms 上限），避免与后台读线程竞争 /dev/tty
+        // 3. 在 raw mode 下同步完成有界 Kitty 探针（仅 200ms 上限），避免与后台读线程竞争 /dev/tty
         let mut response = ProbeResponse::new(KITTY_QUERY_ID);
         let mut caps = ProbedCapabilities::default();
         if let Ok(_guard) = RawModeGuard::enable() {
-            if need_kitty_probe {
-                caps.kitty = Some(run_kitty_query(&mut response).unwrap_or(false));
-                response.finish_query();
-            }
-            if need_cell_probe {
-                caps.cell_size = run_cell_size_query(&mut response).ok().flatten();
-                response.finish_query();
-            }
+            caps.kitty = Some(run_kitty_query(&mut response).unwrap_or(false));
+            response.finish_query();
         }
         let _ = PROBED.set(caps);
         response.into_input()
@@ -164,23 +155,6 @@ fn run_kitty_query(response: &mut ProbeResponse) -> io::Result<bool> {
         }
     }
     Ok(false)
-}
-
-#[cfg(not(windows))]
-fn run_cell_size_query(response: &mut ProbeResponse) -> io::Result<Option<(usize, usize)>> {
-    let mut out = io::stdout();
-    out.write_all(CELL_SIZE_QUERY)?;
-    out.flush()?;
-    let deadline = Instant::now() + CELL_PROBE_TIMEOUT;
-    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-        if !event::poll(remaining)? {
-            break;
-        }
-        if let Some(ProbeReply::CellSize(w, h)) = response.push(event::read()?) {
-            return Ok(Some(normalize_mono_cell_pixels(w, h)));
-        }
-    }
-    Ok(None)
 }
 
 #[cfg(not(windows))]
@@ -264,32 +238,31 @@ pub fn known_kitty_graphics_from_env(
     term: Option<&str>,
     term_program: Option<&str>,
 ) -> bool {
-    // 1. 显式 KITTY_WINDOW_ID 优先
-    if kitty_window_id {
-        return true;
-    }
-    // 2. tmux/zellij/screen 默认不透传图形 APC，优先降级为真彩半块避免吞图或乱码
+    // 1. tmux/zellij/screen 默认不透传图形 APC，必须先于 KITTY_WINDOW_ID 拦截并降级为真彩半块
     if multiplexer {
         return false;
     }
-    // 3. 识别 Kitty / Ghostty / Foot 专用 terminfo
+    // 2. 显式 KITTY_WINDOW_ID 直接命中
+    if kitty_window_id {
+        return true;
+    }
+    // 3. 识别 Kitty / Ghostty 专用 terminfo（注意：foot 仅支持 Sixel，不支持 Kitty Graphics）
     if let Some(term) = term.map(str::trim).filter(|s| !s.is_empty()) {
         let lower = term.to_ascii_lowercase();
         if lower == "kitty"
             || lower.contains("xterm-kitty")
             || lower.starts_with("xterm-ghostty")
-            || lower.starts_with("foot")
         {
             return true;
         }
     }
-    // 4. 大小写不敏感匹配已知支持 Kitty 图形协议的现代终端（含 Windows/WSL ELYTerminal）
+    // 4. 大小写不敏感匹配已知原生支持 Kitty 图形协议的现代终端（含 WezTerm 与 ELYTerminal）
     let Some(program) = term_program.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
     matches!(
         program.to_ascii_lowercase().as_str(),
-        "elyterminal" | "ghostty" | "kitty" | "foot" | "konsole" | "rio"
+        "elyterminal" | "ghostty" | "kitty" | "wezterm" | "konsole" | "rio"
     )
 }
 
@@ -309,7 +282,7 @@ fn supports_iterm_inline_image() -> bool {
         return false;
     }
     std::env::var("TERM_PROGRAM")
-        .map(|p| matches!(p.as_str(), "iTerm.app" | "WezTerm"))
+        .map(|p| matches!(p.as_str(), "iTerm.app"))
         .unwrap_or(false)
 }
 
@@ -317,8 +290,21 @@ fn supports_sixel_env() -> bool {
     if in_legacy_multiplexer() {
         return false;
     }
+    if std::env::var_os("WT_SESSION").is_some() {
+        return true;
+    }
+    if std::env::var("TERM")
+        .map(|t| t.to_ascii_lowercase().starts_with("foot"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
     std::env::var("TERM_PROGRAM")
-        .map(|p| p.eq_ignore_ascii_case("Windows_Terminal") || p.eq_ignore_ascii_case("mintty"))
+        .map(|p| {
+            p.eq_ignore_ascii_case("Windows_Terminal")
+                || p.eq_ignore_ascii_case("mintty")
+                || p.eq_ignore_ascii_case("foot")
+        })
         .unwrap_or(false)
 }
 
@@ -373,5 +359,35 @@ pub fn normalize_mono_cell_pixels(cell_pw: usize, cell_ph: usize) -> (usize, usi
         (cw, cw * 2)
     } else {
         (cw, ch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kitty_probe_blocks_multiplexer_excludes_foot_and_includes_wezterm() {
+        // 1. 即使存在 KITTY_WINDOW_ID，复用器（tmux/screen）环境下也必须禁用原生 Kitty
+        assert!(!known_kitty_graphics_from_env(
+            true,
+            true,
+            Some("xterm-kitty"),
+            Some("kitty"),
+        ));
+        // 2. foot 仅支持 Sixel，不得被误判为 Kitty
+        assert!(!known_kitty_graphics_from_env(
+            false,
+            false,
+            Some("foot"),
+            Some("foot"),
+        ));
+        // 3. WezTerm 原生支持 Kitty Graphics 协议
+        assert!(known_kitty_graphics_from_env(
+            false,
+            false,
+            Some("xterm-256color"),
+            Some("WezTerm"),
+        ));
     }
 }

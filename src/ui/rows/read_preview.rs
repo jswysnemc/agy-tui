@@ -352,6 +352,7 @@ pub(super) fn push_read_preview_rows(
     preview: &ReadPreview,
     width: u16,
     max_visual_lines: usize,
+    tool_labels: super::ToolLabelStyle,
     out: &mut Vec<RenderRow>,
 ) {
     let max_no = preview
@@ -370,7 +371,12 @@ pub(super) fn push_read_preview_rows(
 
     let mut emitted = 0usize;
     let mut omitted = 0usize;
-    for line in &preview.lines {
+    for (idx, line) in preview.lines.iter().enumerate() {
+        // 达到可视行数上限后立即停止语法高亮与折行，直接统计剩余源行数
+        if emitted >= max_visual_lines {
+            omitted += preview.lines.len() - idx;
+            break;
+        }
         let expanded = crate::sanitize::sanitize_code_line(&line.text, 4);
         let pieces = hl.line(&expanded);
         let pieces = if pieces.is_empty() {
@@ -432,6 +438,8 @@ pub(super) fn push_read_preview_rows(
             fold: (omitted > 0).then_some((FoldSection::ToolReadPreview, omitted)),
             show_full_file: preview.can_view_full_file,
             show_collapse: true,
+            width,
+            tool_labels,
         },
     ) {
         out.push(bar);

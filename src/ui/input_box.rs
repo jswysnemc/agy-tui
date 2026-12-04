@@ -8,7 +8,6 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{PendingImage, QueuedMode};
-use crate::background::BackgroundTask;
 use crate::input::{AtomKind, AtomSpan, InputEditor};
 use crate::linebreak;
 use crate::term_image::{
@@ -17,7 +16,8 @@ use crate::term_image::{
 };
 use crate::theme;
 
-use super::{HoverTarget, ViewState, activity, input_text_width};
+use super::input_text_width;
+use super::pulse_line::draw_scrollbar;
 
 /// 输入框顶部单张缩略图卡片的屏幕命中热区。
 #[derive(Debug, Clone)]
@@ -82,7 +82,7 @@ fn visible_composer_tiles(avail_cols: usize, total: usize) -> (usize, usize) {
 fn pending_image_to_source(img: &PendingImage) -> ImageSource {
     ImageSource::Base64 {
         mime_type: img.image.mime_type.clone(),
-        data: img.image.base64_data.clone(),
+        data: std::sync::Arc::from(img.image.base64_data.as_str()),
         path: img.image.path.clone(),
     }
 }
@@ -112,10 +112,36 @@ pub(super) fn draw_input_box(
     let total_lines = vlines.len();
     let overflowing = total_lines > visible_h && visible_h > 0;
 
+    let is_steer_busy = status.busy && status.queued_mode == QueuedMode::SendImmediately;
+    let border_style = if !show_cursor {
+        theme::faint()
+    } else if is_steer_busy {
+        theme::warn()
+    } else {
+        theme::faint()
+    };
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(theme::faint());
+        .border_style(border_style);
+
+    // 先确定右标题及其占宽，再按剩余宽度计算左标题预算，杜绝中窄屏左右标题重叠
+    let right_title: Option<(String, Style)> = if !status.pending_images.is_empty() {
+        let badge = if strip_h > 0 && area.width >= 52 {
+            format!(" 已附 {} 张图片 · 左键查看/右键移除 ", status.pending_images.len())
+        } else {
+            format!(" 已附 {} 张图片 ", status.pending_images.len())
+        };
+        Some((badge, theme::md_image()))
+    } else if status.queued_count > 1 && area.width >= 58 {
+        Some((" Ctrl+S 立即插话 · ↑ 撤回 ".to_string(), theme::dim()))
+    } else {
+        None
+    };
+    let right_w = right_title
+        .as_ref()
+        .map_or(0, |(t, _)| u16::try_from(t.width()).unwrap_or(0));
+
     if overflowing {
         let label = if status.queued_count > 0 {
             format!(" 第 {}/{total_lines} 行 · 队列 {} 条 ", cur_row + 1, status.queued_count)
@@ -124,12 +150,19 @@ pub(super) fn draw_input_box(
         };
         block = block.title_top(Line::styled(label, theme::dim()).left_aligned());
     } else if status.queued_count > 0 {
-        let preview_budget = area.width.saturating_sub(28).clamp(8, 36);
-        let head = status
-            .queued_head_preview
-            .filter(|s| !s.is_empty())
-            .map(|s| format!(": {}", linebreak::clip(s, preview_budget)))
-            .unwrap_or_default();
+        let preview_budget = area
+            .width
+            .saturating_sub(right_w.saturating_add(18))
+            .min(36);
+        let head = if preview_budget >= 6 {
+            status
+                .queued_head_preview
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(": {}", linebreak::clip(s, preview_budget)))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         block = block.title_top(
             Line::styled(
                 format!(" 待发 {} 条{head} ", status.queued_count),
@@ -137,19 +170,14 @@ pub(super) fn draw_input_box(
             )
             .left_aligned(),
         );
+    } else if is_steer_busy {
+        block = block.title_top(Line::styled(" ▸ 即时插话 ", theme::warn()).left_aligned());
     }
 
-    if !status.pending_images.is_empty() {
-        let badge = if strip_h > 0 && area.width >= 48 {
-            format!(" 已附 {} 张图片 · 左键查看/右键移除 ", status.pending_images.len())
-        } else {
-            format!(" 已附 {} 张图片 ", status.pending_images.len())
-        };
-        block = block.title_top(Line::styled(badge, theme::md_image()).right_aligned());
-    } else if status.queued_count > 1 && area.width >= 56 {
-        block = block.title_top(
-            Line::styled(" Ctrl+S 立即插话 · ↑ 撤回 ", theme::dim()).right_aligned(),
-        );
+    if let Some((badge, style)) = right_title
+        && area.width >= right_w.saturating_add(10)
+    {
+        block = block.title_top(Line::styled(badge, style).right_aligned());
     }
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -230,9 +258,16 @@ pub(super) fn draw_input_box(
         };
     }
 
-    // 2. 左侧提示符 `❯ ` 与正文输入区
+    // 2. 左侧提示符 `❯ `（随失焦与即时插话态变化）与正文输入区
+    let prompt_style = if !show_cursor {
+        theme::faint()
+    } else if is_steer_busy {
+        theme::warn().add_modifier(ratatui::style::Modifier::BOLD)
+    } else {
+        theme::accent_bold()
+    };
     frame.render_widget(
-        Paragraph::new(Line::styled(" ❯ ", theme::accent_bold())),
+        Paragraph::new(Line::styled(" ❯ ", prompt_style)),
         Rect::new(inner.x, text_top, 3, 1),
     );
 
@@ -246,26 +281,25 @@ pub(super) fn draw_input_box(
     if editor.is_empty() {
         let placeholder = if is_home {
             "/ 命令 · # Skill · @ 文件 · Ctrl+V 贴图 · 拖拽图片直传"
-        } else if status.queued_count > 0 {
-            "队列中有待发消息 · ↑ 撤回编辑 · Ctrl+S 立即插话 · /queue 管理"
+        } else if status.queued_count > 1 {
+            "继续输入加入队尾 · /queue 管理待发队列"
+        } else if status.queued_count == 1 {
+            "队列中有 1 条待发 · ↑ 撤回编辑 · Ctrl+S 立即插话"
         } else if status.busy {
             match status.queued_mode {
                 QueuedMode::SendImmediately => {
-                    "即时插话模式：Enter 直接并发发送 · /queue queue 切回排队"
+                    "即时插话：Enter 直接并发发送 · /queue queue 切回排队"
                 }
-                QueuedMode::Queue => "生成中：Enter 加入待发队列 · Ctrl+S 立即并发插话 · Esc 中断",
+                QueuedMode::Queue => "生成中：Enter 加入待发队列 · Ctrl+S 立即插话",
             }
         } else {
             "/ 命令 · # Skill · @ 文件 · Shift+Enter 换行 · Ctrl+O 展开细节"
         };
         frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::raw(" "),
-                Span::styled(
-                    linebreak::clip(placeholder, text_area.width.saturating_sub(1)),
-                    theme::faint(),
-                ),
-            ])),
+            Paragraph::new(Line::styled(
+                linebreak::clip(placeholder, text_area.width),
+                theme::faint(),
+            )),
             text_area,
         );
         let cursor_pos = if show_cursor {
@@ -346,9 +380,9 @@ pub(super) fn draw_input_box(
 
 fn draw_fallback_tile_box(frame: &mut Frame, rect: Rect) {
     let lines = vec![
-        Line::styled("┌────┐", theme::faint()),
+        Line::styled("╭────╮", theme::faint()),
         Line::styled("│ -- │", theme::dim()),
-        Line::styled("└────┘", theme::faint()),
+        Line::styled("╰────╯", theme::faint()),
     ];
     frame.render_widget(Paragraph::new(lines), rect);
 }
@@ -394,208 +428,6 @@ fn style_input_line(
         spans.push(Span::raw(String::new()));
     }
     Line::from(spans)
-}
-
-pub(super) fn draw_pulse_line(
-    frame: &mut Frame,
-    area: Rect,
-    view: &ViewState<'_>,
-    scrolled_up: bool,
-) -> Rect {
-    if view.connecting {
-        let anim_frame = activity::frame_at(view.started_at.elapsed());
-        frame.render_widget(
-            Paragraph::new(activity::render_status_line(
-                "正在初始化 ACP 会话…",
-                "",
-                anim_frame,
-            )),
-            area,
-        );
-        return Rect::default();
-    }
-    let active_agents = view.subagents.iter().filter(|agent| matches!(agent.phase,
-        crate::subagent::Phase::Launching | crate::subagent::Phase::Running)).count();
-    if view.busy {
-        let mut detail = view
-            .transcript
-            .turn_started
-            .map(|s| activity::format_elapsed(s.elapsed()))
-            .unwrap_or_default();
-        if !view.background_tasks.is_empty() {
-            if !detail.is_empty() {
-                detail.push_str(" · ");
-            }
-            detail.push_str(&format!(
-                "{} {}",
-                view.tool_labels.background_short_label(),
-                view.background_tasks.len()
-            ));
-        }
-        if active_agents > 0 {
-            if !detail.is_empty() { detail.push_str(" · "); }
-            detail.push_str(&format!("{} {active_agents}", view.tool_labels.subagent_label()));
-        }
-        let anim_frame = activity::frame_at(view.started_at.elapsed());
-        let label = activity::infer_work_status_styled(view.transcript, view.tool_labels);
-        let status_line = activity::render_status_line(label, &detail, anim_frame);
-
-        let btn_hovered = matches!(view.hover, HoverTarget::BottomButton);
-        let (right_line, right_w, btn_hit) = if scrolled_up {
-            let btn = "↓ 回到底部";
-            let esc = "Esc 中断 · ";
-            let rw = u16::try_from(esc.width() + btn.width())
-                .unwrap_or(0)
-                .min(area.width);
-            let btn_w = u16::try_from(btn.width()).unwrap_or(0).min(area.width);
-            let btn_style = if btn_hovered {
-                theme::picked_bar()
-            } else {
-                theme::accent_bold()
-            };
-            let line = Line::from(vec![
-                Span::styled(esc, theme::faint()),
-                Span::styled(btn, btn_style),
-            ])
-            .right_aligned();
-            let hit = Rect::new(area.right().saturating_sub(btn_w), area.y, btn_w, 1);
-            (line, rw, hit)
-        } else {
-            let esc = "Esc 中断";
-            let rw = u16::try_from(esc.width()).unwrap_or(0).min(area.width);
-            (Line::styled(esc, theme::faint()).right_aligned(), rw, Rect::default())
-        };
-
-        let left_w = area.width.saturating_sub(right_w.saturating_add(1));
-        if left_w > 0 {
-            frame.render_widget(
-                Paragraph::new(status_line),
-                Rect::new(area.x, area.y, left_w, 1),
-            );
-        }
-        if right_w > 0 {
-            frame.render_widget(
-                Paragraph::new(right_line),
-                Rect::new(area.right().saturating_sub(right_w), area.y, right_w, 1),
-            );
-        }
-        return btn_hit;
-    }
-    let mut btn_hit = Rect::default();
-    let mut right_reserved = 0u16;
-    if scrolled_up {
-        let label = " ↓ 回到底部 (End) ";
-        let style = if matches!(view.hover, HoverTarget::BottomButton) {
-            theme::picked_bar()
-        } else {
-            theme::accent_bold().bg(theme::palette().surface)
-        };
-        let hint = Line::styled(label, style).right_aligned();
-        frame.render_widget(Paragraph::new(hint), area);
-        let btn_w = u16::try_from(label.width()).unwrap_or(0).min(area.width);
-        btn_hit = Rect::new(area.right().saturating_sub(btn_w), area.y, btn_w, 1);
-        right_reserved = btn_w.saturating_add(1);
-    }
-
-    let left_w = area.width.saturating_sub(right_reserved);
-    if left_w > 0 {
-        let left_area = Rect::new(area.x, area.y, left_w, 1);
-        if let Some((msg, is_err)) = view.toast {
-            let style = if is_err { theme::error() } else { theme::good() };
-            frame.render_widget(
-                Paragraph::new(Line::styled(linebreak::clip(msg, left_w), style)),
-                left_area,
-            );
-        } else if !view.background_tasks.is_empty() {
-            let line = render_background_badge_line(
-                view.background_tasks,
-                view.started_at.elapsed(),
-                view.tool_labels,
-                left_w,
-            );
-            frame.render_widget(Paragraph::new(line), left_area);
-        } else if active_agents > 0 {
-            frame.render_widget(
-                Paragraph::new(Line::styled(
-                    format!("{} {active_agents}", view.tool_labels.subagent_label()),
-                    theme::accent(),
-                )),
-                left_area,
-            );
-        }
-    }
-    btn_hit
-}
-
-/// 构造空闲态状态行左侧的紧凑后台任务运行标记（如 `◐ 后台任务 1 · sleep 6 · 12s`）。
-///
-/// 参数:
-/// - `tasks`: 当前运行中的后台任务列表
-/// - `app_elapsed`: 应用启动至今时长（用于驱动 250ms 旋转指示符）
-/// - `tool_labels`: 工具与状态描述语言风格
-/// - `max_w`: 左侧可用列宽
-///
-/// 返回:
-/// - 适配宽度后的单行 `Line`
-fn render_background_badge_line(
-    tasks: &[BackgroundTask],
-    app_elapsed: std::time::Duration,
-    tool_labels: crate::ui::rows::ToolLabelStyle,
-    max_w: u16,
-) -> Line<'static> {
-    const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
-    let spin = SPINNER[((app_elapsed.as_millis() / 250) as usize) % SPINNER.len()];
-    let count = tasks.len();
-    let head_badge = format!("{spin} {} {count}", tool_labels.background_tasks_label());
-    let Some(first) = tasks.first() else {
-        return Line::styled(linebreak::clip(&head_badge, max_w), theme::accent());
-    };
-    let elapsed = activity::format_elapsed(first.elapsed());
-    let suffix = if count > 1 {
-        format!(" 等 · {elapsed}")
-    } else {
-        format!(" · {elapsed}")
-    };
-    let head_w = head_badge.width();
-    let suffix_w = suffix.width();
-    let room = usize::from(max_w);
-
-    // 1. 宽度充足时展示「旋转点 + 数量 + 首项任务摘要 + 耗时」
-    if room > head_w + suffix_w + 6 {
-        let summary_room = (room - head_w - suffix_w - 3) as u16;
-        let summary = linebreak::clip(&first.label, summary_room);
-        return Line::from(vec![
-            Span::styled(head_badge, theme::accent()),
-            Span::styled(" · ", theme::faint()),
-            Span::styled(summary, theme::dim()),
-            Span::styled(suffix, theme::faint()),
-        ]);
-    }
-    // 2. 窄屏回退为「旋转点 + 数量 + 耗时」
-    let compact = format!("{head_badge} · {elapsed}");
-    Line::styled(linebreak::clip(&compact, max_w), theme::accent())
-}
-
-pub(super) fn draw_scrollbar(frame: &mut Frame, area: Rect, total: usize, visible: usize, scroll: usize) {
-    let h = usize::from(area.height);
-    if h == 0 || total <= visible {
-        return;
-    }
-    let thumb_h = ((visible * h) / total).clamp(1, h);
-    let max_scroll = total - visible;
-    let thumb_top = (scroll * (h - thumb_h))
-        .checked_div(max_scroll)
-        .unwrap_or(0);
-    let lines: Vec<Line<'static>> = (0..h)
-        .map(|row| {
-            if row >= thumb_top && row < thumb_top + thumb_h {
-                Line::styled("┃", theme::dim())
-            } else {
-                Line::styled("│", theme::faint())
-            }
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(lines), area);
 }
 
 #[cfg(test)]

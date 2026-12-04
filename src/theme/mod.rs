@@ -20,7 +20,6 @@ pub use palette::Palette;
 pub use presets::ThemePreset;
 
 use palette::{apply_transparent_mode, swatch_colors};
-use presets::NIGHT;
 
 /// 供 `/theme` 选择器与界面展示的统一主题描述项。
 #[derive(Debug, Clone)]
@@ -49,7 +48,7 @@ impl ThemeState {
         Self {
             source: ActiveSource::Builtin(ThemePreset::MiyuLavender),
             paint_bg: true,
-            palette: NIGHT,
+            palette: ThemePreset::MiyuLavender.base_palette(),
             custom_themes: Vec::new(),
             revision: 1,
         }
@@ -189,6 +188,11 @@ pub fn restore_state(id: &str, paint_bg: bool) {
 /// - 切换后的 `paint_bg` 状态（`true` 表示铺底色，`false` 表示透明继承终端）
 pub fn toggle_bg() -> bool {
     with_theme_write(|state| {
+        if is_source_transparent_only(state) {
+            state.paint_bg = false;
+            rebuild_active_palette(state);
+            return false;
+        }
         state.paint_bg = !state.paint_bg;
         rebuild_active_palette(state);
         state.paint_bg

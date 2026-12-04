@@ -147,6 +147,7 @@ pub fn apply_transparent_mode(p: &mut Palette) {
     p.surface = Color::Reset;
     p.panel_bg = Color::Reset;
     p.md_code_bg = Color::Reset;
+    p.row_focus_bg = Color::Reset;
     p.faint = blend_rgb(p.faint, p.dim, 55);
     p.code_comment = blend_rgb(p.code_comment, p.dim, 55);
 }

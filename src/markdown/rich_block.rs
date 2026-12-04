@@ -64,6 +64,47 @@ pub(super) fn is_svg_lang(lang: &str) -> bool {
     lang.trim().eq_ignore_ascii_case("svg")
 }
 
+/// 判断原始 Markdown 围栏代码块切片是否已包含匹配的闭合围栏。
+///
+/// 参数:
+/// - `raw_block`: `pulldown_cmark` 给出的代码块字节区间原文
+///
+/// 返回:
+/// - 已闭合或非围栏代码块返回 `true`；流式输出尚未闭合时返回 `false`
+pub(super) fn is_fenced_code_block_closed(raw_block: &str) -> bool {
+    fn strip_quote(line: &str) -> &str {
+        let mut s = line.trim_end_matches('\r');
+        loop {
+            let trimmed = s.trim_start_matches([' ', '\t']);
+            if let Some(rest) = trimmed.strip_prefix('>') {
+                s = rest;
+            } else {
+                return trimmed;
+            }
+        }
+    }
+    // 1. 提取首行开围栏字符与长度
+    let mut lines = raw_block.lines();
+    let Some(first) = lines.next().map(strip_quote) else {
+        return false;
+    };
+    let fence_ch = match first.bytes().next() {
+        Some(b'`') => b'`',
+        Some(b'~') => b'~',
+        _ => return true,
+    };
+    let open_len = first.bytes().take_while(|&b| b == fence_ch).count();
+    if open_len < 3 {
+        return true;
+    }
+    // 2. 检查末行（忽略尾部空行）是否为同字符且不少于开围栏长度的纯闭合围栏
+    let Some(last) = lines.rev().map(strip_quote).find(|l| !l.is_empty()) else {
+        return false;
+    };
+    let close_len = last.bytes().take_while(|&b| b == fence_ch).count();
+    close_len >= open_len && last[close_len..].trim().is_empty()
+}
+
 /// 跨多条 CommonMark `Html` / `InlineHtml` / `Text` 事件拼接裸 `<svg>...</svg>` 片段的状态机。
 #[derive(Default)]
 pub(super) struct SvgHtmlBuffer {

@@ -339,33 +339,33 @@ impl ToolLabelStyle {
         }
     }
 
-    /// 返回时间线任务卡片与侧边栏任务区标题标签。
+    /// 返回时间线待办卡片与侧边栏待办区标题标签。
     ///
     /// 返回:
-    /// - `"任务清单"` 或 `"Tasks"`
+    /// - `"待办"` 或 `"Todos"`
     pub const fn plan_title(self) -> &'static str {
         match self {
-            Self::Zh => "任务清单",
-            Self::Semantic => "Tasks",
+            Self::Zh => "待办",
+            Self::Semantic => "Todos",
         }
     }
 
-    /// 返回底部停靠任务条左侧计数徽标（如 `任务 2/3` / `Tasks 2/3`）。
+    /// 返回底部停靠待办条左侧计数徽标（如 `待办 2/3` / `Todos 2/3`）。
     ///
     /// 参数:
-    /// - `finished`: 已完成任务条数
-    /// - `total`: 任务总条数
+    /// - `finished`: 已完成待办条数
+    /// - `total`: 待办总条数
     ///
     /// 返回:
-    /// - 格式化后的任务进度徽标
+    /// - 格式化后的待办进度徽标
     pub fn todo_bar_badge(self, finished: usize, total: usize) -> String {
         match self {
-            Self::Zh => format!("任务 {finished}/{total}"),
-            Self::Semantic => format!("Tasks {finished}/{total}"),
+            Self::Zh => format!("待办 {finished}/{total}"),
+            Self::Semantic => format!("Todos {finished}/{total}"),
         }
     }
 
-    /// 返回底部停靠任务条右侧快捷键展开/收起提示。
+    /// 返回底部停靠待办条右侧快捷键展开/收起提示。
     ///
     /// 参数:
     /// - `expanded`: 当前是否处于展开态
@@ -374,17 +374,17 @@ impl ToolLabelStyle {
     /// - 快捷键提示文案
     pub const fn todo_bar_toggle_hint(self, expanded: bool) -> &'static str {
         match (self, expanded) {
-            (Self::Zh, true) => "▾ Ctrl+T 收起",
+            (Self::Zh, true) => "▴ Ctrl+T 收起",
             (Self::Zh, false) => "▸ Ctrl+T 展开",
-            (Self::Semantic, true) => "▾ Ctrl+T Hide",
+            (Self::Semantic, true) => "▴ Ctrl+T Hide",
             (Self::Semantic, false) => "▸ Ctrl+T Show",
         }
     }
 
-    /// 返回任务清单上方省略条数提示。
+    /// 返回待办清单上方省略条数提示（统一使用纵向省略符 `⋮`）。
     ///
     /// 参数:
-    /// - `count`: 上方被折叠的任务数
+    /// - `count`: 上方被折叠的待办数
     /// - `compact`: 是否为窄侧边栏紧凑文案
     ///
     /// 返回:
@@ -393,26 +393,26 @@ impl ToolLabelStyle {
         match self {
             Self::Zh => {
                 if compact {
-                    format!("  … 上方 {count} 项")
+                    format!("  ⋮ 上方 {count} 项")
                 } else {
-                    format!("  … 上方还有 {count} 项")
+                    format!("  ⋮ 上方还有 {count} 项")
                 }
             }
-            Self::Semantic => format!("  … {count} more above"),
+            Self::Semantic => format!("  ⋮ {count} more above"),
         }
     }
 
-    /// 返回任务清单下方省略条数提示。
+    /// 返回待办清单下方省略条数提示（统一使用纵向省略符 `⋮`）。
     ///
     /// 参数:
-    /// - `count`: 其余被折叠的任务数
+    /// - `count`: 其余被折叠的待办数
     ///
     /// 返回:
     /// - 格式化后的省略提示行
     pub fn todo_omitted_below(self, count: usize) -> String {
         match self {
-            Self::Zh => format!("  … 其余 {count} 项"),
-            Self::Semantic => format!("  … {count} more"),
+            Self::Zh => format!("  ⋮ 其余 {count} 项"),
+            Self::Semantic => format!("  ⋮ {count} more"),
         }
     }
 
@@ -465,12 +465,12 @@ impl ToolLabelStyle {
             (Self::Zh, WorkStatusKind::Generating) => "正在生成",
             (Self::Zh, WorkStatusKind::Waiting) => "等待响应",
             (Self::Zh, WorkStatusKind::Compacting) => "压缩上下文",
-            (Self::Zh, WorkStatusKind::Editing) => "等待写入",
+            (Self::Zh, WorkStatusKind::Editing) => "正在编辑",
             (Self::Zh, WorkStatusKind::Reading) => "正在读取",
             (Self::Zh, WorkStatusKind::Running) => "正在执行",
             (Self::Zh, WorkStatusKind::Searching) => "正在搜索",
             (Self::Zh, WorkStatusKind::Fetching) => "正在获取",
-            (Self::Zh, WorkStatusKind::Working) => "等待运行",
+            (Self::Zh, WorkStatusKind::Working) => "正在处理",
             (Self::Semantic, WorkStatusKind::Thinking) => "Thinking",
             (Self::Semantic, WorkStatusKind::Generating) => "Generating",
             (Self::Semantic, WorkStatusKind::Waiting) => "Waiting",
@@ -559,13 +559,15 @@ mod tests {
         assert_eq!(s.read_group_expanded_header(3, false), "Explored · 3 reads");
         assert_eq!(s.thought_label(true), "Thinking");
         assert_eq!(s.thought_label(false), "Thought");
-        assert_eq!(s.plan_title(), "Tasks");
-        assert_eq!(s.todo_bar_badge(2, 3), "Tasks 2/3");
-        assert_eq!(s.todo_bar_toggle_hint(true), "▾ Ctrl+T Hide");
+        assert_eq!(s.plan_title(), "Todos");
+        assert_eq!(s.todo_bar_badge(2, 3), "Todos 2/3");
+        assert_eq!(s.todo_bar_toggle_hint(true), "▴ Ctrl+T Hide");
         assert_eq!(s.todo_bar_toggle_hint(false), "▸ Ctrl+T Show");
         assert_eq!(s.work_status_label(WorkStatusKind::Thinking), "Thinking");
         assert_eq!(s.work_status_label(WorkStatusKind::Running), "Running");
         assert_eq!(s.work_status_label(WorkStatusKind::Generating), "Generating");
+        assert_eq!(ToolLabelStyle::Zh.work_status_label(WorkStatusKind::Editing), "正在编辑");
+        assert_eq!(ToolLabelStyle::Zh.work_status_label(WorkStatusKind::Working), "正在处理");
     }
 
     #[test]
@@ -613,24 +615,29 @@ mod tests {
 
         let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
 
-        // 1. 中文风格下应显示「思考中」「任务清单」「任务 1/2」
+        // 1. 中文风格下应显示「思考中」「待办」（Todos 默认单行收起）
         term.draw(|f| app.render(f)).unwrap();
         let zh = screen_text(&term);
         assert!(zh.contains("思考中"), "expected zh thought/pulse:\n{zh}");
-        assert!(zh.contains("任务清单"), "expected zh plan/sidebar tasks:\n{zh}");
-        assert!(zh.contains("任务 1/2"), "expected zh bottom todo bar:\n{zh}");
+        assert!(zh.contains("待办 · 1/2"), "expected zh timeline todos card:\n{zh}");
+        assert!(zh.contains("待办 (1/2)"), "expected zh sidebar todos:\n{zh}");
 
-        // 2. 切换 /tools en 后，思考块、底部流光动效、时间线任务卡、底部任务条与侧边栏同步切换为英文
+        // 2. 切换 /tools en 后，思考块、底部流光动效、时间线待办卡与侧边栏同步切换为英文 Todos
         app.submit_text("/tools en".into());
         term.draw(|f| app.render(f)).unwrap();
         let en = screen_text(&term);
         assert!(en.contains("Thinking"), "expected en Thinking thought & pulse:\n{en}");
         assert!(!en.contains("思考中"), "unexpected zh 思考中 in en mode:\n{en}");
-        assert!(en.contains("Tasks · 1/2"), "expected en timeline plan card:\n{en}");
-        assert!(en.contains("Tasks 1/2"), "expected en bottom todo bar:\n{en}");
-        assert!(en.contains("Ctrl+T Hide"), "expected en todo bar toggle hint:\n{en}");
-        assert!(en.contains("Tasks (1/2)"), "expected en sidebar tasks:\n{en}");
-        assert!(!en.contains("任务清单"), "unexpected zh 任务清单 in en mode:\n{en}");
+        assert!(en.contains("Todos · 1/2"), "expected en timeline todos card:\n{en}");
+        assert!(en.contains("Todos (1/2)"), "expected en sidebar todos:\n{en}");
+        assert!(!en.contains("待办"), "unexpected zh 待办 in en mode:\n{en}");
+
+        // 2.5 手动展开底栏 Todos（Ctrl+T / /todos expand）后应显示底部 Todos 条与英文切换提示
+        app.todo_bar_expanded = true;
+        term.draw(|f| app.render(f)).unwrap();
+        let en_exp = screen_text(&term);
+        assert!(en_exp.contains("Todos 1/2"), "expected en bottom todo bar:\n{en_exp}");
+        assert!(en_exp.contains("Ctrl+T Hide"), "expected en todo bar toggle hint:\n{en_exp}");
 
         // 3. 思考完成后应由 Thinking 切换为 Thought
         app.transcript.append_assistant("已完成排查。");

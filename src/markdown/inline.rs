@@ -100,16 +100,13 @@ pub struct Folded {
 }
 
 impl Folded {
-    pub fn width(&self) -> usize {
-        self.spans.iter().map(Span::width).sum()
-    }
-
-    fn push(&mut self, text: &str, piece: &Piece) {
-        let start = u16::try_from(self.width()).unwrap_or(u16::MAX);
+    fn push_with_col(&mut self, cur_w: &mut usize, text: &str, piece: &Piece) {
+        let start = u16::try_from(*cur_w).unwrap_or(u16::MAX);
         if let Some(g) = &piece.graphic {
             let cols = g.cols.max(1);
             let end = start.saturating_add(cols);
             self.spans.push(Span::raw(" ".repeat(usize::from(cols))));
+            *cur_w = cur_w.saturating_add(usize::from(cols));
             self.graphics.push(InlinePlacementRef {
                 kind_label: g.kind_label,
                 col_start: start,
@@ -124,7 +121,9 @@ impl Folded {
             return;
         }
 
-        let end = start.saturating_add(u16::try_from(text.width()).unwrap_or(0));
+        let w = text.width();
+        *cur_w = cur_w.saturating_add(w);
+        let end = start.saturating_add(u16::try_from(w).unwrap_or(0));
         match self.spans.last_mut() {
             Some(last) if last.style == piece.style => last.content.to_mut().push_str(text),
             _ => self.spans.push(Span::styled(text.to_string(), piece.style)),
@@ -170,8 +169,9 @@ fn lay(out: &mut Vec<Folded>, para: &[(&str, usize)], pieces: &[Piece], width: u
             joined: k > 0,
             ..Folded::default()
         };
+        let mut cur_w = 0usize;
         for &(g, index) in &para[range] {
-            line.push(g, &pieces[index]);
+            line.push_with_col(&mut cur_w, g, &pieces[index]);
         }
         out.push(line);
     }

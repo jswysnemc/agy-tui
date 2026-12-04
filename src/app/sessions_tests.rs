@@ -238,7 +238,7 @@ fn parallel_sessions_switch_seamlessly_and_distinguish_running_waiting_active_an
     term.draw(|f| app.render(f)).unwrap();
     let frame2 = screen_text(&term);
     assert!(
-        frame2.contains("●") && frame2.contains("已完成"),
+        frame2.contains("◉") && frame2.contains("已完成"),
         "completed background session should show ActiveIdle unread_done badge:\n{frame2}"
     );
 }

@@ -101,12 +101,19 @@ impl App {
         let backend_id = std::mem::take(&mut self.active_backend_id);
         let worker = self.active_worker.take();
         let fresh_subagents = self.subagents.fresh_with_same_root();
+        let mut fresh_transcript = Transcript::new();
+        fresh_transcript.default_thought_display = if self.thought_compact {
+            crate::transcript::ThoughtDisplay::Collapsed
+        } else {
+            crate::transcript::ThoughtDisplay::Preview
+        };
+        fresh_transcript.default_plan_expanded = !self.todos_compact;
         let slot = SessionSlot {
             session_id: sid,
             backend_id,
             worker,
             cwd: self.cwd.clone(),
-            transcript: std::mem::replace(&mut self.transcript, Transcript::new()),
+            transcript: std::mem::replace(&mut self.transcript, fresh_transcript),
             editor: std::mem::replace(&mut self.editor, InputEditor::new()),
             pending_images: std::mem::take(&mut self.pending_images),
             image_seq: std::mem::take(&mut self.image_seq),
@@ -239,11 +246,17 @@ impl App {
         self.active_worker = None;
         self.pending_resume = pending_resume;
         self.transcript = Transcript::new();
+        self.transcript.default_thought_display = if self.thought_compact {
+            crate::transcript::ThoughtDisplay::Collapsed
+        } else {
+            crate::transcript::ThoughtDisplay::Preview
+        };
+        self.transcript.default_plan_expanded = !self.todos_compact;
         self.editor = InputEditor::new();
         self.subagents = fresh_subagents;
         self.background = BackgroundTracker::default();
         self.todo_call_ids.clear();
-        self.todo_bar_expanded = true;
+        self.todo_bar_expanded = !self.todos_compact;
         self.permission = None;
         self.elicitation = None;
         self.async_turn_last_event = None;

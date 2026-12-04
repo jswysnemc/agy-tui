@@ -79,22 +79,33 @@ pub fn looks_like_file_path(token: &str) -> bool {
         return false;
     }
     let last = segments[segments.len() - 1];
-    // 含明确文件后缀、或至少 3 层路径、或常见目录前缀、或使用 Windows 反斜杠且全为合法路径字符
-    has_file_extension(last)
-        || is_known_filename(last)
-        || (sep == '\\' && core.chars().all(is_path_char))
-        || (segments.len() >= 3
-            && segments
-                .iter()
-                .all(|s| !s.is_empty() && s.chars().all(is_segment_char)))
-        || (matches!(
+    // 排除常见斜杠并列短语/协议缩写（如 TCP/UDP/HTTP、GET/POST/PUT、a/b/c）：
+    // 3 段以上无扩展名路径仅在包含路径锚点（`.`/`~`/`/` 开头且非短缩写，或常见目录前缀）时视为路径
+    let has_path_anchor = core.starts_with("./")
+        || core.starts_with("../")
+        || core.starts_with("~/")
+        || core.starts_with('/')
+        || matches!(
             segments[0],
             "src" | "tests" | "test" | "app" | "lib" | "bin" | "cmd" | "pkg" | "internal"
                 | "docs" | "doc" | "scripts" | "config" | "resources" | "assets" | "target"
                 | "packages" | "crates" | "modules" | "components" | "features"
-        ) && segments
-            .iter()
-            .all(|s| !s.is_empty() && s.chars().all(is_segment_char)))
+                | "home" | "usr" | "etc" | "var" | "tmp" | "opt"
+        );
+    let all_short_acronyms = segments
+        .iter()
+        .all(|s| s.len() <= 5 && s.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()));
+    if all_short_acronyms && !has_file_extension(last) {
+        return false;
+    }
+    // 含明确文件后缀、或常见文件名、或 Windows 反斜杠路径、或具路径锚点的多段路径
+    has_file_extension(last)
+        || is_known_filename(last)
+        || (sep == '\\' && core.chars().all(is_path_char))
+        || (has_path_anchor
+            && segments
+                .iter()
+                .all(|s| !s.is_empty() && s.chars().all(is_segment_char)))
 }
 
 /// 将路径按「同色系柔和目录 / 清晰分隔符 / 加粗文件名 / 暖色行号」克制分层着色为 `Piece` 列表。

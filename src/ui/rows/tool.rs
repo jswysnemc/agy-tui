@@ -51,7 +51,7 @@ pub(super) fn build_tool(
     let (icon, icon_style) = match status {
         "completed" => ("✓", theme::good()),
         "failed" | "error" | "cancelled" => ("✕", theme::error()),
-        "pending" => ("◈", theme::warn()),
+        "pending" => ("◌", theme::warn()),
         _ => (SPINNER[tick % SPINNER.len()], theme::accent()),
     };
     let kind_label = tool_labels.tool_verb(kind, name, status);
@@ -95,7 +95,7 @@ pub(super) fn build_tool(
     };
 
     // 预计算并缓存每个 diff 的统计，避免每帧对历史编辑记录重复执行 Myers Diff
-    let computed_diffs: Vec<(&ToolDiff, diff::ComputedDiff)> = diffs
+    let computed_diffs: Vec<(&ToolDiff, std::sync::Arc<diff::ComputedDiff>)> = diffs
         .iter()
         .enumerate()
         .map(|(idx, d)| (d, cache.compute_diff(entry_id, idx, d)))
@@ -104,7 +104,7 @@ pub(super) fn build_tool(
     let total_removed: usize = computed_diffs.iter().map(|(_, c)| c.removed).sum();
 
     let resolved_images = resolve_tool_images(explicit_images, read_path.as_deref(), output, raw_input);
-    let image_badge = header_image_badge(&resolved_images);
+    let image_badge = header_image_badge(&resolved_images, tool_labels);
     let can_auto_preview_images = should_auto_preview_tool(status, &resolved_images);
     let auto_show_images = can_auto_preview_images && !image_collapsed;
     let show_header_expand_img = !expanded && can_auto_preview_images && image_collapsed;
@@ -202,17 +202,37 @@ pub(super) fn build_tool(
             spans
         }
     } else {
-        vec![
-            Span::styled(format!("{icon} "), icon_style),
-            Span::styled(linebreak::clip(&summary, summary_room), text_style),
-        ]
+        // 非 Shell 工具同样分离动词权重、弱化中点与目标路径，避免 edit/write 声量被 execute 压倒
+        let verb_style = if status == "failed" || status == "error" {
+            theme::error()
+        } else if matches!(kind, "edit" | "delete" | "move") {
+            theme::model()
+        } else {
+            text_style
+        };
+        if let Some((verb, rest)) = summary.split_once(" · ") {
+            let verb_w = verb.width();
+            let rest_room = usize::from(summary_room).saturating_sub(verb_w + 3).max(4);
+            vec![
+                Span::styled(format!("{icon} "), icon_style),
+                Span::styled(verb.to_string(), verb_style),
+                Span::styled(" · ", theme::faint()),
+                Span::styled(linebreak::clip(rest, rest_room as u16), text_style),
+            ]
+        } else {
+            vec![
+                Span::styled(format!("{icon} "), icon_style),
+                Span::styled(linebreak::clip(&summary, summary_room), verb_style),
+            ]
+        }
     };
     header_spans.extend(stat_spans);
     let mut header_buttons = Vec::new();
     if show_header_expand_img {
         let mut cur_col: usize = header_spans.iter().map(|s| s.content.width()).sum();
         let sep = " · ";
-        let lbl = "▸ 展开小图";
+        // 省略前置三角，避免与尾部折叠指示 ` ▸` 产生双右三角碰撞
+        let lbl = tool_labels.image_toggle_label(false, false);
         if cur_col + sep.width() + lbl.width() + fold_mark.width() <= usize::from(width) {
             header_spans.push(Span::styled(sep, theme::faint()));
             cur_col += sep.width();
@@ -245,6 +265,7 @@ pub(super) fn build_tool(
                 false,
                 false,
                 width,
+                tool_labels,
                 out,
                 inline_images,
             );
@@ -308,20 +329,26 @@ pub(super) fn build_tool(
                     copy_meta: RowCopyMeta::default(),
                 });
                 if is_bottom_slot {
-                    out.push(fold::collapse_bar(entry_id));
+                    out.push(fold::collapse_bar(entry_id, width, tool_labels));
                 }
             } else {
                 let section = FoldSection::ToolDiff(idx);
-                let cap = limit(section, diff::DIFF_EXPANDED_MAX_VISUAL_LINES);
-                let (diff_lines, omitted) = diff::render_lines_with_cap(computed, &td.path, width, true, cap);
-                for spans in diff_lines {
+                // 大文件 Diff 首次展开采用渐进初窗（48 行起步，点击 +40 / 展开全部按需查看）
+                let cap = limit(section, 48);
+                let (diff_lines, omitted) =
+                    diff::render_lines_meta_with_cap(computed, &td.path, width, true, cap);
+                for dl in diff_lines {
                     out.push(RenderRow {
                         entry_id,
-                        spans,
+                        spans: dl.spans,
                         links: Vec::new(),
                         buttons: Vec::new(),
                         action: RowAction::Toggle,
-                        copy_meta: RowCopyMeta::default(),
+                        copy_meta: RowCopyMeta {
+                            content_left: dl.content_left,
+                            decorative: dl.decorative,
+                            join_previous: dl.join_previous,
+                        },
                     });
                 }
                 if let Some(bar) = fold::action_bar(
@@ -330,6 +357,8 @@ pub(super) fn build_tool(
                         fold: (omitted > 0).then_some((section, omitted)),
                         show_full_file: false,
                         show_collapse: is_bottom_slot,
+                        width,
+                        tool_labels,
                     },
                 ) {
                     out.push(bar);
@@ -344,6 +373,8 @@ pub(super) fn build_tool(
                 inner_w,
                 output_limit(12),
                 true,
+                width,
+                tool_labels,
                 out,
             );
         }
@@ -359,6 +390,7 @@ pub(super) fn build_tool(
                 true,
                 true,
                 width,
+                tool_labels,
                 out,
                 inline_images,
             );
@@ -386,6 +418,7 @@ pub(super) fn build_tool(
                 &preview,
                 width,
                 limit(FoldSection::ToolReadPreview, READ_PREVIEW_INITIAL_LINES),
+                tool_labels,
                 out,
             );
         } else if !output.trim().is_empty() {
@@ -396,6 +429,8 @@ pub(super) fn build_tool(
                 inner_w,
                 output_limit(READ_PREVIEW_INITIAL_LINES),
                 true,
+                width,
+                tool_labels,
                 out,
             );
         } else {
@@ -410,7 +445,7 @@ pub(super) fn build_tool(
                 action: RowAction::Toggle,
                 copy_meta: RowCopyMeta::default(),
             });
-            out.push(fold::collapse_bar(entry_id));
+            out.push(fold::collapse_bar(entry_id, width, tool_labels));
         }
         return;
     }
@@ -426,6 +461,7 @@ pub(super) fn build_tool(
             true,
             !has_output,
             width,
+            tool_labels,
             out,
             inline_images,
         );
@@ -439,6 +475,8 @@ pub(super) fn build_tool(
                 inner_w,
                 limit(FoldSection::ToolCommand, 8),
                 !has_output,
+                width,
+                tool_labels,
                 out,
             );
             emitted_bottom_collapse = !has_output;
@@ -458,6 +496,8 @@ pub(super) fn build_tool(
             inner_w,
             (section, limit(section, 2)),
             !has_output,
+            width,
+            tool_labels,
             out,
         );
         emitted_bottom_collapse = !has_output;
@@ -470,11 +510,13 @@ pub(super) fn build_tool(
             inner_w,
             output_limit(24),
             true,
+            width,
+            tool_labels,
             out,
         );
         emitted_bottom_collapse = true;
     }
     if !emitted_bottom_collapse {
-        out.push(fold::collapse_bar(entry_id));
+        out.push(fold::collapse_bar(entry_id, width, tool_labels));
     }
 }

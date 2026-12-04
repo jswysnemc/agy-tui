@@ -83,6 +83,10 @@ pub struct Transcript {
     pub entries: Vec<Entry>,
     pub latest_plan: Vec<PlanItem>,
     pub latest_plan_entry_id: Option<u64>,
+    /// 新建思考块的默认展示形态（可由 `/thought` 配置为单行收起或 3 行预览）
+    pub default_thought_display: ThoughtDisplay,
+    /// 新建待办卡片的默认展开状态（默认 `false`，即单行收起）
+    pub default_plan_expanded: bool,
     pub context_used: u64,
     pub context_window: u64,
     pub total_input: u64,
@@ -105,6 +109,8 @@ impl Transcript {
             entries: Vec::new(),
             latest_plan: Vec::new(),
             latest_plan_entry_id: None,
+            default_thought_display: ThoughtDisplay::Preview,
+            default_plan_expanded: false,
             context_used: 0,
             context_window: 0,
             total_input: 0,
@@ -220,7 +226,7 @@ impl Transcript {
             kind: EntryKind::Thought {
                 started: Instant::now(),
                 elapsed: None,
-                display: ThoughtDisplay::Preview,
+                display: self.default_thought_display,
             },
         });
     }
@@ -318,7 +324,7 @@ impl Transcript {
             text: String::new(),
             kind: EntryKind::Plan {
                 items,
-                expanded: false,
+                expanded: self.default_plan_expanded,
             },
         });
     }
@@ -541,11 +547,9 @@ impl Transcript {
                     }
                     EntryKind::Tool {
                         expanded,
-                        image_collapsed,
                         ..
                     } => {
                         *expanded = !*expanded;
-                        *image_collapsed = !*expanded;
                         collapsed = !*expanded;
                         matched = true;
                         break;
@@ -609,6 +613,35 @@ impl Transcript {
                 None
             }
         })
+    }
+
+    /// 批量设置默认及当前会话所有思考块的展示形态（供 `/thought` 即时生效）。
+    ///
+    /// 参数:
+    /// - `display`: 目标思考展示形态（单行收起 / 3 行预览 / 全部展开）
+    pub fn apply_thought_display_all(&mut self, display: ThoughtDisplay) {
+        self.default_thought_display = display;
+        for e in &mut self.entries {
+            if let EntryKind::Thought { display: cur, .. } = &mut e.kind {
+                *cur = display;
+                if display == ThoughtDisplay::Collapsed {
+                    self.fold_reveals.retain(|(id, _), _| *id != e.id);
+                }
+            }
+        }
+    }
+
+    /// 批量设置默认及当前会话待办卡片的展开状态（供 `/todos` 即时生效）。
+    ///
+    /// 参数:
+    /// - `expanded`: 是否展开待办列表（`false` 表示收起为单行）
+    pub fn apply_plan_expanded_all(&mut self, expanded: bool) {
+        self.default_plan_expanded = expanded;
+        for e in &mut self.entries {
+            if let EntryKind::Plan { expanded: cur, .. } = &mut e.kind {
+                *cur = expanded;
+            }
+        }
     }
 
     /// 切换指定工具条目的默认小图展开/收起状态（不影响整条工具详情展开）。

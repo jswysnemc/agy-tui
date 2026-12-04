@@ -9,6 +9,7 @@ use crate::app::{SessionLiveStatus, SidebarWorkerItem};
 use crate::linebreak;
 use crate::theme;
 use crate::ui::HoverTarget;
+use crate::ui::rows::ToolLabelStyle;
 
 /// 将 Worker 列表渲染为侧边栏行并登记每行的点击切换映射。
 ///
@@ -18,14 +19,17 @@ use crate::ui::HoverTarget;
 /// - `workers`: 排序后的 Worker 快照列表（待审与报错已置顶）
 /// - `w`: 侧边栏内容区列宽
 /// - `spinner`: 当前帧的旋转指示符
+/// - `tool_labels`: 工具与界面语义语言风格
 /// - `hover`: 当前鼠标悬停目标
 /// - `hover_bg`: 悬停底色
+#[allow(clippy::too_many_arguments)]
 pub(super) fn append_workers_section(
     lines: &mut Vec<Line<'static>>,
     session_marks: &mut Vec<(usize, String)>,
     workers: &[SidebarWorkerItem],
     w: u16,
     spinner: &str,
+    tool_labels: ToolLabelStyle,
     hover: &HoverTarget,
     hover_bg: Color,
 ) {
@@ -59,27 +63,33 @@ pub(super) fn append_workers_section(
         format!("Workers ({})", workers.len()),
         theme::side_title(),
     )];
+    let mut header_used = format!("Workers ({})", workers.len()).width();
+    let max_header_w = usize::from(w);
+    let mut push_badge = |text: String, style: Style| {
+        let need = 3 + text.width();
+        if header_used + need <= max_header_w {
+            header_spans.push(Span::styled(" · ", theme::faint()));
+            header_spans.push(Span::styled(text, style));
+            header_used += need;
+        }
+    };
     if waiting_cnt > 0 {
-        header_spans.push(Span::styled(" · ", theme::faint()));
-        header_spans.push(Span::styled(
-            format!("{waiting_cnt}审"),
+        push_badge(
+            tool_labels.sidebar_badge_waiting(waiting_cnt),
             theme::warn().add_modifier(Modifier::BOLD),
-        ));
+        );
     }
     if error_cnt > 0 {
-        header_spans.push(Span::styled(" · ", theme::faint()));
-        header_spans.push(Span::styled(
-            format!("{error_cnt}错"),
+        push_badge(
+            tool_labels.sidebar_badge_error(error_cnt),
             theme::error().add_modifier(Modifier::BOLD),
-        ));
+        );
     }
     if running_cnt > 0 {
-        header_spans.push(Span::styled(" · ", theme::faint()));
-        header_spans.push(Span::styled(format!("{running_cnt}跑"), theme::good()));
+        push_badge(tool_labels.sidebar_badge_running(running_cnt), theme::accent());
     }
     if done_cnt > 0 && (running_cnt > 0 || waiting_cnt > 0 || error_cnt > 0) {
-        header_spans.push(Span::styled(" · ", theme::faint()));
-        header_spans.push(Span::styled(format!("{done_cnt}完"), theme::dim()));
+        push_badge(tool_labels.sidebar_badge_done(done_cnt), theme::dim());
     }
     lines.push(Line::from(header_spans));
 
@@ -104,6 +114,7 @@ pub(super) fn append_workers_section(
         };
 
         let elapsed_tag = item.elapsed_secs.map(format_compact_elapsed);
+        let elapsed_ref = elapsed_tag.as_deref();
         let (status_sym, status_sym_style, right_tag, right_style) = if item.status
             == SessionLiveStatus::WaitingInput
             && !item.closed
@@ -111,17 +122,17 @@ pub(super) fn append_workers_section(
             (
                 "◈ ",
                 theme::warn().add_modifier(Modifier::BOLD).patch(row_bg),
-                "待审".to_string(),
+                tool_labels.sidebar_status_tag("waiting", None),
                 theme::warn().add_modifier(Modifier::BOLD).patch(row_bg),
             )
         } else if item.has_error {
             (
-                "✖ ",
+                "✕ ",
                 theme::error().add_modifier(Modifier::BOLD).patch(row_bg),
                 if item.closed {
-                    "异常".to_string()
+                    tool_labels.sidebar_status_tag("error_closed", None)
                 } else {
-                    "报错".to_string()
+                    tool_labels.sidebar_status_tag("error", None)
                 },
                 theme::error().add_modifier(Modifier::BOLD).patch(row_bg),
             )
@@ -129,7 +140,7 @@ pub(super) fn append_workers_section(
             (
                 "○ ",
                 theme::faint().patch(row_bg),
-                elapsed_tag.unwrap_or_else(|| "已关".into()),
+                tool_labels.sidebar_status_tag("closed", elapsed_ref),
                 theme::faint().patch(row_bg),
             )
         } else {
@@ -137,7 +148,7 @@ pub(super) fn append_workers_section(
                 SessionLiveStatus::WaitingInput => (
                     "◈ ",
                     theme::warn().add_modifier(Modifier::BOLD).patch(row_bg),
-                    "待审".to_string(),
+                    tool_labels.sidebar_status_tag("waiting", None),
                     theme::warn().add_modifier(Modifier::BOLD).patch(row_bg),
                 ),
                 SessionLiveStatus::Running => (
@@ -147,22 +158,20 @@ pub(super) fn append_workers_section(
                         "◑" => "◑ ",
                         _ => "◒ ",
                     },
-                    theme::good().add_modifier(Modifier::BOLD).patch(row_bg),
-                    elapsed_tag.unwrap_or_else(|| "运行".into()),
-                    theme::good().patch(row_bg),
+                    theme::accent().add_modifier(Modifier::BOLD).patch(row_bg),
+                    tool_labels.sidebar_status_tag("running", elapsed_ref),
+                    theme::accent().patch(row_bg),
                 ),
                 SessionLiveStatus::ActiveIdle { unread_done: true } => (
-                    "● ",
+                    "◉ ",
                     theme::good().add_modifier(Modifier::BOLD).patch(row_bg),
-                    elapsed_tag
-                        .map(|t| format!("完 {t}"))
-                        .unwrap_or_else(|| "已完成".into()),
+                    tool_labels.sidebar_status_tag("done", elapsed_ref),
                     theme::good().patch(row_bg),
                 ),
                 SessionLiveStatus::ActiveIdle { unread_done: false } => (
                     "● ",
                     theme::dim().patch(row_bg),
-                    elapsed_tag.unwrap_or_else(|| "空闲".into()),
+                    tool_labels.sidebar_status_tag("idle", elapsed_ref),
                     if is_hover {
                         theme::text().patch(row_bg)
                     } else {
@@ -172,7 +181,7 @@ pub(super) fn append_workers_section(
                 SessionLiveStatus::Inactive => (
                     "○ ",
                     theme::faint().patch(row_bg),
-                    "已关".to_string(),
+                    tool_labels.sidebar_status_tag("closed", None),
                     theme::faint().patch(row_bg),
                 ),
             }
@@ -242,12 +251,28 @@ pub(super) fn append_workers_section(
         ));
     }
 
+    if workers.len() > 10 {
+        lines.push(Line::styled(
+            tool_labels.sidebar_more_workers(workers.len() - 10),
+            theme::faint(),
+        ));
+    }
+
     // 4. 底部紧凑快捷键提示（仅在多 Worker 或存在运行中 Worker 时提示 Alt+1..9 秒切与 Esc 刹车）
     if workers.len() > 1 || running_cnt > 0 || waiting_cnt > 0 {
-        let hint = if workers.iter().any(|item| item.is_current && item.status == SessionLiveStatus::Running) {
-            "  Alt+1..9 切入 · Esc 中断"
+        let hint = if workers
+            .iter()
+            .any(|item| item.is_current && item.status == SessionLiveStatus::Running)
+        {
+            match tool_labels {
+                ToolLabelStyle::Zh => "  Alt+1..9 切入 · Esc 中断",
+                ToolLabelStyle::Semantic => "  Alt+1..9 switch · Esc stop",
+            }
         } else {
-            "  Alt+1..9 秒切聚焦"
+            match tool_labels {
+                ToolLabelStyle::Zh => "  Alt+1..9 秒切聚焦",
+                ToolLabelStyle::Semantic => "  Alt+1..9 focus",
+            }
         };
         lines.push(Line::styled(
             linebreak::clip(hint, w),

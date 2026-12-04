@@ -44,7 +44,7 @@ pub(super) fn build_plan(
     let (filled, empty) = todo::progress_bar(&counts, bar_w);
 
     // 1. 构造卡片标题行（支持点击折叠/展开，并展示完成计数与迷你进度条）
-    let lead_icon = if all_done { "✓ " } else { "◈ " };
+    let lead_icon = if all_done { "✓ " } else { "▫ " };
     let lead_style = if all_done {
         theme::good()
     } else if counts.failed > 0 {
@@ -142,5 +142,5 @@ pub(super) fn build_plan(
             });
         }
     }
-    out.push(fold::collapse_bar(entry_id));
+    out.push(fold::collapse_bar(entry_id, width, tool_labels));
 }

@@ -1,0 +1,332 @@
+//! 【渲染缓存】【有界 LRU 缓存】为 Markdown 渲染结果、思考折行、Myers Diff 与本地读取预览文件
+//! 提供基于内容哈希、文件 mtime 与访问代际（LRU）的有界缓存，消除 512 条清空悬崖与每帧深拷贝。
+
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::acp::ToolDiff;
+use crate::markdown::MdRenderResult;
+use crate::term_image::{self, ImageProtocol};
+use crate::{diff, linebreak, markdown, theme};
+
+const MD_CACHE_MAX: usize = 512;
+const THOUGHT_CACHE_MAX: usize = 512;
+const DIFF_CACHE_MAX: usize = 512;
+const READ_FILE_CACHE_MAX: usize = 64;
+const MAX_CACHED_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Hash, PartialEq, Eq, Clone)]
+struct CacheKey {
+    entry_id: u64,
+    width: u16,
+    theme_revision: u64,
+    protocol: ImageProtocol,
+    cell_px: (usize, usize),
+}
+
+#[derive(Hash, PartialEq, Eq, Clone)]
+struct ThoughtCacheKey {
+    entry_id: u64,
+    width: u16,
+}
+
+struct CachedEntry<V> {
+    fingerprint: u64,
+    last_used: u64,
+    value: V,
+}
+
+struct CachedReadFile {
+    len: u64,
+    modified: Option<SystemTime>,
+    last_used: u64,
+    lines: Option<Arc<Vec<String>>>,
+}
+
+/// 渲染帧间复用的时间线多级有界 LRU 缓存。
+pub struct MdCache {
+    clock: u64,
+    entries: HashMap<CacheKey, CachedEntry<MdRenderResult>>,
+    thoughts: HashMap<ThoughtCacheKey, CachedEntry<Vec<String>>>,
+    diffs: HashMap<(u64, usize), CachedEntry<Arc<diff::ComputedDiff>>>,
+    read_files: HashMap<String, CachedReadFile>,
+}
+
+impl MdCache {
+    /// 创建空的多级渲染缓存。
+    pub fn new() -> Self {
+        Self {
+            clock: 0,
+            entries: HashMap::new(),
+            thoughts: HashMap::new(),
+            diffs: HashMap::new(),
+            read_files: HashMap::new(),
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    /// 读取并缓存本地文件按行切分结果，结合文件大小与 `mtime` 校验自动感知外部修改。
+    ///
+    /// 参数:
+    /// - `path`: 本地文件路径
+    ///
+    /// 返回:
+    /// - 文件可读且不超过 2MB 时返回按行切分的共享切片
+    pub(super) fn read_local_file(&mut self, path: &str) -> Option<Arc<Vec<String>>> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_CACHED_FILE_BYTES {
+            return None;
+        }
+        let len = meta.len();
+        let modified = meta.modified().ok();
+        let tick = self.next_tick();
+
+        // 1. 命中且文件大小与修改时间均一致时直接复用，避免重读磁盘
+        if let Some(cached) = self.read_files.get_mut(path)
+            && cached.len == len
+            && cached.modified == modified
+        {
+            cached.last_used = tick;
+            return cached.lines.clone();
+        }
+
+        // 2. 超出容量时按 LRU 淘汰最久未用的 25%，避免全量清空抖动
+        if self.read_files.len() >= READ_FILE_CACHE_MAX && !self.read_files.contains_key(path) {
+            evict_oldest_files(&mut self.read_files, READ_FILE_CACHE_MAX / 4);
+        }
+
+        let loaded = std::fs::read_to_string(path).ok().map(|content| {
+            let norm = crate::sanitize::normalize_line_endings(&content);
+            Arc::new(norm.lines().map(String::from).collect())
+        });
+        self.read_files.insert(
+            path.to_string(),
+            CachedReadFile {
+                len,
+                modified,
+                last_used: tick,
+                lines: loaded.clone(),
+            },
+        );
+        loaded
+    }
+
+    /// 渲染或命中缓存的 Markdown 行集合（内容哈希校验 + LRU 淘汰，流式增长原地覆盖）。
+    ///
+    /// 参数:
+    /// - `entry_id`: 对话条目唯一 ID
+    /// - `text`: Markdown 源码
+    /// - `width`: 渲染宽度
+    ///
+    /// 返回:
+    /// - 已渲染的 `MdRenderResult` 引用
+    pub fn render(&mut self, entry_id: u64, text: &str, width: u16) -> &MdRenderResult {
+        let key = CacheKey {
+            entry_id,
+            width,
+            theme_revision: theme::revision(),
+            protocol: term_image::detect_protocol(),
+            cell_px: term_image::probe::cell_pixel_size(),
+        };
+        if self.entries.len() >= MD_CACHE_MAX && !self.entries.contains_key(&key) {
+            evict_oldest_entries(&mut self.entries, MD_CACHE_MAX / 4);
+        }
+        let fp = content_fingerprint(text.as_bytes());
+        let tick = self.next_tick();
+        let slot = self.entries.entry(key).or_insert_with(|| CachedEntry {
+            fingerprint: u64::MAX,
+            last_used: tick,
+            value: MdRenderResult::default(),
+        });
+        slot.last_used = tick;
+        if slot.fingerprint != fp {
+            slot.fingerprint = fp;
+            slot.value = markdown::render_rich(text, width);
+        }
+        &slot.value
+    }
+
+    /// 缓存思考文本按宽度的折行结果，避免每帧重跑历史思考的字素切分与折行。
+    ///
+    /// 参数:
+    /// - `entry_id`: 思考条目 ID
+    /// - `trimmed`: 去除首尾空白后的思考文本
+    /// - `inner_w`: 可用列宽
+    ///
+    /// 返回:
+    /// - 折行后的字符串切片
+    pub fn wrap_thought(&mut self, entry_id: u64, trimmed: &str, inner_w: usize) -> &[String] {
+        let key = ThoughtCacheKey {
+            entry_id,
+            width: u16::try_from(inner_w).unwrap_or(u16::MAX),
+        };
+        if self.thoughts.len() >= THOUGHT_CACHE_MAX && !self.thoughts.contains_key(&key) {
+            evict_oldest_entries(&mut self.thoughts, THOUGHT_CACHE_MAX / 4);
+        }
+        let fp = content_fingerprint(trimmed.as_bytes());
+        let tick = self.next_tick();
+        let slot = self.thoughts.entry(key).or_insert_with(|| CachedEntry {
+            fingerprint: u64::MAX,
+            last_used: tick,
+            value: Vec::new(),
+        });
+        slot.last_used = tick;
+        if slot.fingerprint != fp {
+            let clean = crate::sanitize::sanitize_multiline(trimmed, 4);
+            let mut wrapped = Vec::new();
+            for raw_line in clean.lines() {
+                let cells: Vec<&str> = raw_line.graphemes(true).collect();
+                for range in linebreak::lines(&cells, inner_w) {
+                    wrapped.push(cells[range].concat());
+                }
+            }
+            slot.fingerprint = fp;
+            slot.value = wrapped;
+        }
+        &slot.value
+    }
+
+    /// 缓存工具调用的 Myers Diff 计算结果并以 `Arc` 零拷贝共享。
+    ///
+    /// 参数:
+    /// - `entry_id`: 工具条目 ID
+    /// - `diff_idx`: 条目内第几个文件 diff
+    /// - `td`: 原始新旧文本
+    ///
+    /// 返回:
+    /// - 共享引用 `Arc<diff::ComputedDiff>`
+    pub fn compute_diff(
+        &mut self,
+        entry_id: u64,
+        diff_idx: usize,
+        td: &ToolDiff,
+    ) -> Arc<diff::ComputedDiff> {
+        let key = (entry_id, diff_idx);
+        if self.diffs.len() >= DIFF_CACHE_MAX && !self.diffs.contains_key(&key) {
+            evict_oldest_entries(&mut self.diffs, DIFF_CACHE_MAX / 4);
+        }
+        let fp = diff_fingerprint(&td.old_text, &td.new_text);
+        let tick = self.next_tick();
+        if let Some(slot) = self.diffs.get_mut(&key)
+            && slot.fingerprint == fp
+        {
+            slot.last_used = tick;
+            return Arc::clone(&slot.value);
+        }
+        let computed = Arc::new(diff::compute(&td.old_text, &td.new_text));
+        self.diffs.insert(
+            key,
+            CachedEntry {
+                fingerprint: fp,
+                last_used: tick,
+                value: Arc::clone(&computed),
+            },
+        );
+        computed
+    }
+}
+
+fn content_fingerprint(bytes: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    bytes.len().hash(&mut h);
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+fn diff_fingerprint(old: &str, new: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    old.len().hash(&mut h);
+    old.hash(&mut h);
+    0xffu8.hash(&mut h);
+    new.len().hash(&mut h);
+    new.hash(&mut h);
+    h.finish()
+}
+
+fn evict_oldest_entries<K, V>(map: &mut HashMap<K, CachedEntry<V>>, count: usize)
+where
+    K: Eq + Hash + Clone,
+{
+    let drop_n = count.max(1).min(map.len());
+    let mut order: Vec<(u64, K)> = map
+        .iter()
+        .map(|(k, v)| (v.last_used, k.clone()))
+        .collect();
+    order.sort_unstable_by_key(|(ts, _)| *ts);
+    for (_, k) in order.into_iter().take(drop_n) {
+        map.remove(&k);
+    }
+}
+
+fn evict_oldest_files(map: &mut HashMap<String, CachedReadFile>, count: usize) {
+    let drop_n = count.max(1).min(map.len());
+    let mut order: Vec<(u64, String)> = map
+        .iter()
+        .map(|(k, v)| (v.last_used, k.clone()))
+        .collect();
+    order.sort_unstable_by_key(|(ts, _)| *ts);
+    for (_, k) in order.into_iter().take(drop_n) {
+        map.remove(&k);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lru_evicts_oldest_without_clearing_hot_entries() {
+        let mut cache = MdCache::new();
+        // 填充超过容量并持续访问第 1 条热点，验证不会触发全量清空悬崖
+        for i in 0..(MD_CACHE_MAX + 32) {
+            let _ = cache.render(i as u64, "hello", 80);
+            if i % 10 == 0 {
+                let _ = cache.render(0, "hello", 80);
+            }
+        }
+        assert!(cache.entries.len() <= MD_CACHE_MAX);
+        assert!(cache.entries.keys().any(|k| k.entry_id == 0));
+    }
+
+    #[test]
+    fn detects_equal_length_content_change_and_file_mtime_change() {
+        let mut cache = MdCache::new();
+        let td1 = ToolDiff {
+            path: "a.rs".into(),
+            old_text: "aaa".into(),
+            new_text: "bbb".into(),
+        };
+        let d1 = cache.compute_diff(1, 0, &td1);
+        let td2 = ToolDiff {
+            path: "a.rs".into(),
+            old_text: "aaa".into(),
+            new_text: "ccc".into(),
+        };
+        let d2 = cache.compute_diff(1, 0, &td2);
+        assert!(!Arc::ptr_eq(&d1, &d2));
+
+        let path = std::env::temp_dir().join(format!(
+            "agy_tui_cache_file_{}_{}.txt",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::write(&path, "line1\n").unwrap();
+        let pstr = path.to_string_lossy().into_owned();
+        let first = cache.read_local_file(&pstr).unwrap();
+        assert_eq!(first.as_slice(), &["line1".to_string()]);
+
+        std::fs::write(&path, "line1-updated\nline2\n").unwrap();
+        let second = cache.read_local_file(&pstr).unwrap();
+        assert_eq!(second.len(), 2);
+        let _ = std::fs::remove_file(&path);
+    }
+}

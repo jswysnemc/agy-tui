@@ -37,7 +37,7 @@ pub(super) fn chip_to_source(chip: &ImageChip) -> Option<ImageSource> {
                 .mime_type
                 .clone()
                 .unwrap_or_else(|| "image/png".to_string()),
-            data: data.clone(),
+            data: std::sync::Arc::from(data.as_str()),
             path: chip.path.as_deref().map(PathBuf::from),
         });
     }
@@ -124,11 +124,13 @@ pub(super) fn style_user_image_chips(
 /// - `width`: 正文总可用列宽
 /// - `out`: 正文渲染行向量
 /// - `inline_images`: 本帧高清图形放置块登记向量
+#[allow(clippy::too_many_arguments)]
 pub(super) fn push_user_image_controls_and_previews(
     entry_id: u64,
     images: &[ImageChip],
     bar: &Span<'static>,
     width: u16,
+    tool_labels: super::ToolLabelStyle,
     out: &mut Vec<RenderRow>,
     inline_images: &mut Vec<BodyImageBlock>,
 ) {
@@ -144,20 +146,22 @@ pub(super) fn push_user_image_controls_and_previews(
     let any_expanded = previewable.iter().any(|(_, chip, _)| chip.expanded);
     let inner_w = usize::from(width.saturating_sub(2)).max(4);
 
-    // 1. 紧凑单行收起/展开控制条（紧贴用户消息下方，无重色背景）
+    // 1. 紧凑单行收起/展开控制条（统一使用 ▴ 表示收起动作，与折叠条语义一致）
     let mut bar_spans = vec![bar.clone()];
     let mut bar_buttons = Vec::new();
     let mut col = 2usize;
     let toggle_label = if previewable.len() == 1 {
-        if any_expanded {
-            "▾ 收起小图".to_string()
-        } else {
-            "▸ 展开小图".to_string()
-        }
+        tool_labels.image_toggle_label(any_expanded, true).to_string()
     } else if any_expanded {
-        format!("▾ 收起 {} 张小图", previewable.len())
+        match tool_labels {
+            super::ToolLabelStyle::Zh => format!("▴ 收起 {} 张小图", previewable.len()),
+            super::ToolLabelStyle::Semantic => format!("▴ Hide {} previews", previewable.len()),
+        }
     } else {
-        format!("▸ 展开 {} 张小图", previewable.len())
+        match tool_labels {
+            super::ToolLabelStyle::Zh => format!("▸ 展开 {} 张小图", previewable.len()),
+            super::ToolLabelStyle::Semantic => format!("▸ Show {} previews", previewable.len()),
+        }
     };
     let toggle_w = toggle_label.width();
     bar_spans.push(Span::styled(toggle_label, theme::dim()));
@@ -419,7 +423,7 @@ mod tests {
         term.draw(|f| app.render(f)).unwrap();
         let initial = read_screen(&term);
         assert!(initial.contains("[图片 4] 这是啥"), "missing user text:\n{initial}");
-        assert!(initial.contains("▾ 收起小图"), "missing collapse button:\n{initial}");
+        assert!(initial.contains("▴ 收起小图"), "missing collapse button:\n{initial}");
         assert!(initial.contains("PNG 160×96"), "missing image size:\n{initial}");
         assert!(initial.contains('▀'), "default expanded state should show small thumbnail:\n{initial}");
 
@@ -530,7 +534,7 @@ mod tests {
         term.draw(|f| app.render(f)).unwrap();
         let screen = read_screen(&term);
         assert!(screen.contains("[图片 4] 这是啥"), "resumed text missing:\n{screen}");
-        assert!(screen.contains("▾ 收起小图"), "resumed thumbnail control missing:\n{screen}");
+        assert!(screen.contains("▴ 收起小图"), "resumed thumbnail control missing:\n{screen}");
         assert!(screen.contains('▀'), "resumed thumbnail should render by default:\n{screen}");
 
         term_image::probe::test_override::set(None);

@@ -3,6 +3,7 @@
 //! 粗体/斜体/删除线/行内代码、数学公式、裸链接与优雅短链接展示。
 
 pub mod code;
+mod code_card;
 pub mod diff_block;
 pub mod dollars;
 pub mod inline;
@@ -17,7 +18,6 @@ use ratatui::style::Style;
 use ratatui::text::Span;
 use unicode_width::UnicodeWidthStr;
 
-use crate::linebreak;
 use crate::rich_media::MediaKind;
 use crate::theme;
 use inline::{Folded, Piece, fold};
@@ -99,8 +99,8 @@ pub fn render_rich(text: &str, width: u16) -> MdRenderResult {
         fresh_item: false,
     };
 
-    for event in Parser::new_ext(&processed, options) {
-        r.event(event);
+    for (event, range) in Parser::new_ext(&processed, options).into_offset_iter() {
+        r.event(event, processed.get(range).unwrap_or(""));
     }
     r.finish()
 }
@@ -135,7 +135,7 @@ struct Renderer {
 }
 
 impl Renderer {
-    fn event(&mut self, event: Event) {
+    fn event(&mut self, event: Event, raw: &str) {
         // 0. 正在缓冲裸 `<svg>...</svg>` 片段时，将后续 Html / InlineHtml / Text / 换行归并至闭合标签
         if self.html_svg_buf.is_active() {
             match &event {
@@ -157,7 +157,7 @@ impl Renderer {
         }
         match event {
             Event::Start(tag) => self.start(tag),
-            Event::End(tag) => self.end(tag),
+            Event::End(tag) => self.end(tag, raw),
             Event::Text(text) => match &mut self.code {
                 Some((_, body)) => body.push_str(&text),
                 None => self.text(&text),
@@ -187,7 +187,7 @@ impl Renderer {
                     used: false,
                 }) = self.containers.last_mut()
                 {
-                    *marker = if done { "☑ " } else { "☐ " }.to_string();
+                    *marker = if done { "✓ " } else { "○ " }.to_string();
                 }
             }
             Event::InlineMath(tex) => {
@@ -317,7 +317,7 @@ impl Renderer {
         }
     }
 
-    fn end(&mut self, tag: TagEnd) {
+    fn end(&mut self, tag: TagEnd, raw: &str) {
         match tag {
             TagEnd::Paragraph => self.flush(),
             TagEnd::Heading(_) => {
@@ -328,7 +328,7 @@ impl Renderer {
                 self.flush();
                 self.containers.pop();
             }
-            TagEnd::CodeBlock => self.code_block(),
+            TagEnd::CodeBlock => self.code_block(rich_block::is_fenced_code_block_closed(raw)),
             TagEnd::List(_) => {
                 self.flush();
                 self.lists.pop();
@@ -439,177 +439,23 @@ impl Renderer {
         self.styles.iter().fold(base, |s, next| s.patch(*next))
     }
 
-    fn code_block(&mut self) {
+    fn code_block(&mut self, is_closed: bool) {
         let Some((lang, body)) = self.code.take() else {
             return;
         };
-        let p = theme::palette();
-        let code_bg = p.md_code_bg;
-        let room = usize::from(self.room());
-        // 参考 `sai`：无边框、无竖线装饰符，仅以柔和底色卡片与静谧语言标签区分代码块，
-        // 避免划词或终端原生拖选时混入任何装饰字符。
-        let left_inset = usize::from(room >= 20);
-        let right_inset = usize::from(room >= 20);
-        let inner_pad_left = 1usize;
-        let inner_pad_right = 1usize;
-        let card_w = room.saturating_sub(left_inset + right_inset).max(4);
-        let code_w = card_w
-            .saturating_sub(inner_pad_left + inner_pad_right)
-            .max(2);
-        let bg_style = Style::new().bg(code_bg);
-
-        let lang_trimmed = lang.trim();
-
-        // 0. 公式与 SVG 代码块优先光栅化为透明底高清图形；解析失败则平滑回退源码
-        if rich_block::is_math_lang(lang_trimmed)
-            && self.emit_rich_media(MediaKind::Math, &body, true)
-        {
-            return;
-        }
-        if rich_block::is_svg_lang(lang_trimmed)
-            && self.emit_rich_media(MediaKind::Svg, &body, true)
-        {
-            return;
-        }
-
-        let mut is_first_row = true;
-        if !lang_trimmed.is_empty() {
-            let tag = linebreak::clip(lang_trimmed, code_w as u16);
-            let pad = card_w.saturating_sub(inner_pad_left + tag.width());
-            let mut spans = Vec::with_capacity(4);
-            if left_inset > 0 {
-                spans.push(Span::raw(" ".repeat(left_inset)));
-            }
-            spans.push(Span::styled(" ".repeat(inner_pad_left), bg_style));
-            spans.push(Span::styled(tag, theme::dim().bg(code_bg)));
-            if pad > 0 {
-                spans.push(Span::styled(" ".repeat(pad), bg_style));
-            }
-            let lead = self.lead(is_first_row);
-            let lead_w: usize = lead.iter().map(|s| s.content.width()).sum();
-            is_first_row = false;
-            self.out.push(MdLine {
-                lead,
-                folded: Folded {
-                    spans,
-                    links: Vec::new(),
-                    graphics: Vec::new(),
-                    joined: false,
-                },
-                content_offset: u16::try_from(lead_w + left_inset + inner_pad_left)
-                    .unwrap_or(u16::MAX),
-                decorative: true,
-            });
-        }
-
-        // 1. Mermaid 代码块优先走纯 Rust Unicode 框线渲染；暂不支持的类型回退到高亮源码
-        if mermaid::is_mermaid_lang(lang_trimmed)
-            && let Some(diagram_lines) = mermaid::render(&body, code_w)
-        {
-            for diagram_line in diagram_lines {
-                let mut used_w = 0usize;
-                let mut spans = Vec::with_capacity(diagram_line.spans.len() + 3);
-                if left_inset > 0 {
-                    spans.push(Span::raw(" ".repeat(left_inset)));
-                }
-                spans.push(Span::styled(" ".repeat(inner_pad_left), bg_style));
-                for span in diagram_line.spans {
-                    used_w += span.content.width();
-                    spans.push(Span::styled(span.content, span.style.bg(code_bg)));
-                }
-                let pad = card_w.saturating_sub(inner_pad_left + used_w);
-                if pad > 0 {
-                    spans.push(Span::styled(" ".repeat(pad), bg_style));
-                }
-                let lead = self.lead(is_first_row);
-                let lead_w: usize = lead.iter().map(|s| s.content.width()).sum();
-                is_first_row = false;
-                self.out.push(MdLine {
-                    lead,
-                    folded: Folded {
-                        spans,
-                        links: Vec::new(),
-                        graphics: Vec::new(),
-                        joined: false,
-                    },
-                    content_offset: u16::try_from(lead_w + left_inset + inner_pad_left)
-                        .unwrap_or(u16::MAX),
-                    decorative: false,
-                });
-            }
-            return;
-        }
-        // 1.5 原有 Unicode 框线暂不支持的 Mermaid 图表类型（如 pie / gantt / erDiagram / mindmap）
-        //     统一转为透明底高清图片渲染；仅解析失败时回退高亮源码
-        if mermaid::is_mermaid_lang(lang_trimmed) {
-            let saved_header = self
-                .out
-                .last()
-                .is_some_and(|l| l.decorative)
-                .then(|| self.out.pop())
-                .flatten();
-            if self.emit_rich_media(MediaKind::Mermaid, &body, true) {
-                return;
-            }
-            if let Some(hdr) = saved_header {
-                self.out.push(hdr);
-            }
-        }
-
-        let is_shell_block = matches!(
-            lang_trimmed.to_ascii_lowercase().as_str(),
-            "sh" | "bash" | "zsh" | "shell" | "powershell" | "pwsh" | "ps1" | "cmd" | "bat"
+        let room = self.room();
+        let containers = &mut self.containers;
+        let out = &mut self.out;
+        let images = &mut self.images;
+        code_card::render_code_block(
+            &lang,
+            &body,
+            is_closed,
+            room,
+            |first| build_lead(containers, first),
+            out,
+            images,
         );
-        let is_diff_block = diff_block::is_diff_lang(lang_trimmed);
-        let mut diff_hl = is_diff_block.then(diff_block::DiffBlockHighlighter::new);
-        let mut hl = code::Highlighter::new(code::find_language(lang_trimmed));
-        for raw_line in body.trim_end_matches('\n').split('\n') {
-            let (pieces, row_bg_override) = if let Some(dhl) = &mut diff_hl {
-                dhl.line(raw_line)
-            } else if is_shell_block {
-                (shell_highlight::highlight_shell_line(raw_line, Some(lang_trimmed)), None)
-            } else {
-                (hl.line(raw_line), None)
-            };
-            let pieces = if pieces.is_empty() {
-                vec![Piece::new("", theme::text())]
-            } else {
-                pieces
-            };
-            let line_bg = row_bg_override.unwrap_or(code_bg);
-            let line_bg_style = Style::new().bg(line_bg);
-            for folded_line in fold(&pieces, code_w as u16) {
-                let mut used_w = 0usize;
-                let mut spans = Vec::with_capacity(folded_line.spans.len() + 3);
-                if left_inset > 0 {
-                    spans.push(Span::raw(" ".repeat(left_inset)));
-                }
-                spans.push(Span::styled(" ".repeat(inner_pad_left), line_bg_style));
-                for span in folded_line.spans {
-                    used_w += span.content.width();
-                    spans.push(Span::styled(span.content, span.style.bg(line_bg)));
-                }
-                let pad = card_w.saturating_sub(inner_pad_left + used_w);
-                if pad > 0 {
-                    spans.push(Span::styled(" ".repeat(pad), line_bg_style));
-                }
-                let lead = self.lead(is_first_row);
-                let lead_w: usize = lead.iter().map(|s| s.content.width()).sum();
-                is_first_row = false;
-                self.out.push(MdLine {
-                    lead,
-                    folded: Folded {
-                        spans,
-                        links: Vec::new(),
-                        graphics: Vec::new(),
-                        joined: folded_line.joined,
-                    },
-                    content_offset: u16::try_from(lead_w + left_inset + inner_pad_left)
-                        .unwrap_or(u16::MAX),
-                    decorative: false,
-                });
-            }
-        }
     }
 
     fn rule(&mut self) {

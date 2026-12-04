@@ -111,6 +111,17 @@ pub fn worker_worktrees_dir() -> PathBuf {
         })
 }
 
+/// 返回富媒体（LaTeX/Mermaid/SVG）用户级隔离 PNG 缓存目录，避免多用户共享 `/tmp` 冲突。
+///
+/// 返回:
+/// - Unix: `$XDG_CACHE_HOME/agy-tui/rendered` 或 `~/.cache/agy-tui/rendered`
+/// - Windows: `%LOCALAPPDATA%\agy-tui\rendered`（回退系统临时目录）
+pub fn rendered_media_dir() -> PathBuf {
+    cache_dir()
+        .map(|d| d.join("rendered"))
+        .unwrap_or_else(|| std::env::temp_dir().join(APP_DIR_NAME).join("rendered"))
+}
+
 /// 折叠用户主目录前缀为 `~`（仅匹配完整路径边界，避免误替换相似前缀）。
 ///
 /// 参数:

@@ -186,6 +186,7 @@ async fn main() -> Result<()> {
         .as_deref()
         .and_then(ToolLabelStyle::parse)
         .unwrap_or(prefs.tool_labels);
+    app.apply_display_prefs(prefs.thought_compact, prefs.todos_compact);
     if local_agy && let Some(root) = paths::agy_brain_dir() { app.subagents.enable_local(root); }
 
     // 2. 按配置异步启动微信接入守护（不阻塞终端初始化与首帧渲染）
@@ -397,8 +398,21 @@ fn draw_frame(
     )?;
     // 2. 执行 ratatui 整帧差异渲染（内部在末尾将光标定位到输入框并恢复显示）
     let draw_res = terminal.draw(|f| app.render(f)).map(|_| ());
+    // 2.5 物理擦拭正文右侧 1~2 列空白槽，防止字体宽窄偏差导致残影滞留
+    let scrub_res = if draw_res.is_ok()
+        && let Some(gutter) = app.last_hits.right_gutter_scrub
+    {
+        sanitize::scrub_gutter_spaces(
+            terminal.backend_mut(),
+            gutter,
+            theme::palette().background,
+            app.last_hits.cursor_pos,
+        )
+    } else {
+        Ok(())
+    };
     // 3. 在同一同步帧内叠绘原生高清终端图片（Kitty / iTerm2 / Sixel），并在需要时恢复硬件光标
-    let img_res = if draw_res.is_ok() {
+    let img_res = if draw_res.is_ok() && scrub_res.is_ok() {
         image_presenter
             .present(
                 terminal.backend_mut(),
@@ -412,6 +426,7 @@ fn draw_frame(
     // 4. 无论绘制是否出错，都必须关闭同步更新并冲刷缓冲，防止终端画面挂起
     let end_res = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
     draw_res?;
+    scrub_res?;
     img_res?;
     end_res?;
     Ok(())
@@ -428,7 +443,9 @@ async fn run_loop(
 ) -> Result<()> {
     let mut term_input = TerminalInputReader::spawn();
     let mut image_presenter = term_image::TerminalImagePresenter::new();
+    rich_media::svg::prewarm_fontdb_background();
     let mut last_tick = std::time::Instant::now();
+    let mut last_anim_draw = std::time::Instant::now();
     let mut last_bg_draw = std::time::Instant::now();
     let mut dirty = true;
 
@@ -503,15 +520,20 @@ async fn run_loop(
             last_tick = std::time::Instant::now();
         }
 
-        // 仅在有状态变化、动效进行中或存在后台任务节拍时重绘，空闲零空转
+        // 仅在有状态变化、动画帧间隔到达（>= 32ms）或后台任务节拍到期时重绘，消除生成期高频鼠标移动引发的无节流重绘风暴
         let animating = app.is_generating() || app.connecting;
+        let anim_due = animating && last_anim_draw.elapsed() >= Duration::from_millis(32);
         let bg_tick_due = app.has_background_tasks()
             && last_bg_draw.elapsed() >= Duration::from_millis(250);
-        if dirty || animating || bg_tick_due {
+        if dirty || anim_due || bg_tick_due {
             draw_frame(terminal, app, &mut image_presenter)?;
             dirty = false;
+            let now = std::time::Instant::now();
+            if anim_due || animating {
+                last_anim_draw = now;
+            }
             if bg_tick_due {
-                last_bg_draw = std::time::Instant::now();
+                last_bg_draw = now;
             }
         }
 
@@ -524,8 +546,8 @@ async fn run_loop(
         // 事件驱动等待：同时监听终端输入、ACP 异步流与精确计算的定时唤醒（彻底空闲时 0 唤醒）
         let mut wait_delay = app.next_timer_delay();
         if animating {
-            let d = Duration::from_millis(32);
-            wait_delay = Some(wait_delay.map_or(d, |cur| cur.min(d)));
+            let rem = Duration::from_millis(32).saturating_sub(last_anim_draw.elapsed());
+            wait_delay = Some(wait_delay.map_or(rem, |cur| cur.min(rem)));
         } else if app.has_background_tasks() {
             let rem = Duration::from_millis(250).saturating_sub(last_bg_draw.elapsed());
             wait_delay = Some(wait_delay.map_or(rem, |cur| cur.min(rem)));

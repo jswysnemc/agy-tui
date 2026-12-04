@@ -111,6 +111,8 @@ impl App {
                         | PickerKind::Status
                         | PickerKind::Queue
                         | PickerKind::ToolLabels
+                        | PickerKind::ThoughtDisplay
+                        | PickerKind::TodosDisplay
                         | PickerKind::Wechat
                 ) =>
             {
@@ -125,6 +127,8 @@ impl App {
                         | PickerKind::Status
                         | PickerKind::Queue
                         | PickerKind::ToolLabels
+                        | PickerKind::ThoughtDisplay
+                        | PickerKind::TodosDisplay
                         | PickerKind::Wechat
                 )
                     && !key.modifiers.contains(KeyModifiers::CONTROL)
@@ -200,6 +204,14 @@ impl App {
             PickerKind::Resume => {
                 self.load_session(item.id);
             }
+            PickerKind::UserMessages => {
+                if let Ok(eid) = item.id.parse::<u64>()
+                    && let Some(&target_row) = self.last_hits.entry_starts.get(&eid)
+                {
+                    self.auto_follow = false;
+                    self.scroll = target_row;
+                }
+            }
             PickerKind::Theme => {
                 if let Some(label) = theme::set_by_id(&item.id) {
                     self.save_prefs();
@@ -241,6 +253,23 @@ impl App {
                     self.set_tool_labels_style(style);
                 }
             }
+            PickerKind::ThoughtDisplay => match item.id.as_str() {
+                "compact" => self.set_thought_compact(true),
+                "preview" => self.set_thought_compact(false),
+                "expanded" => {
+                    self.thought_compact = false;
+                    self.transcript
+                        .apply_thought_display_all(crate::transcript::ThoughtDisplay::Expanded);
+                    self.save_prefs();
+                    self.toast("思考展示已切换为展开全部", false);
+                }
+                _ => {}
+            },
+            PickerKind::TodosDisplay => match item.id.as_str() {
+                "compact" => self.set_todos_compact(true),
+                "expand" => self.set_todos_compact(false),
+                _ => {}
+            },
             PickerKind::Wechat => match item.id.as_str() {
                 "session_toggle" => self.set_wechat_session_enabled(!self.wechat.enabled),
                 "default_toggle" => self.set_wechat_default_enabled(!self.wechat.persisted_enabled),
@@ -521,6 +550,120 @@ impl App {
         ));
     }
 
+    /// 打开思考块展示形态选择弹窗（单行收起 / 末尾 3 行预览 / 展开全部）。
+    pub(super) fn open_thought_picker(&mut self) {
+        let cur = self.transcript.default_thought_display;
+        let items = vec![
+            PickerItem::simple(
+                "compact",
+                "单行收起 (compact)",
+                "思考块默认折叠为单行摘要，点击可展开查看",
+                self.thought_compact || cur == crate::transcript::ThoughtDisplay::Collapsed,
+            ),
+            PickerItem::simple(
+                "preview",
+                "末尾 3 行预览 (preview·默认)",
+                "流式与完成后默认展示末尾 3 行思考，上方可步进展开",
+                !self.thought_compact && cur == crate::transcript::ThoughtDisplay::Preview,
+            ),
+            PickerItem::simple(
+                "expanded",
+                "展开全部 (expanded)",
+                "完整展示全部思考正文",
+                !self.thought_compact && cur == crate::transcript::ThoughtDisplay::Expanded,
+            ),
+        ];
+        let selected = items.iter().position(|i| i.active).unwrap_or(0);
+        self.picker = Some(PickerState::new(
+            PickerKind::ThoughtDisplay,
+            "思考展示形态 (/thought)",
+            items,
+            selected,
+        ));
+    }
+
+    /// 打开待办 Todos 展示形态选择弹窗（默认单行收起 vs 展开清单）。
+    pub(super) fn open_todos_picker(&mut self) {
+        let items = vec![
+            PickerItem::simple(
+                "compact",
+                "单行收起 (compact·默认)",
+                "时间线与底部停靠待办条默认收为单行摘要，右侧边栏始终保持多行清单",
+                self.todos_compact,
+            ),
+            PickerItem::simple(
+                "expand",
+                "展开清单 (expand)",
+                "时间线与底部停靠待办条默认展开步骤列表与实时进度",
+                !self.todos_compact,
+            ),
+        ];
+        let selected = items.iter().position(|i| i.active).unwrap_or(0);
+        self.picker = Some(PickerState::new(
+            PickerKind::TodosDisplay,
+            "待办 Todos 展示形态 (/todos)",
+            items,
+            selected,
+        ));
+    }
+
+    /// 打开用户消息跳转弹窗（列出当前会话全部用户消息并支持搜索定位）。
+    pub(super) fn open_user_messages_picker(&mut self) {
+        let prompts: Vec<(u64, String)> = self
+            .transcript
+            .user_prompts(usize::MAX)
+            .into_iter()
+            .filter(|(_, text)| !text.is_empty())
+            .collect();
+        if prompts.is_empty() {
+            self.toast("当前会话暂无用户消息", false);
+            return;
+        }
+        // 标记当前视口顶部附近对应的用户消息为活跃项
+        let active_eid = if self.auto_follow {
+            prompts.last().map(|(id, _)| *id)
+        } else {
+            prompts
+                .iter()
+                .rev()
+                .find(|(id, _)| {
+                    self.last_hits
+                        .entry_starts
+                        .get(id)
+                        .is_some_and(|&start| start <= self.scroll)
+                })
+                .map(|(id, _)| *id)
+                .or_else(|| prompts.first().map(|(id, _)| *id))
+        };
+        let total = prompts.len();
+        let items: Vec<PickerItem> = prompts
+            .into_iter()
+            .enumerate()
+            .rev()
+            .map(|(idx, (eid, text))| {
+                let mut item = PickerItem::simple(
+                    eid.to_string(),
+                    text,
+                    format!("#{} / {}", idx + 1, total),
+                    active_eid == Some(eid),
+                );
+                item.meta = format!("#{}", idx + 1);
+                item
+            })
+            .collect();
+        let selected = items.iter().position(|i| i.active).unwrap_or(0);
+        let title = match self.tool_labels {
+            ToolLabelStyle::Zh => "跳转用户消息",
+            ToolLabelStyle::Semantic => "Jump to User Message",
+        };
+        self.picker = Some(PickerState::new(
+            PickerKind::UserMessages,
+            title,
+            items,
+            selected,
+        ));
+    }
+
     /// 打开微信接入控制弹窗（当前会话按需接入、启动默认策略、扫码登录二维码、注销凭证）。
     pub(super) fn open_wechat_picker(&mut self) {
         let state_label = self.wechat.state.label();
@@ -579,7 +722,8 @@ impl App {
             ("/image [路径]", "手动粘贴剪贴板图片或附加指定本地图片"),
             ("Shift + Tab", "快速循环切换执行模式 (default / accept-edits / plan)"),
             ("Ctrl + B", "显示 / 隐藏右侧边栏"),
-            ("Ctrl + T / /todo", "展开 / 收起任务清单（支持 agy update_steps 与 ACP plan）"),
+            ("Ctrl + T / /todos", "展开 / 收起待办 Todos（/todos [compact|expand] 默认单行）"),
+            ("/thought [compact|preview]", "配置思考展示形态：单行收起 / 末尾 3 行预览 / 展开全部"),
             ("Ctrl + O", "展开 / 折叠全部思考过程与长 Diff / 工具详情"),
             ("PgUp / PgDn / 滚轮", "滚动对话内容；End 回到底部恢复跟随"),
             ("Esc", "中断当前生成 / 关闭浮层 / 清空输入框"),

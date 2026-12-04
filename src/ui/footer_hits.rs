@@ -1,0 +1,54 @@
+//! 底部状态栏可交互芯片类型与命中热区定义（打通首页配置行与对话态底栏交互一致性）。
+
+use ratatui::layout::Rect;
+
+/// 底部状态栏左侧可点击配置芯片枚举。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FooterChip {
+    Model,
+    Effort,
+    Mode,
+    Queue,
+}
+
+/// 底部单行状态栏全部鼠标命中热区快照。
+#[derive(Debug, Clone, Default)]
+pub struct FooterHits {
+    pub usage_cell: Rect,
+    pub model: Rect,
+    pub effort: Rect,
+    pub mode: Rect,
+    pub queue: Rect,
+}
+
+impl FooterHits {
+    /// 根据屏幕坐标命中左侧可点击芯片（不含右侧 `usage_cell`）。
+    ///
+    /// 参数:
+    /// - `col`: 鼠标列坐标
+    /// - `row`: 鼠标行坐标
+    ///
+    /// 返回:
+    /// - 命中时返回对应 `FooterChip`，否则返回 `None`
+    pub fn hit_chip(&self, col: u16, row: u16) -> Option<FooterChip> {
+        let contains = |r: Rect| {
+            r.width > 0
+                && r.height > 0
+                && col >= r.x
+                && col < r.right()
+                && row >= r.y
+                && row < r.bottom()
+        };
+        if contains(self.model) {
+            Some(FooterChip::Model)
+        } else if contains(self.effort) {
+            Some(FooterChip::Effort)
+        } else if contains(self.mode) {
+            Some(FooterChip::Mode)
+        } else if contains(self.queue) {
+            Some(FooterChip::Queue)
+        } else {
+            None
+        }
+    }
+}

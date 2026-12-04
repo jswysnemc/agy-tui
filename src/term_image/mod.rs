@@ -59,14 +59,28 @@ pub struct ToolImagePreview {
     pub halfblock_rows: Vec<Vec<Span<'static>>>,
 }
 
-/// 提取主题背景与边框 RGB，供透明合成与缩略图细边框使用。
+/// 提取主题背景与边框 RGB（透明模式下按前景亮度自动推断亮/暗表面色）。
 fn theme_tile_colors() -> ([u8; 3], [u8; 3]) {
     let p = crate::theme::palette();
     let to_rgb = |c: Color, fallback: [u8; 3]| match c {
         Color::Rgb(r, g, b) => [r, g, b],
         _ => fallback,
     };
-    let bg = to_rgb(p.surface, [36, 38, 52]);
+    let is_light_transparent = p.surface == Color::Reset
+        && match p.text {
+            Color::Rgb(r, g, b) => {
+                (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000 < 128
+            }
+            _ => false,
+        };
+    let bg = to_rgb(
+        p.surface,
+        if is_light_transparent {
+            [236, 238, 246]
+        } else {
+            [36, 38, 52]
+        },
+    );
     let border = to_rgb(p.faint, [112, 118, 148]);
     (bg, border)
 }
@@ -96,9 +110,11 @@ pub fn composer_tile_halfblocks(source: &ImageSource) -> Option<Arc<Vec<Vec<Span
         return cached.clone();
     }
 
+    let cell_px = probe::cell_pixel_size();
     let built = decode::decode_image(source).ok().map(|img| {
+        let tile = decode::compose_composer_tile(&img, cell_px, bg, border);
         let rows = encode::encode_halfblock_rows(
-            &img,
+            &image::DynamicImage::ImageRgb8(tile),
             COMPOSER_TILE_COLS,
             COMPOSER_TILE_ROWS,
             bg,
@@ -189,6 +205,8 @@ pub fn encode_placement_cached(
     protocol.hash(&mut h);
     cell_px.hash(&mut h);
     bg.hash(&mut h);
+    border.hash(&mut h);
+    crate::theme::revision().hash(&mut h);
     let key = h.finish();
 
     static CACHE: OnceLock<Mutex<VecDeque<(u64, Option<Arc<EncodedGraphic>>)>>> = OnceLock::new();
@@ -208,23 +226,52 @@ pub fn encode_placement_cached(
         let encoded = match placement.kind {
             PlacementKind::ComposerTile => {
                 let canvas = decode::compose_composer_tile(&img, cell_px, bg, border);
-                encode::encode_native_graphic(&canvas, cols, vis_rows, protocol)
+                encode::encode_native_graphic(&canvas, cols, vis_rows, cell_px, protocol)
             }
             PlacementKind::ToolInline | PlacementKind::InlineGraphic => {
                 let center_x = placement.kind == PlacementKind::InlineGraphic;
                 let full_canvas =
                     encode::rasterize_inline_rgba(&img, cols, total_rows, cell_px, center_x);
-                let final_canvas = if placement.crop_top_rows > 0 || vis_rows_u16 < total_rows_u16 {
-                    encode::crop_rgba_rows(
-                        &full_canvas,
+                if protocol == ImageProtocol::Kitty {
+                    // Kitty 原生支持源矩形裁剪 (x,y,w,h)，滚动全过程复用同一张整图 image_id 零重传
+                    let src_rect = encode::compute_crop_pixel_rect(
+                        full_canvas.width(),
+                        full_canvas.height(),
                         placement.crop_top_rows,
                         vis_rows_u16,
                         total_rows_u16,
+                    );
+                    encode::encode_native_rgba_graphic(
+                        &full_canvas,
+                        cols,
+                        vis_rows,
+                        cell_px,
+                        protocol,
+                        bg,
+                        src_rect,
                     )
                 } else {
-                    full_canvas
-                };
-                encode::encode_native_rgba_graphic(&final_canvas, cols, vis_rows, protocol, bg)
+                    let final_canvas = if placement.crop_top_rows > 0 || vis_rows_u16 < total_rows_u16
+                    {
+                        encode::crop_rgba_rows(
+                            &full_canvas,
+                            placement.crop_top_rows,
+                            vis_rows_u16,
+                            total_rows_u16,
+                        )
+                    } else {
+                        full_canvas
+                    };
+                    encode::encode_native_rgba_graphic(
+                        &final_canvas,
+                        cols,
+                        vis_rows,
+                        cell_px,
+                        protocol,
+                        bg,
+                        None,
+                    )
+                }
             }
         };
         encoded.ok().map(Arc::new)
@@ -315,7 +362,7 @@ mod tests {
         let b64 = generate_demo_png_base64();
         let src = ImageSource::Base64 {
             mime_type: "image/png".into(),
-            data: b64,
+            data: Arc::from(b64),
             path: None,
         };
         assert_eq!(probe_dimensions(&src), Some((160, 96)));
@@ -357,7 +404,7 @@ mod tests {
         let mut presenter = TerminalImagePresenter::new();
         let src = ImageSource::Base64 {
             mime_type: "image/png".into(),
-            data: generate_demo_png_base64(),
+            data: Arc::from(generate_demo_png_base64()),
             path: None,
         };
         let p = ImagePlacement {

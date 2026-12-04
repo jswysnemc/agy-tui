@@ -237,8 +237,8 @@ fn tool_folds_are_independent_and_count_visual_lines() {
         ((cmd, FoldSection::ToolCommand), 22),
         ((cmd, FoldSection::ToolOutput), 28),
         ((read, FoldSection::ToolReadPreview), 156),
-        ((edit, FoldSection::ToolDiff(0)), 60),
-        ((edit, FoldSection::ToolDiff(1)), 60),
+        ((edit, FoldSection::ToolDiff(0)), 612),
+        ((edit, FoldSection::ToolDiff(1)), 612),
     ] {
         assert!(
             before[&target].contains(&format!(" {count} 行")),
@@ -252,10 +252,9 @@ fn tool_folds_are_independent_and_count_visual_lines() {
         .reveal_fold(cmd, FoldSection::ToolCommand, true);
     let after = markers(&app);
     assert!(
-        after[&(edit, FoldSection::ToolDiff(0))].contains(" 20 行")
-            && after[&(edit, FoldSection::ToolDiff(0))].contains("展开剩余 20 行")
-            && !after[&(edit, FoldSection::ToolDiff(0))].contains("+40 行"),
-        "diff remainder <= 40 should not show +40: {:?}",
+        after[&(edit, FoldSection::ToolDiff(0))].contains(" 572 行")
+            && after[&(edit, FoldSection::ToolDiff(0))].contains("+40 行"),
+        "diff reveal step should advance by 40 visual lines: {:?}",
         after[&(edit, FoldSection::ToolDiff(0))]
     );
     assert_eq!(
@@ -422,52 +421,55 @@ fn agy_update_steps_renders_in_timeline_sidebar_and_narrow_todo_bar() {
         "timeline plan entry should default to single-line collapsed summary"
     );
 
-    // 3. 宽屏下底部始终固定展示展开态任务清单，同时右侧边栏同步显示「任务清单 (2/3)」
+    // 3. 默认单行模式（todos_compact = true）：底部停靠单行待办条，侧边栏同步显示单行「待办 (2/3)」
     wide_term.draw(|f| app.render(f)).unwrap();
     let wide_text: String = (0..42)
         .map(|row| app.last_hits.screen_snapshot.slice_row_text(row, 0, 140))
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(wide_text.contains("任务清单 (2/3)"), "missing sidebar todo section:\n{wide_text}");
+    assert!(wide_text.contains("待办 (2/3)"), "missing sidebar todo section:\n{wide_text}");
     assert!(
-        wide_text.contains("任务 2/3") && wide_text.contains("Ctrl+T 收起"),
-        "wide screen should dock expanded todo bar at bottom:\n{wide_text}"
+        wide_text.contains("待办 2/3") && wide_text.contains("Ctrl+T 展开"),
+        "wide screen should dock single-line todo bar by default:\n{wide_text}"
     );
     assert!(wide_text.contains("补充单元测试"), "missing active step in view:\n{wide_text}");
     let todo_rect = app.last_hits.sidebar.todo_area;
-    assert!(todo_rect.width > 0 && todo_rect.height >= 4);
+    assert!(todo_rect.width > 0 && todo_rect.height >= 3);
     assert!(mouse(&mut app, MouseEventKind::Moved, todo_rect.x + 1, todo_rect.y));
     assert_eq!(app.hover, HoverTarget::SidebarTodo);
 
-    // 4. 窄屏（无侧栏）同样固定在底部展示展开清单，按 Ctrl+T 或点击标题行可收起为单行并再展开
+    // 4. 窄屏（无侧栏）默认单行停靠在底部，按 Ctrl+T 展开后再点击标题行可收起并再展开
     let mut narrow_term = Terminal::new(TestBackend::new(84, 28)).unwrap();
-    narrow_term.draw(|f| app.render(f)).unwrap();
-    let expanded_narrow: String = (0..28)
-        .map(|row| app.last_hits.screen_snapshot.slice_row_text(row, 0, 84))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        expanded_narrow.contains("任务 2/3")
-            && expanded_narrow.contains("Ctrl+T 收起")
-            && expanded_narrow.contains("排查协议报文"),
-        "narrow screen should render expanded docked todo bar by default:\n{expanded_narrow}"
-    );
-    app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
-    assert!(!app.todo_bar_expanded);
     narrow_term.draw(|f| app.render(f)).unwrap();
     let collapsed_narrow: String = (0..28)
         .map(|row| app.last_hits.screen_snapshot.slice_row_text(row, 0, 84))
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        collapsed_narrow.contains("任务 2/3") && collapsed_narrow.contains("Ctrl+T 展开"),
-        "collapsed docked todo bar should stay as single line:\n{collapsed_narrow}"
+        collapsed_narrow.contains("待办 2/3") && collapsed_narrow.contains("Ctrl+T 展开"),
+        "narrow screen should render single-line docked todo bar by default:\n{collapsed_narrow}"
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+    assert!(app.todo_bar_expanded);
+    narrow_term.draw(|f| app.render(f)).unwrap();
+    let expanded_narrow: String = (0..28)
+        .map(|row| app.last_hits.screen_snapshot.slice_row_text(row, 0, 84))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        expanded_narrow.contains("待办 2/3")
+            && expanded_narrow.contains("Ctrl+T 收起")
+            && expanded_narrow.contains("排查协议报文"),
+        "expanded docked todo bar should show steps:\n{expanded_narrow}"
     );
     let toggle_rect = app.last_hits.todo_bar_toggle;
     assert!(toggle_rect.width > 0 && toggle_rect.height == 1);
     mouse(&mut app, MouseEventKind::Down(MouseButton::Left), toggle_rect.x + 1, toggle_rect.y);
     mouse(&mut app, MouseEventKind::Up(MouseButton::Left), toggle_rect.x + 1, toggle_rect.y);
-    assert!(app.todo_bar_expanded, "clicking docked todo bar should expand it again");
+    assert!(!app.todo_bar_expanded, "clicking docked todo bar should collapse it");
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), toggle_rect.x + 1, toggle_rect.y);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), toggle_rect.x + 1, toggle_rect.y);
+    assert!(app.todo_bar_expanded, "clicking docked todo bar again should expand it");
 
     // 5. 矮终端（16 行高）展开 10 条长列表时，聚焦步骤与上下省略提示必须完整呈现且不丢项
     let long_steps: Vec<serde_json::Value> = (0..10)
@@ -547,7 +549,7 @@ fn overlay_popups_and_drawers_support_mouse_hover_click_and_dismiss() {
 
     // 1. 状态弹窗（与用户截图同款）：点击底栏用量打开、悬停切高亮、点击外部关闭、点击选项直接执行
     term.draw(|f| app.render(f)).unwrap();
-    let usage_rect = app.last_hits.usage_cell;
+    let usage_rect = app.last_hits.footer.usage_cell;
     assert!(usage_rect.width > 0, "usage cell should be clickable");
     mouse(&mut app, MouseEventKind::Down(MouseButton::Left), usage_rect.x + 1, usage_rect.y);
     mouse(&mut app, MouseEventKind::Up(MouseButton::Left), usage_rect.x + 1, usage_rect.y);
@@ -716,65 +718,5 @@ fn overlay_popups_and_drawers_support_mouse_hover_click_and_dismiss() {
     assert!(
         app.picker.as_ref().is_some_and(|p| p.kind == PickerKind::Theme),
         "clicking /theme in completion menu should open theme picker"
-    );
-}
-
-/// 验证优化后的启动首页在 84 列与 62 列下均完整展示快捷键（绝不截断「/help 帮助」），且支持点击打开浮层与最近会话直达。
-#[test]
-fn home_screen_never_truncates_shortcuts_and_supports_clicking_actions_and_sessions() {
-    use crate::acp::SessionSummary;
-
-    crate::theme::init(crate::theme::ThemePreset::MiyuLavender, true);
-    let mut app = App::new(
-        None,
-        "/home/snemc/workspace/agy-tui".into(),
-        None,
-        true,
-        false,
-    );
-    app.connecting = false;
-    app.agent_banner = "Antigravity ACP Server v1.5.17".into();
-    app.fallback_model_name = "Gemini 4 Neon".into();
-    app.recent_sessions = vec![SessionSummary {
-        session_id: "sess-recent-1".into(),
-        cwd: "/home/snemc/workspace/agy-tui".into(),
-        title: "排查 agy todo 展示与启动页布局".into(),
-        updated_at: chrono::Local::now().to_rfc3339(),
-    }];
-
-    for (w, h) in [(84u16, 26u16), (62u16, 24u16)] {
-        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-        term.draw(|f| app.render(f)).unwrap();
-        let text: String = (0..h)
-            .map(|row| app.last_hits.screen_snapshot.slice_row_text(row, 0, w))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(text.contains("agy-tui"), "missing title at {w}x{h}:\n{text}");
-        assert!(text.contains("/resume 恢复会话"), "missing resume hint at {w}x{h}:\n{text}");
-        assert!(text.contains("/help 帮助"), "help hint must never truncate at {w}x{h}:\n{text}");
-        assert!(
-            text.contains("排查 agy todo 展示与启动页布局"),
-            "missing recent session preview at {w}x{h}:\n{text}"
-        );
-    }
-
-    // 点击首页 /help 快捷项应直接弹出帮助浮层
-    let mut term = Terminal::new(TestBackend::new(84, 26)).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-    let help_rect = app
-        .last_hits
-        .home
-        .actions
-        .iter()
-        .find(|(_, a)| *a == crate::ui::HomeAction::Help)
-        .map(|(r, _)| *r)
-        .expect("home help action hitbox");
-    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), help_rect.x + 1, help_rect.y);
-    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), help_rect.x + 1, help_rect.y);
-    assert!(
-        app.picker
-            .as_ref()
-            .is_some_and(|p| p.kind == crate::ui::overlay::PickerKind::Help),
-        "clicking /help on home screen should open help picker"
     );
 }

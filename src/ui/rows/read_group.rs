@@ -53,32 +53,46 @@ pub(super) fn is_groupable_read_entry(
     resolve_tool_images(images, read_path.as_deref(), output, raw_input.as_ref()).is_empty()
 }
 
-/// 聚合连续读取组的状态图标、样式与运行态标志（任意执行中展示转圈，任意失败标红，其余已完成打勾）。
+/// 判断单条读取工具是否处于失败/错误/取消态。
+fn is_entry_failed(entry: &Entry) -> bool {
+    matches!(
+        &entry.kind,
+        EntryKind::Tool { status, .. }
+            if matches!(status.as_str(), "failed" | "error" | "cancelled")
+    )
+}
+
+/// 聚合连续读取组的状态图标、样式、失败条数与运行态标志。
+///
+/// 视觉策略：全部成功打绿勾，部分失败使用琥珀色警告 `△` 避免整行变红，全部失败才使用红色 `✕`。
 fn aggregate_status(
     entries: &[Entry],
     tick: usize,
-) -> (&'static str, ratatui::style::Style, bool, bool) {
+) -> (&'static str, ratatui::style::Style, usize, bool) {
     let mut any_running = false;
-    let mut any_failed = false;
+    let mut failed_count = 0usize;
     let mut any_pending = false;
     for entry in entries {
         if let EntryKind::Tool { status, .. } = &entry.kind {
             match status.as_str() {
                 "completed" => {}
-                "failed" | "error" | "cancelled" => any_failed = true,
+                "failed" | "error" | "cancelled" => failed_count += 1,
                 "pending" => any_pending = true,
                 _ => any_running = true,
             }
         }
     }
+    let all_failed = failed_count > 0 && failed_count == entries.len();
     if any_running {
-        (SPINNER[tick % SPINNER.len()], theme::accent(), false, true)
-    } else if any_failed {
-        ("✕", theme::error(), true, false)
+        (SPINNER[tick % SPINNER.len()], theme::accent(), failed_count, true)
+    } else if all_failed {
+        ("✕", theme::error(), failed_count, false)
+    } else if failed_count > 0 {
+        ("△", theme::warn(), failed_count, false)
     } else if any_pending {
-        ("◈", theme::warn(), false, true)
+        ("◌", theme::warn(), 0, true)
     } else {
-        ("✓", theme::good(), false, false)
+        ("✓", theme::good(), 0, false)
     }
 }
 
@@ -126,15 +140,22 @@ pub(super) fn build_collapsed_read_group(
     let Some(first) = entries.first() else {
         return;
     };
-    let (icon, icon_style, has_err, any_running) = aggregate_status(entries, tick);
-    let text_style = if has_err { theme::error() } else { theme::dim() };
+    let (icon, icon_style, failed_count, any_running) = aggregate_status(entries, tick);
+    let all_failed = failed_count > 0 && failed_count == entries.len();
 
-    // 1. 收集展示文件名（保持首次出现顺序去重，避免分段读同一文件时刷屏重复文件名）
-    let mut names: Vec<String> = Vec::with_capacity(entries.len());
+    // 1. 收集展示文件名并记录每个文件名是否失败（同一文件仅保留首次出现位置，仅失败文件名标红）
+    let mut names: Vec<(String, bool)> = Vec::with_capacity(entries.len());
     for entry in entries {
         let lbl = read_entry_label(entry);
-        if !lbl.is_empty() && !names.iter().any(|n| n == &lbl) {
-            names.push(lbl);
+        if lbl.is_empty() {
+            continue;
+        }
+        let failed = is_entry_failed(entry);
+        if let Some((_, existing_failed)) = names.iter_mut().find(|(n, _)| n == &lbl) {
+            // 若同文件后续重新读取成功，则清除失败标记；否则保持失败状态
+            *existing_failed = failed;
+        } else {
+            names.push((lbl, failed));
         }
     }
     let total_reads = entries.len();
@@ -143,17 +164,26 @@ pub(super) fn build_collapsed_read_group(
     } else {
         String::new()
     };
+    let failed_suffix = if failed_count > 0 {
+        tool_labels.read_group_failed_suffix(failed_count)
+    } else {
+        String::new()
+    };
 
-    // 2. 在可用宽度内尽量按完整文件名拼装分组摘要，超出时优雅截断为 `… (+N)`
+    // 2. 在可用宽度内按文件逐段拼装 Span：前缀与成功文件保持克制 dim，仅失败文件名与失败计数着色
     let prefix = tool_labels.read_group_prefix(any_running);
     let fold_mark = " ▸";
-    let fixed_w = 2 + prefix.width() + count_suffix.width() + fold_mark.width();
+    let fixed_w =
+        2 + prefix.width() + count_suffix.width() + failed_suffix.width() + fold_mark.width();
     let names_budget = usize::from(width).saturating_sub(fixed_w).max(6);
 
-    let mut joined = String::new();
+    let mut spans = vec![
+        Span::styled(format!("{icon} "), icon_style),
+        Span::styled(prefix, theme::dim()),
+    ];
     let mut used = 0usize;
     let mut shown = 0usize;
-    for (idx, name) in names.iter().enumerate() {
+    for (idx, (name, failed)) in names.iter().enumerate() {
         let sep_w = usize::from(idx > 0);
         let name_w = name.width();
         let remaining_after = names.len().saturating_sub(idx + 1);
@@ -162,20 +192,24 @@ pub(super) fn build_collapsed_read_group(
         } else {
             0
         };
+        let item_style = if *failed { theme::error() } else { theme::dim() };
         if idx == 0 {
             if name_w + tail_reserve <= names_budget {
-                joined.push_str(name);
+                spans.push(Span::styled(name.clone(), item_style));
                 used = name_w;
                 shown = 1;
             } else {
-                let clipped = linebreak::clip(name, names_budget.saturating_sub(tail_reserve).max(4) as u16);
-                joined.push_str(&clipped);
+                let clipped = linebreak::clip(
+                    name,
+                    names_budget.saturating_sub(tail_reserve).max(4) as u16,
+                );
+                spans.push(Span::styled(clipped, item_style));
                 shown = 1;
                 break;
             }
         } else if used + sep_w + name_w + tail_reserve <= names_budget {
-            joined.push(' ');
-            joined.push_str(name);
+            spans.push(Span::styled(" ", theme::dim()));
+            spans.push(Span::styled(name.clone(), item_style));
             used += sep_w + name_w;
             shown += 1;
         } else {
@@ -184,16 +218,16 @@ pub(super) fn build_collapsed_read_group(
     }
     let hidden = names.len().saturating_sub(shown);
     if hidden > 0 {
-        joined.push_str(&format!(" … (+{hidden})"));
+        spans.push(Span::styled(format!(" … (+{hidden})"), theme::faint()));
     }
-
-    let mut spans = vec![
-        Span::styled(format!("{icon} "), icon_style),
-        Span::styled(prefix, text_style),
-        Span::styled(joined, text_style),
-    ];
     if !count_suffix.is_empty() {
         spans.push(Span::styled(count_suffix, theme::faint()));
+    }
+    if !failed_suffix.is_empty() {
+        spans.push(Span::styled(
+            failed_suffix,
+            if all_failed { theme::error() } else { theme::warn() },
+        ));
     }
     spans.push(Span::styled(fold_mark, theme::faint()));
 
@@ -225,17 +259,32 @@ pub(super) fn build_expanded_read_group_header(
     let Some(first) = entries.first() else {
         return;
     };
-    let (icon, icon_style, has_err, any_running) = aggregate_status(entries, tick);
-    let text_style = if has_err { theme::error() } else { theme::dim() };
+    let (icon, icon_style, failed_count, any_running) = aggregate_status(entries, tick);
+    let all_failed = failed_count > 0 && failed_count == entries.len();
+    let failed_suffix = if failed_count > 0 {
+        tool_labels.read_group_failed_suffix(failed_count)
+    } else {
+        String::new()
+    };
     let label = tool_labels.read_group_expanded_header(entries.len(), any_running);
-    let clipped = linebreak::clip(&label, width.saturating_sub(4).max(6));
+    let budget = width
+        .saturating_sub(4 + u16::try_from(failed_suffix.width()).unwrap_or(0))
+        .max(6);
+    let clipped = linebreak::clip(&label, budget);
+    let mut spans = vec![
+        Span::styled(format!("{icon} "), icon_style),
+        Span::styled(clipped, theme::dim()),
+    ];
+    if !failed_suffix.is_empty() {
+        spans.push(Span::styled(
+            failed_suffix,
+            if all_failed { theme::error() } else { theme::warn() },
+        ));
+    }
+    spans.push(Span::styled(" ▾", theme::faint()));
     out.push(RenderRow {
         entry_id: first.id,
-        spans: vec![
-            Span::styled(format!("{icon} "), icon_style),
-            Span::styled(clipped, text_style),
-            Span::styled(" ▾", theme::faint()),
-        ],
+        spans,
         links: Vec::new(),
         buttons: Vec::new(),
         action: RowAction::ToggleReadGroup,

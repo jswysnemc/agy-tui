@@ -55,8 +55,11 @@ pub enum PickerKind {
     Mode,
     Queue,
     ToolLabels,
+    ThoughtDisplay,
+    TodosDisplay,
     Wechat,
     Resume,
+    UserMessages,
     Theme,
     Status,
     Help,
@@ -187,10 +190,15 @@ pub fn draw_picker(
         return draw_resume_picker(frame, area, picker, hover);
     }
 
-    let w = area.width.saturating_sub(6).clamp(36, 82);
+    let max_w = area.width.max(1);
+    let w = area.width.saturating_sub(6).clamp(36.min(max_w), 82.min(max_w));
     let filtered = picker.filtered();
     let body_rows = filtered.len().clamp(3, 14) as u16;
-    let h = (body_rows + 5).min(area.height.saturating_sub(4)).max(7);
+    let max_h = area.height.max(1);
+    let h = (body_rows + 5)
+        .min(area.height.saturating_sub(4).max(1))
+        .max(7.min(max_h))
+        .min(max_h);
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
     let popup = Rect::new(x, y, w, h);
@@ -230,13 +238,21 @@ pub fn draw_picker(
         )
     };
     hits.footer_actions = footer_actions;
-    let block = Block::default()
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(theme::accent())
         .title_top(title_line)
         .title_bottom(hint_line)
         .style(Style::new().bg(p.panel_bg).fg(p.text));
+    if filtered.len() > 3 && picker.kind != PickerKind::Help {
+        let pos = format!(
+            " {}/{} ",
+            picker.selected.min(filtered.len().saturating_sub(1)) + 1,
+            filtered.len()
+        );
+        block = block.title_top(Line::styled(pos, theme::dim()).right_aligned());
+    }
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
@@ -251,6 +267,8 @@ pub fn draw_picker(
             | PickerKind::Status
             | PickerKind::Queue
             | PickerKind::ToolLabels
+            | PickerKind::ThoughtDisplay
+            | PickerKind::TodosDisplay
             | PickerKind::Wechat
     );
     let list_area = if !no_search {
@@ -269,6 +287,14 @@ pub fn draw_picker(
             Paragraph::new(search_line),
             Rect::new(inner.x, inner.y, inner.width, 1),
         );
+        // 带搜索输入栏的模态选择器主动绘制硬件光标，提供明确输入焦点反馈
+        let q_w = u16::try_from(picker.query.width()).unwrap_or(0);
+        let cx = inner
+            .x
+            .saturating_add(3)
+            .saturating_add(q_w)
+            .min(inner.right().saturating_sub(1));
+        frame.set_cursor_position((cx, inner.y));
         frame.render_widget(
             Paragraph::new(Line::styled(
                 "─".repeat(usize::from(inner.width)),
@@ -306,7 +332,13 @@ pub fn draw_picker(
                 ));
             }
             let is_sel = i == sel && picker.kind != PickerKind::Help;
-            let mark = if item.active { "● " } else { "  " };
+            let mark = if item.active {
+                "● "
+            } else if is_sel {
+                "▸ "
+            } else {
+                "  "
+            };
             let swatches = if picker.kind == PickerKind::Theme {
                 theme::swatches_for_id(&item.id)
             } else {
@@ -338,7 +370,8 @@ pub fn draw_picker(
                     bar,
                 )];
                 if let Some(colors) = swatches.filter(|_| swatch_w > 0) {
-                    let swatch_bg = bar.bg.unwrap_or(theme::palette().accent);
+                    // 选中行色板垫上主题面板底色，避免强调色色块与选中行背景同色隐身
+                    let swatch_bg = theme::palette().panel_bg;
                     spans.push(Span::styled(" ", Style::new().bg(swatch_bg)));
                     for (idx_c, color) in colors.into_iter().enumerate() {
                         if spaced_swatches && idx_c > 0 {
@@ -398,12 +431,15 @@ fn draw_resume_picker(
     picker: &PickerState,
     hover: &HoverTarget,
 ) -> PickerHits {
-    let w = area.width.saturating_sub(4).clamp(46, 96);
+    let max_w = area.width.max(1);
+    let w = area.width.saturating_sub(4).clamp(46.min(max_w), 96.min(max_w));
     let filtered = picker.filtered();
     let card_rows = filtered.len().clamp(3, 8) as u16 * 2;
+    let max_h = area.height.max(1);
     let h = (card_rows + 6)
-        .min(area.height.saturating_sub(4))
-        .max(12);
+        .min(area.height.saturating_sub(4).max(1))
+        .max(12.min(max_h))
+        .min(max_h);
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
     let popup = Rect::new(x, y, w, h);
@@ -475,9 +511,17 @@ fn draw_resume_picker(
             ResumeScope::All,
         ));
     }
+    // 顶部范围标签使用次级强调态，把最高权重的视觉主焦点专属留给下方会话卡片
+    let active_tab_style = if p.surface == ratatui::style::Color::Reset {
+        theme::accent_bold().add_modifier(Modifier::UNDERLINED)
+    } else {
+        theme::accent_bold()
+            .bg(p.surface)
+            .add_modifier(Modifier::UNDERLINED)
+    };
     let (cur_style, all_style) = match picker.scope {
-        ResumeScope::CurrentDir => (theme::picked_bar(), theme::dim()),
-        ResumeScope::All => (theme::dim(), theme::picked_bar()),
+        ResumeScope::CurrentDir => (active_tab_style, theme::dim()),
+        ResumeScope::All => (theme::dim(), active_tab_style),
     };
     let cwd_room = inner
         .width
@@ -518,6 +562,13 @@ fn draw_resume_picker(
         Paragraph::new(search_line),
         Rect::new(inner.x, inner.y + 1, inner.width, 1),
     );
+    let q_w = u16::try_from(picker.query.width()).unwrap_or(0);
+    let cx = inner
+        .x
+        .saturating_add(3)
+        .saturating_add(q_w)
+        .min(inner.right().saturating_sub(1));
+    frame.set_cursor_position((cx, inner.y + 1));
 
     // 3. 分隔线
     frame.render_widget(

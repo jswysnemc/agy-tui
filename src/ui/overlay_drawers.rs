@@ -39,7 +39,11 @@ pub fn draw_completion_menu(
     if suggestions.is_empty() || input_frame.y < 3 {
         return CompletionHits::default();
     }
-    let visible = suggestions.len().min(8);
+    let max_visible = usize::from(input_frame.y.saturating_sub(2)).min(8);
+    if max_visible == 0 {
+        return CompletionHits::default();
+    }
+    let visible = suggestions.len().min(max_visible);
     let height = visible as u16 + 2;
     let y = input_frame.y.saturating_sub(height);
     let area = Rect::new(input_frame.x, y, input_frame.width, height);
@@ -54,17 +58,22 @@ pub fn draw_completion_menu(
         CompletionKind::Skill => (format!(" Skills ({}) ", suggestions.len()), "Enter 插入"),
         CompletionKind::File => (format!(" 工作区文件 ({}) ", suggestions.len()), "Enter 插入"),
     };
-    let (hint_line, footer_actions) = build_right_hint_line(
-        area,
-        area.y,
+    let narrow_hdr = usize::from(area.width) < title.width() + 34;
+    let hint_segs: &[(&str, Option<OverlayFooterAction>)] = if narrow_hdr {
+        &[
+            ("Enter", Some(OverlayFooterAction::AcceptCompletion)),
+            (" · ", None),
+            ("Esc", Some(OverlayFooterAction::Close)),
+        ]
+    } else {
         &[
             ("↑↓/点击 选择 · ", None),
             (accept_label, Some(OverlayFooterAction::AcceptCompletion)),
             (" · ", None),
             ("Esc 关闭", Some(OverlayFooterAction::Close)),
-        ],
-        hover,
-    );
+        ]
+    };
+    let (hint_line, footer_actions) = build_right_hint_line(area, area.y, hint_segs, hover);
     hits.footer_actions = footer_actions;
 
     let p = theme::palette();
@@ -73,7 +82,7 @@ pub fn draw_completion_menu(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(theme::faint())
-        .title_top(Line::styled(title, theme::accent()).left_aligned())
+        .title_top(Line::styled(title, theme::accent_bold()).left_aligned())
         .title_top(hint_line)
         .style(Style::new().bg(p.panel_bg).fg(p.text));
     let inner = block.inner(area);
@@ -183,13 +192,25 @@ pub fn draw_permission_drawer(
         hover,
     );
     hits.footer_actions = footer_actions;
-    let block = Block::default()
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(theme::warn())
-        .title_top(Line::styled(" ◈ 权限确认 ", theme::warn()))
+        .title_top(Line::styled(
+            " △ 权限确认 ",
+            theme::warn().add_modifier(ratatui::style::Modifier::BOLD),
+        ))
         .title_bottom(hint_line)
         .style(Style::new().bg(p.panel_bg).fg(p.text));
+    if req.options.len() > 3 {
+        block = block.title_top(
+            Line::styled(
+                format!(" {}/{} ", selected.min(req.options.len().saturating_sub(1)) + 1, req.options.len()),
+                theme::dim(),
+            )
+            .right_aligned(),
+        );
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -226,34 +247,57 @@ pub fn draw_permission_drawer(
             ));
         }
     }
-    lines.push(Line::default());
+    if usize::from(inner.height) > lines.len() + 1 {
+        lines.push(Line::default());
+    }
 
     let max_w = usize::from(inner.width);
-    for (idx, opt) in req.options.iter().enumerate() {
+    let header_rows = lines.len();
+    let avail_opt_rows = usize::from(inner.height).saturating_sub(header_rows);
+    let opt_start = if avail_opt_rows > 0 && selected >= avail_opt_rows {
+        selected + 1 - avail_opt_rows
+    } else {
+        0
+    };
+    for (idx, opt) in req
+        .options
+        .iter()
+        .enumerate()
+        .skip(opt_start)
+        .take(avail_opt_rows)
+    {
         let row_offset = lines.len();
-        if row_offset < usize::from(inner.height) {
-            hits.options.push((
-                Rect::new(inner.x, inner.y + row_offset as u16, inner.width, 1),
-                idx,
-            ));
-        }
+        hits.options.push((
+            Rect::new(inner.x, inner.y + row_offset as u16, inner.width, 1),
+            idx,
+        ));
         let is_sel = idx == selected;
-        let label = format!(" [{}] {}", idx + 1, opt.name);
+        let (sem_sym, sem_style) = if opt.kind.contains("reject") {
+            ("✕", theme::error())
+        } else if opt.kind.contains("allow") {
+            ("✓", theme::good())
+        } else {
+            ("•", theme::text())
+        };
+        let lead_mark = if is_sel { "▸" } else { " " };
+        let raw_label = format!("{lead_mark} {sem_sym} [{}] {}", idx + 1, opt.name);
+        let label = linebreak::clip(&raw_label, inner.width);
         if is_sel {
+            // 选中态保留允许/拒绝语义色与非色差符号，防止误批准高危操作
+            let sel_style = if p.row_focus_bg == ratatui::style::Color::Reset {
+                sem_style.add_modifier(ratatui::style::Modifier::BOLD | ratatui::style::Modifier::UNDERLINED)
+            } else {
+                sem_style
+                    .bg(p.row_focus_bg)
+                    .add_modifier(ratatui::style::Modifier::BOLD)
+            };
             let pad = max_w.saturating_sub(label.width());
             lines.push(Line::styled(
                 format!("{label}{}", " ".repeat(pad)),
-                theme::picked_bar(),
+                sel_style,
             ));
         } else {
-            let style = if opt.kind.contains("reject") {
-                theme::error()
-            } else if opt.kind.contains("allow") {
-                theme::good()
-            } else {
-                theme::text()
-            };
-            lines.push(Line::styled(label, style));
+            lines.push(Line::styled(label, sem_style));
         }
     }
     frame.render_widget(Paragraph::new(lines), inner);

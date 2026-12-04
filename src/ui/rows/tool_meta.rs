@@ -86,13 +86,16 @@ pub(super) fn clip_highlighted_shell(cmd: &str, max_width: usize) -> Vec<Span<'s
     out
 }
 
-/// 将展开后的命令明细按 `sai` 风格逐行做 Shell 语法高亮，正文行只读并在必要时附带操作条。
+/// 将展开后的命令明细按 `sai` 风格逐行做 Shell 语法高亮，并在必要时附带操作条。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn push_highlighted_command_lines(
     entry_id: u64,
     cmd: &str,
     inner_w: usize,
     max_lines: usize,
     include_collapse: bool,
+    width: u16,
+    tool_labels: super::ToolLabelStyle,
     out: &mut Vec<RenderRow>,
 ) {
     let clean_cmd = sanitize::sanitize_multiline(cmd, 4);
@@ -134,6 +137,8 @@ pub(super) fn push_highlighted_command_lines(
             fold: (omitted > 0).then_some((FoldSection::ToolCommand, omitted)),
             show_full_file: false,
             show_collapse: include_collapse,
+            width,
+            tool_labels,
         },
     ) {
         out.push(bar);
@@ -141,6 +146,7 @@ pub(super) fn push_highlighted_command_lines(
 }
 
 /// 渲染通用工具明细文本（路径/输出等），自动对 Windows/Linux 路径、URL 与状态关键词做分层着色。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn push_detail_lines(
     entry_id: u64,
     text: &str,
@@ -148,6 +154,8 @@ pub(super) fn push_detail_lines(
     inner_w: usize,
     (section, max_lines): (FoldSection, usize),
     include_collapse: bool,
+    width: u16,
+    tool_labels: super::ToolLabelStyle,
     out: &mut Vec<RenderRow>,
 ) {
     let clean_text = sanitize::sanitize_multiline(text, 4);
@@ -188,6 +196,8 @@ pub(super) fn push_detail_lines(
             fold: (omitted > 0).then_some((section, omitted)),
             show_full_file: false,
             show_collapse: include_collapse,
+            width,
+            tool_labels,
         },
     ) {
         out.push(bar);

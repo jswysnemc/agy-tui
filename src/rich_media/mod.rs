@@ -6,8 +6,7 @@ pub mod mermaid;
 pub mod svg;
 
 use std::collections::VecDeque;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -63,16 +62,29 @@ pub(crate) struct MediaThemeColors {
 }
 
 impl MediaThemeColors {
-    /// 从当前生效的 `theme::palette()` 计算富媒体配色（自动兼容暗色、亮色与透明终端主题）。
+    /// 从当前生效的 `theme::palette()` 计算富媒体配色（透明模式下按前景文字亮度反推亮/暗背景，消除黑底黑字）。
     pub(crate) fn current() -> Self {
         let p = theme::palette();
         let to_rgb = |c: Color, fallback: [u8; 3]| match c {
             Color::Rgb(r, g, b) => [r, g, b],
             _ => fallback,
         };
-        let bg = to_rgb(p.background, [24, 24, 37]);
-        let luma = (u32::from(bg[0]) * 299 + u32::from(bg[1]) * 587 + u32::from(bg[2]) * 114) / 1000;
-        let is_light = luma >= 145;
+        let is_light = match p.background {
+            Color::Rgb(r, g, b) => {
+                (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000 >= 145
+            }
+            _ => match p.text {
+                Color::Rgb(r, g, b) => {
+                    // 透明背景时根据前景文字亮度推断：深色文字对应浅色主题，浅色文字对应深色主题
+                    (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000 < 128
+                }
+                _ => false,
+            },
+        };
+        let bg = to_rgb(
+            p.background,
+            if is_light { [248, 249, 252] } else { [24, 24, 37] },
+        );
         let fg = to_rgb(p.text, if is_light { [36, 40, 56] } else { [220, 226, 244] });
         let math_fg = to_rgb(p.md_math, fg);
         let surface = to_rgb(
@@ -109,14 +121,8 @@ pub fn render_cached(kind: MediaKind, source: &str) -> Option<Arc<RenderedMedia>
         return None;
     }
     let colors = MediaThemeColors::current();
-    let mut hasher = DefaultHasher::new();
-    kind.hash(&mut hasher);
-    trimmed.hash(&mut hasher);
-    // SVG 自带显式配色不随主题失效；公式与 Mermaid 随主题配色自动刷新
-    if kind != MediaKind::Svg {
-        colors.hash(&mut hasher);
-    }
-    let key = hasher.finish();
+    // 使用跨进程确定性 FNV-1a 64 位哈希，确保磁盘 PNG 缓存在重启后可复用
+    let key = stable_media_key(kind, trimmed, (kind != MediaKind::Svg).then_some(colors));
 
     static CACHE: OnceLock<Mutex<VecDeque<(u64, Option<Arc<RenderedMedia>>)>>> = OnceLock::new();
     let lock = CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
@@ -145,7 +151,7 @@ pub fn render_cached(kind: MediaKind, source: &str) -> Option<Arc<RenderedMedia>
         Some(Arc::new(RenderedMedia {
             source: ImageSource::Base64 {
                 mime_type: "image/png".to_string(),
-                data: b64,
+                data: Arc::from(b64),
                 path: disk_path,
             },
             open_path,
@@ -171,9 +177,9 @@ fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     reader.into_dimensions().ok()
 }
 
-/// 将渲染后的高清 PNG 写入有界临时缓存目录，供用户点击后用系统看图器（`xdg-open`）查看原图。
+/// 将渲染后的高清 PNG 写入用户级隔离有界缓存目录，供用户点击后用系统看图器查看原图。
 fn save_rendered_png(kind: MediaKind, key: u64, bytes: &[u8]) -> Option<PathBuf> {
-    let dir = std::env::temp_dir().join("agy-tui-rendered");
+    let dir = crate::paths::rendered_media_dir();
     std::fs::create_dir_all(&dir).ok()?;
     let path = dir.join(format!("{}-{key:016x}.png", kind.label()));
     if !path.is_file() {
@@ -181,6 +187,28 @@ fn save_rendered_png(kind: MediaKind, key: u64, bytes: &[u8]) -> Option<PathBuf>
         prune_disk_cache(&dir, DISK_CACHE_MAX);
     }
     Some(path)
+}
+
+fn stable_media_key(kind: MediaKind, source: &str, colors: Option<MediaThemeColors>) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(kind.label().as_bytes());
+    mix(&[0xff]);
+    mix(source.as_bytes());
+    if let Some(c) = colors {
+        mix(&[0xfe]);
+        mix(&c.fg);
+        mix(&c.math_fg);
+        mix(&c.bg);
+        mix(&c.surface);
+        mix(&c.accent);
+    }
+    h
 }
 
 fn prune_disk_cache(dir: &std::path::Path, max_keep: usize) {
@@ -207,5 +235,26 @@ fn prune_disk_cache(dir: &std::path::Path, max_keep: usize) {
     let remove_count = files.len().saturating_sub(max_keep);
     for (_, path) in files.into_iter().take(remove_count) {
         let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::ThemePreset;
+
+    #[test]
+    fn transparent_light_theme_infers_light_surface_for_rich_media() {
+        theme::init(ThemePreset::CatppuccinLatte, false);
+        let colors = MediaThemeColors::current();
+        assert!(
+            colors.surface[0] > 200 && colors.surface[1] > 200 && colors.surface[2] > 200,
+            "transparent light theme must infer light media surface, got {:?}",
+            colors.surface
+        );
+        // 确定性哈希键在同输入下必须恒定
+        let k1 = stable_media_key(MediaKind::Math, "x^2", Some(colors));
+        let k2 = stable_media_key(MediaKind::Math, "x^2", Some(colors));
+        assert_eq!(k1, k2);
     }
 }

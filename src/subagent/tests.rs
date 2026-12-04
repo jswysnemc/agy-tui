@@ -127,3 +127,60 @@ fn group_results_keep_only_valid_distinct_ids() {
     assert_eq!(tracker.agents[0].phase, Phase::Launched);
     assert_eq!(tracker.agents[1].phase, Phase::Failed);
 }
+
+/// 验证单回合多并行子代理能通过父日志 FIFO 关联，且恢复历史会话时未完成子代理会收敛为 Completed / Stopped。
+#[test]
+fn resumed_session_reconciles_parallel_subagents_and_stops_stale_entries() {
+    let logs = Logs::new();
+    // 1. 父日志同一 PLANNER_RESPONSE 并行调用两个 invoke_subagent，附带一个普通 read_file
+    let launch_row = json!({
+        "type": "PLANNER_RESPONSE",
+        "tool_calls": [
+            {"name": "invoke_subagent", "args": {"Role": "\"审计员 A\"", "Prompt": "\"查布局\""}},
+            {"name": "invoke_subagent", "args": {"Role": "\"审计员 B\"", "Prompt": "\"查配色\""}},
+            {"name": "read_file", "args": {"Path": "\"src/main.rs\""}}
+        ]
+    });
+    let res_a = json!({"type": "GENERIC", "content": "Created the following subagent:\n{\"conversationId\":\"child-a\"}"});
+    let res_b = json!({"type": "GENERIC", "content": "Created the following subagent:\n{\"conversationId\":\"child-b\"}"});
+    logs.append("parent", &format!("{launch_row}\n{res_a}\n{res_b}\n"));
+
+    // 2. child-a 已向父会话汇报并完成；child-b 仅运行到旧时间戳后因服务重启中断
+    logs.append(
+        "child-a",
+        concat!(
+            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-01-01T00:00:00Z\",\"tool_calls\":[{\"name\":\"send_message\",\"args\":{\"Recipient\":\"\\\"parent\\\"\",\"Message\":\"\\\"报告完成\\\"\"}}]}\n",
+            "{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-01-01T00:00:12Z\",\"status\":\"DONE\",\"content\":\"已完成\"}\n"
+        ),
+    );
+    logs.append(
+        "child-b",
+        "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-01-01T00:00:05Z\",\"tool_calls\":[{\"name\":\"read_file\"}]}\n",
+    );
+
+    let args_a = json!({"Role": "审计员 A", "Prompt": "查布局"});
+    let args_b = json!({"Role": "审计员 B", "Prompt": "查配色"});
+    let args_c = json!({"Role": "无日志子代理", "Prompt": "历史回放"});
+    let mut tracker = Tracker::default();
+    tracker.enable_local(logs.0.clone());
+    tracker.update(tool(1, &args_a, "", "completed"));
+    tracker.update(tool(2, &args_b, "", "completed"));
+    tracker.update(tool(3, &args_c, "", "completed"));
+
+    tracker.on_session_loaded(Some("parent"));
+
+    assert_eq!(tracker.agents[0].id.as_deref(), Some("child-a"));
+    assert_eq!(tracker.agents[0].phase, Phase::Completed);
+    assert_eq!(tracker.agents[1].id.as_deref(), Some("child-b"));
+    assert_eq!(tracker.agents[1].phase, Phase::Stopped);
+    assert_eq!(tracker.agents[2].phase, Phase::Stopped);
+    assert!(!tracker.watching());
+    assert_eq!(
+        tracker.agents[0].headline_styled(crate::ui::rows::ToolLabelStyle::Semantic),
+        "Completed · 审计员 A"
+    );
+    assert_eq!(
+        tracker.agents[1].headline_styled(crate::ui::rows::ToolLabelStyle::Semantic),
+        "Stopped · 审计员 B"
+    );
+}

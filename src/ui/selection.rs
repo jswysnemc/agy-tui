@@ -219,6 +219,10 @@ pub fn extract_selection(
             && prev_emitted_y == Some(y.saturating_sub(1))
             && let Some(last) = lines.last_mut()
         {
+            // 英文按空格软折行时行尾空格已被 trim_end 剥离；若相邻两端均为拉丁/数字词字符则补回单个空格
+            if needs_space_between_soft_wrap(last, &trimmed) {
+                last.push(' ');
+            }
             last.push_str(&trimmed);
         } else {
             lines.push(trimmed);
@@ -264,15 +268,44 @@ pub fn apply_selection_highlight(
             continue;
         }
         if let Some((raw_from, to)) = sel.row_col_range(y) {
-            let from = if let Some(m) = meta {
+            let mut from = if let Some(m) = meta {
                 raw_from.max(body_text.x.saturating_add(m.content_left))
             } else {
                 raw_from
             };
+            // 若选区起点落在双宽 CJK 字符的右半续格（symbol 为空），向左扩 1 列覆盖完整字形
+            let min_x = if let Some(m) = meta {
+                body_text.x.saturating_add(m.content_left)
+            } else {
+                full.x
+            };
+            if from > min_x && from < full.right() && buf[(from, y)].symbol().is_empty() {
+                from = from.saturating_sub(1);
+            }
             if from <= to {
                 let rect = Rect::new(from, y, to.saturating_sub(from) + 1, 1).intersection(full);
                 buf.set_style(rect, Style::new().add_modifier(Modifier::REVERSED));
             }
         }
     }
+}
+
+fn needs_space_between_soft_wrap(prev: &str, next: &str) -> bool {
+    let Some(a) = prev.chars().last() else {
+        return false;
+    };
+    let Some(b) = next.chars().next() else {
+        return false;
+    };
+    if a.is_whitespace() || b.is_whitespace() {
+        return false;
+    }
+    // 路径分隔符或连字符断行不应插空格
+    if matches!(a, '/' | '\\' | '-' | '_' | '(' | '[' | '{' | '"' | '\'') {
+        return false;
+    }
+    a.is_ascii()
+        && b.is_ascii()
+        && (a.is_ascii_alphanumeric() || matches!(a, ',' | ';' | ':' | '.' | '!' | '?' | ')' | ']'))
+        && (b.is_ascii_alphanumeric() || matches!(b, '(' | '[' | '{' | '"' | '\'' | '`'))
 }

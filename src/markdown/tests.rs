@@ -334,3 +334,62 @@ fn partially_scrolled_image_stays_native_cropped_without_halfblock_fallback() {
 
     term_image::probe::test_override::set(None);
 }
+
+#[test]
+fn unclosed_streaming_mermaid_and_math_fences_stay_source_until_closed() {
+    theme::init(ThemePreset::MiyuLavender, true);
+    term_image::probe::test_override::set(Some(ImageProtocol::Kitty));
+
+    // 1. 未闭合的 mermaid 与 math 围栏代码块在流式阶段不得触发同步光栅化或框线替换
+    let streaming_mermaid = "```mermaid\npie title Demo\n  \"A\" : 60\n  \"B\" : 40\n";
+    let res_unclosed = render_rich(streaming_mermaid, 72);
+    assert!(
+        res_unclosed.images.is_empty(),
+        "unclosed streaming mermaid fence must not rasterize prematurely"
+    );
+
+    let streaming_math = "```math\n\\frac{1}{2} + \\sqrt{x}\n";
+    let math_unclosed = render_rich(streaming_math, 72);
+    assert!(
+        math_unclosed.images.is_empty(),
+        "unclosed streaming math fence must not rasterize prematurely"
+    );
+
+    // 2. 围栏闭合后立即渲染对应富媒体图像
+    let closed_math = format!("{streaming_math}```\n");
+    let math_closed = render_rich(&closed_math, 72);
+    assert_eq!(
+        math_closed.images.len(),
+        1,
+        "closed math fence should rasterize into an inline image"
+    );
+
+    term_image::probe::test_override::set(None);
+}
+
+#[test]
+fn diff_block_removed_unclosed_comment_does_not_corrupt_added_line() {
+    theme::init(ThemePreset::MiyuNight, true);
+    let mut dhl = super::diff_block::DiffBlockHighlighter::new();
+    let _ = dhl.line("diff --git a/demo.rs b/demo.rs");
+    let _ = dhl.line("@@ -1,1 +1,1 @@");
+    let _ = dhl.line("-/* unclosed comment in deleted code");
+    let (added_pieces, _) = dhl.line("+let answer = 42;");
+    let kw = added_pieces
+        .iter()
+        .find(|p| p.text == "let")
+        .expect("added line should contain `let` token");
+    assert_eq!(
+        kw.style.fg,
+        Some(theme::palette().code_keyword),
+        "added line syntax highlighting must stay independent from removed line block comments"
+    );
+}
+
+#[test]
+fn path_style_rejects_slash_separated_acronyms() {
+    assert!(!super::path_style::looks_like_file_path("TCP/UDP/HTTP"));
+    assert!(!super::path_style::looks_like_file_path("GET/POST/PUT"));
+    assert!(super::path_style::looks_like_file_path("src/ui/mod.rs"));
+    assert!(super::path_style::looks_like_file_path("./scripts/build.sh"));
+}

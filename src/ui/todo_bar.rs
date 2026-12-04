@@ -151,7 +151,7 @@ pub(super) fn draw(
     // 1. 构造首行标题栏（折叠态带当前进行中步骤摘要，展开态带进度条与收起提示）
     let right_hint = tool_labels.todo_bar_toggle_hint(expanded);
     let right_w = right_hint.width();
-    let lead_icon = if all_done { "✓ " } else { "◈ " };
+    let lead_icon = if all_done { "✓ " } else { "▫ " };
     let lead_style = if all_done {
         theme::good().patch(row_bg)
     } else if counts.failed > 0 {
@@ -217,7 +217,7 @@ pub(super) fn draw(
                 theme::faint().patch(row_bg)
             },
         ));
-    } else if is_hover {
+    } else {
         let pad = total_w.saturating_sub(left_used);
         if pad > 0 {
             header_spans.push(Span::styled(" ".repeat(pad), row_bg));

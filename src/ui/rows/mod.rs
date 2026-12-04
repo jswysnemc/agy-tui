@@ -1,22 +1,18 @@
 //! 正文时间线行构建器与 Markdown 宽度缓存。
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::acp::ToolDiff;
-use crate::diff;
 use crate::linebreak;
-use crate::markdown::{self, MdRenderResult};
-use crate::term_image::{self, ImageProtocol};
 use crate::theme;
 use crate::transcript::{
     Entry, EntryKind, FoldSection, ThoughtDisplay, Transcript, format_duration, format_short,
 };
 
+mod cache;
 mod fold;
 mod plan;
 mod read_group;
@@ -25,9 +21,11 @@ mod subagent;
 mod tool;
 mod tool_image;
 pub mod tool_labels;
+mod tool_labels_ui;
 mod tool_meta;
 mod user_image;
 
+pub use cache::MdCache;
 pub use fold::{InlineAction, InlineButton};
 pub use tool_labels::ToolLabelStyle;
 use tool::build_tool;
@@ -60,164 +58,6 @@ pub enum RowAction {
     Toggle,
     ToggleReadGroup,
     Fold(FoldSection),
-}
-
-#[derive(Hash, PartialEq, Eq)]
-struct CacheKey {
-    entry_id: u64,
-    width: u16,
-    theme_revision: u64,
-    protocol: ImageProtocol,
-}
-
-#[derive(Hash, PartialEq, Eq)]
-struct ThoughtCacheKey {
-    entry_id: u64,
-    width: u16,
-}
-
-pub struct MdCache {
-    entries: HashMap<CacheKey, (usize, MdRenderResult)>,
-    thoughts: HashMap<ThoughtCacheKey, (usize, Vec<String>)>,
-    diffs: HashMap<(u64, usize), (usize, usize, diff::ComputedDiff)>,
-    read_files: HashMap<String, Option<Arc<Vec<String>>>>,
-}
-
-impl MdCache {
-    pub fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-            thoughts: HashMap::new(),
-            diffs: HashMap::new(),
-            read_files: HashMap::new(),
-        }
-    }
-
-    /// 读取并缓存本地文件按行切分结果，避免读取预览在每帧重绘时重复读盘。
-    ///
-    /// 参数:
-    /// - `path`: 本地文件路径
-    ///
-    /// 返回:
-    /// - 文件可读且不超过 2MB 时返回按行切分的共享切片
-    pub(super) fn read_local_file(&mut self, path: &str) -> Option<Arc<Vec<String>>> {
-        if let Some(cached) = self.read_files.get(path) {
-            return cached.clone();
-        }
-        if self.read_files.len() > 128 {
-            self.read_files.clear();
-        }
-        let loaded = std::fs::metadata(path)
-            .ok()
-            .filter(|m| m.is_file() && m.len() <= 2 * 1024 * 1024)
-            .and_then(|_| std::fs::read_to_string(path).ok())
-            .map(|content| {
-                let norm = crate::sanitize::normalize_line_endings(&content);
-                Arc::new(norm.lines().map(String::from).collect())
-            });
-        self.read_files.insert(path.to_string(), loaded.clone());
-        loaded
-    }
-
-    /// 渲染或命中缓存的 Markdown 行集合（同一 entry 流式增长时原地覆盖，避免清空历史缓存）。
-    ///
-    /// 参数:
-    /// - `entry_id`: 对话条目唯一 ID
-    /// - `text`: Markdown 源码
-    /// - `width`: 渲染宽度
-    ///
-    /// 返回:
-    /// - 已渲染的 `MdLine` 切片
-    pub fn render(&mut self, entry_id: u64, text: &str, width: u16) -> &MdRenderResult {
-        let key = CacheKey {
-            entry_id,
-            width,
-            theme_revision: theme::revision(),
-            protocol: term_image::detect_protocol(),
-        };
-        if self.entries.len() > 512 && !self.entries.contains_key(&key) {
-            self.entries.clear();
-        }
-        let text_len = text.len();
-        let slot = self
-            .entries
-            .entry(key)
-            .or_insert_with(|| (usize::MAX, MdRenderResult::default()));
-        if slot.0 != text_len {
-            slot.0 = text_len;
-            slot.1 = markdown::render_rich(text, width);
-        }
-        &slot.1
-    }
-
-    /// 缓存思考文本按宽度的折行结果，避免每 32ms 重跑历史思考的字素切分与折行。
-    ///
-    /// 参数:
-    /// - `entry_id`: 思考条目 ID
-    /// - `trimmed`: 去除首尾空白后的思考文本
-    /// - `inner_w`: 可用列宽
-    ///
-    /// 返回:
-    /// - 折行后的字符串切片
-    pub fn wrap_thought(&mut self, entry_id: u64, trimmed: &str, inner_w: usize) -> &[String] {
-        let key = ThoughtCacheKey {
-            entry_id,
-            width: u16::try_from(inner_w).unwrap_or(u16::MAX),
-        };
-        if self.thoughts.len() > 512 && !self.thoughts.contains_key(&key) {
-            self.thoughts.clear();
-        }
-        let text_len = trimmed.len();
-        let slot = self
-            .thoughts
-            .entry(key)
-            .or_insert_with(|| (usize::MAX, Vec::new()));
-        if slot.0 != text_len {
-            let clean = crate::sanitize::sanitize_multiline(trimmed, 4);
-            let mut wrapped = Vec::new();
-            for raw_line in clean.lines() {
-                let cells: Vec<&str> = raw_line.graphemes(true).collect();
-                for range in linebreak::lines(&cells, inner_w) {
-                    wrapped.push(cells[range].concat());
-                }
-            }
-            slot.0 = text_len;
-            slot.1 = wrapped;
-        }
-        &slot.1
-    }
-
-    /// 缓存工具调用的 Myers Diff 计算结果，避免折叠或历史编辑记录每帧重复计算。
-    ///
-    /// 参数:
-    /// - `entry_id`: 工具条目 ID
-    /// - `diff_idx`: 条目内第几个文件 diff
-    /// - `td`: 原始新旧文本
-    ///
-    /// 返回:
-    /// - 缓存的 `ComputedDiff` 副本
-    pub fn compute_diff(
-        &mut self,
-        entry_id: u64,
-        diff_idx: usize,
-        td: &ToolDiff,
-    ) -> diff::ComputedDiff {
-        let key = (entry_id, diff_idx);
-        if self.diffs.len() > 512 && !self.diffs.contains_key(&key) {
-            self.diffs.clear();
-        }
-        let old_len = td.old_text.len();
-        let new_len = td.new_text.len();
-        if let Some((ol, nl, cached)) = self.diffs.get(&key)
-            && *ol == old_len
-            && *nl == new_len
-        {
-            return cached.clone();
-        }
-        let computed = diff::compute(&td.old_text, &td.new_text);
-        self.diffs.insert(key, (old_len, new_len, computed.clone()));
-        computed
-    }
 }
 
 /// 正文时间线中的内联图片占位块（当整块完整落入视口且无弹窗遮挡时，叠加高清图形协议绘制）。
@@ -259,10 +99,18 @@ pub fn build_body(
     let mut idx = 0usize;
     while idx < entries.len() {
         if idx > 0 {
-            let need_gap = !matches!(
-                (&entries[idx - 1].kind, &entries[idx].kind),
-                (EntryKind::Tool { .. }, EntryKind::Tool { .. })
-            );
+            let need_gap = match (&entries[idx - 1].kind, &entries[idx].kind) {
+                (
+                    EntryKind::Tool {
+                        expanded: prev_exp,
+                        images: prev_imgs,
+                        image_collapsed: prev_img_col,
+                        ..
+                    },
+                    EntryKind::Tool { .. },
+                ) => *prev_exp || (!prev_imgs.is_empty() && !*prev_img_col),
+                _ => true,
+            };
             if need_gap {
                 rows.push(blank_row(entries[idx].id));
             }
@@ -289,8 +137,10 @@ pub fn build_body(
                     continue;
                 }
                 read_group::build_expanded_read_group_header(group, width, tick, tool_labels, &mut rows);
+                let child_width = width.saturating_sub(2).max(8);
                 for entry in group {
-                    entry_starts.insert(entry.id, rows.len());
+                    let child_start = rows.len();
+                    entry_starts.insert(entry.id, child_start);
                     if let EntryKind::Tool {
                         name,
                         title,
@@ -318,13 +168,26 @@ pub fn build_body(
                             images,
                             *expanded,
                             *image_collapsed,
-                            width,
+                            child_width,
                             tick,
                             tool_labels,
                             cache,
                             &mut rows,
                             &mut inline_images,
                         );
+                        // 为展开的探索组子项添加柔和左侧导轨 `│ `，清晰标示层级归属
+                        for row in &mut rows[child_start..] {
+                            row.spans.insert(0, Span::styled("│ ", theme::faint()));
+                            for (a, b, _) in &mut row.links {
+                                *a = a.saturating_add(2);
+                                *b = b.saturating_add(2);
+                            }
+                            for btn in &mut row.buttons {
+                                btn.col_start = btn.col_start.saturating_add(2);
+                                btn.col_end = btn.col_end.saturating_add(2);
+                            }
+                            row.copy_meta.content_left = row.copy_meta.content_left.saturating_add(2);
+                        }
                     }
                 }
                 idx = end;
@@ -336,7 +199,7 @@ pub fn build_body(
         entry_starts.insert(entry.id, rows.len());
         match &entry.kind {
             EntryKind::User { images } => {
-                build_user(entry, images, width, &mut rows, &mut inline_images)
+                build_user(entry, images, width, tool_labels, &mut rows, &mut inline_images)
             }
             EntryKind::Thought {
                 started,
@@ -430,6 +293,7 @@ fn build_user(
     entry: &Entry,
     images: &[crate::transcript::ImageChip],
     width: u16,
+    tool_labels: ToolLabelStyle,
     out: &mut Vec<RenderRow>,
     inline_images: &mut Vec<BodyImageBlock>,
 ) {
@@ -489,6 +353,7 @@ fn build_user(
         images,
         &bar,
         width,
+        tool_labels,
         out,
         inline_images,
     );
@@ -546,25 +411,22 @@ fn build_thought(
     };
     let header_style = if busy { theme::accent() } else { theme::dim() };
 
-    // 1. 拼装单行标题；思考中且被手动完全收起时，在同行剩余列宽内保留最新一句暗色摘要
+    // 1. 拼装单行标题；思考处于单行收起态时，无论流式思考中还是已完成，均在同行右侧保留一行暗色内容速览（预留 1 列右呼吸安全距防贴边溢出）
     let hint_w = hint.width();
-    let max_header_w = usize::from(width).saturating_sub(hint_w).max(6);
+    let max_header_w = usize::from(width).saturating_sub(hint_w + 1).max(6);
     let header_clipped = linebreak::clip(&header, u16::try_from(max_header_w).unwrap_or(u16::MAX));
     let mut header_spans = vec![Span::styled(header_clipped.clone(), header_style)];
-    if is_collapsed && busy && has_body {
+    if is_collapsed && has_body {
         let used_w = header_clipped.width();
         let preview_room = max_header_w.saturating_sub(used_w + 3);
         if preview_room >= 8
-            && let Some(tail) = trimmed
-                .lines()
-                .rev()
-                .map(str::trim)
-                .find(|line| !line.is_empty())
+            && let Some(preview_line) = extract_thought_inline_preview(trimmed, busy)
         {
-            let clean_tail = linebreak::clip(tail, u16::try_from(preview_room).unwrap_or(u16::MAX));
-            if !clean_tail.is_empty() {
+            let clean_preview =
+                linebreak::clip(&preview_line, u16::try_from(preview_room).unwrap_or(u16::MAX));
+            if !clean_preview.is_empty() {
                 header_spans.push(Span::styled(" · ", theme::faint()));
-                header_spans.push(Span::styled(clean_tail, theme::thought()));
+                header_spans.push(Span::styled(clean_preview, theme::thought()));
             }
         }
     }
@@ -595,13 +457,18 @@ fn build_thought(
         &wrapped[wrapped.len() - preview_limit..]
     };
 
-    if !is_expanded && wrapped.len() > preview_limit {
+    let has_top_fold = !is_expanded && wrapped.len() > preview_limit;
+    let show_bottom_collapse = is_expanded || preview_limit > 3;
+    if has_top_fold {
         if let Some(bar) = fold::action_bar(
             entry.id,
             fold::ActionBarOptions {
                 fold: Some((FoldSection::Thought, wrapped.len() - preview_limit)),
                 show_full_file: false,
-                show_collapse: true,
+                // 若底部已有收起条则顶部不再重复「▴ 收起」，消除上下双收起按钮
+                show_collapse: !show_bottom_collapse,
+                width,
+                tool_labels,
             },
         ) {
             out.push(bar);
@@ -627,8 +494,40 @@ fn build_thought(
     }
 
     // 展开态或已步进展开超过默认 3 行时，在底部提供收起按钮（点击直接缩回单行）
-    if is_expanded || preview_limit > 3 {
-        out.push(fold::collapse_bar(entry.id));
+    if show_bottom_collapse {
+        out.push(fold::collapse_bar(entry.id, width, tool_labels));
+    }
+}
+
+/// 提取思考块单行收起时的同行速览文本：流式思考中取最新非空行，完成后取首条有效语义行并剥离前导 Markdown 符号。
+///
+/// 参数:
+/// - `trimmed`: 已去除首尾空白的思考正文
+/// - `busy`: 当前是否仍在流式思考中
+///
+/// 返回:
+/// - 清洗后的单行速览文本；无可读正文时返回 `None`
+fn extract_thought_inline_preview(trimmed: &str, busy: bool) -> Option<String> {
+    let pick = |line: &str| -> Option<String> {
+        let stripped = line
+            .trim()
+            .trim_start_matches(['#', '>', '-', '*', '+'])
+            .trim()
+            .replace("**", "")
+            .replace("__", "")
+            .replace('`', "");
+        let clean = crate::sanitize::sanitize_inline(&stripped);
+        let clean = clean.trim();
+        if clean.is_empty() {
+            None
+        } else {
+            Some(clean.to_string())
+        }
+    };
+    if busy {
+        trimmed.lines().rev().find_map(pick)
+    } else {
+        trimmed.lines().find_map(pick)
     }
 }
 
@@ -694,7 +593,10 @@ fn build_assistant(
             links: Vec::new(),
             buttons: Vec::new(),
             action: RowAction::None,
-            copy_meta: RowCopyMeta::default(),
+            copy_meta: RowCopyMeta {
+                decorative: true,
+                ..Default::default()
+            },
         });
     }
 }
@@ -717,7 +619,11 @@ fn build_notice(entry: &Entry, is_error: bool, width: u16, out: &mut Vec<RenderR
                 links: Vec::new(),
                 buttons: Vec::new(),
                 action: RowAction::None,
-                copy_meta: RowCopyMeta::default(),
+                copy_meta: RowCopyMeta {
+                    content_left: 2,
+                    decorative: false,
+                    join_previous: j > 0,
+                },
             });
         }
     }

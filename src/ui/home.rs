@@ -1,7 +1,5 @@
 //! 启动首页渲染模块：响应式头部状态栏、圆角输入框、可点击配置/快捷项与最近会话直达列表。
 
-use std::collections::HashMap;
-
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -17,7 +15,6 @@ use crate::transcript::short_id;
 
 use super::format::{format_compact_time, same_directory, shorten_path_left};
 use super::input_box::{InputBoxLayout, InputBoxStatus, draw_input_box, image_strip_height};
-use super::selection::{ScreenSnapshot, apply_selection_highlight};
 use super::{
     FrameHits, HOME_INPUT_MAX_ROWS, HoverTarget, OverlayHits, ViewState, activity, elicitation,
     input_text_width, overlay,
@@ -29,8 +26,11 @@ pub enum HomeAction {
     Model,
     Effort,
     Mode,
+    Queue,
     Resume,
     Theme,
+    Todos,
+    Thought,
     Help,
 }
 
@@ -54,9 +54,12 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
     let box_w = if full.width >= 36 {
         full.width.saturating_sub(6).clamp(30, 86)
     } else {
-        full.width.saturating_sub(2).max(20)
+        full.width
+            .saturating_sub(2)
+            .max(20.min(full.width))
+            .min(full.width)
     };
-    let inner_w = box_w.saturating_sub(2).max(16);
+    let inner_w = box_w.saturating_sub(2).max(1);
     let text_w = input_text_width(box_w);
     let max_total_inner = full.height.saturating_sub(11).clamp(1, HOME_INPUT_MAX_ROWS + 4);
     let strip_h = image_strip_height(view.pending_images, box_w, max_total_inner);
@@ -65,18 +68,24 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
     let inner_rows = strip_h.saturating_add(text_rows);
     let box_h = inner_rows + 2;
 
-    // 1. 预先计算快捷提示行数与最近会话预览行数，确保整体垂直光学居中且绝不越界
+    // 1. 预先计算快捷提示行数、抽屉实际高度与最近会话预览行数，保持垂直重心稳定且 Toast 不抖动
     let shortcut_chips = build_shortcut_chips();
     let shortcut_rows = pack_shortcut_rows(&shortcut_chips, usize::from(inner_w));
-    let hint_rows_h = if view.toast.is_some() {
-        1u16
-    } else {
-        shortcut_rows.len().clamp(1, 2) as u16
-    };
+    let hint_rows_h = shortcut_rows.len().clamp(1, 3) as u16;
 
-    let (recent_title, recent_list) = select_home_sessions(view.recent_sessions, view.cwd);
+    let (recent_title, recent_list, scoped_total) =
+        select_home_sessions(view.recent_sessions, view.cwd);
     let header_h: u16 = if full.height >= 14 { 3 } else { 2 };
-    let base_h = header_h + box_h + 1 + 1 + hint_rows_h;
+    let active_center_h = if let Some((req, _)) = view.permission {
+        let max_dh = full.height.saturating_sub(header_h + 2).min(14).max(1);
+        (req.options.len() as u16 + 5).clamp(7u16.min(max_dh), max_dh)
+    } else if let Some(el) = view.elicitation {
+        elicitation::drawer_height(el, full.height)
+            .min(full.height.saturating_sub(header_h + 2).max(1))
+    } else {
+        box_h
+    };
+    let base_h = header_h + active_center_h + 1 + 1 + hint_rows_h;
     let show_recent = !recent_list.is_empty()
         && view.permission.is_none()
         && view.elicitation.is_none()
@@ -101,10 +110,13 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
     // 2. 顶部标题与工作区信息栏
     draw_header(frame, Rect::new(inner_x, top_y, inner_w, header_h), view);
 
-    // 3. 中央圆角输入框（或权限/提问抽屉）
+    // 3. 中央圆角输入框（或权限/提问抽屉）；记录实际底部行避免下方元信息/快捷栏覆盖活动抽屉
+    let mask = super::zorder::OverlayMask::from_view(view);
     let mut overlay_hits = OverlayHits::default();
-    let input_layout = if let Some((req, sel)) = view.permission {
-        let dh = (req.options.len() as u16 + 5).clamp(7, 14);
+    let (mut input_layout, active_box_bottom) = if let Some((req, sel)) = view.permission {
+        let max_dh = full.bottom().saturating_sub(box_y).min(14).max(1);
+        let min_dh = 7u16.min(max_dh);
+        let dh = (req.options.len() as u16 + 5).clamp(min_dh, max_dh);
         overlay_hits.permission = overlay::draw_permission_drawer(
             frame,
             Rect::new(box_x, box_y, box_w, dh),
@@ -112,36 +124,39 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
             sel,
             view.hover,
         );
-        InputBoxLayout::default()
+        (InputBoxLayout::default(), box_y.saturating_add(dh))
     } else if let Some(el) = view.elicitation {
-        let dh = elicitation::drawer_height(el, full.height);
+        let dh = elicitation::drawer_height(el, full.height)
+            .min(full.bottom().saturating_sub(box_y).max(1));
         overlay_hits.elicitation = elicitation::draw_elicitation_drawer(
             frame,
             Rect::new(box_x, box_y, box_w, dh),
             el,
             view.hover,
+            mask.allow_cursor,
         );
-        InputBoxLayout::default()
+        (InputBoxLayout::default(), box_y.saturating_add(dh))
     } else {
-        draw_input_box(
+        let layout = draw_input_box(
             frame,
             box_area,
             view.editor,
-            view.picker.is_none(),
+            mask.allow_cursor,
             true,
             InputBoxStatus {
                 pending_images: view.pending_images,
-                allow_native_graphics: view.picker.is_none(),
+                allow_native_graphics: mask.allow_composer_native,
                 queued_mode: view.queued_mode,
                 queued_count: view.queued_count,
                 queued_head_preview: view.queued_head_preview,
                 busy: view.busy,
             },
-        )
+        );
+        (layout, box_area.bottom())
     };
 
-    // 4. 输入框下方交互式模型/思考等级/模式配置行
-    let meta_y = box_area.bottom();
+    // 4. 输入框下方交互式模型/思考等级/模式配置行（抽屉开启时顺延到抽屉下方，绝不覆盖抽屉）
+    let meta_y = active_box_bottom;
     if meta_y < full.bottom() {
         draw_meta_row(
             frame,
@@ -151,22 +166,25 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
         );
     }
 
-    // 5. 自适应换行快捷命令栏（或 Toast 提示），彻底消除右侧文字截断
+    // 5. 自适应换行快捷命令栏（或带语义前缀的 Toast 提示），高度固定为 hint_rows_h 杜绝跳动
     let hint_y = meta_y.saturating_add(2);
     if hint_y < full.bottom() {
         if let Some((msg, is_err)) = view.toast {
+            let prefix = if is_err { "✕ " } else { "✓ " };
             let style = if is_err { theme::error() } else { theme::good() };
+            let formatted = format!("{prefix}{msg}");
             frame.render_widget(
-                Paragraph::new(Line::styled(linebreak::clip(msg, inner_w), style)),
+                Paragraph::new(Line::styled(linebreak::clip(&formatted, inner_w), style)),
                 Rect::new(inner_x, hint_y, inner_w, 1),
             );
         } else {
+            let max_hint_y = hint_y.saturating_add(hint_rows_h).min(full.bottom());
             draw_shortcut_rows(
                 frame,
                 inner_x,
                 hint_y,
                 inner_w,
-                full.bottom(),
+                max_hint_y,
                 &shortcut_rows,
                 view.hover,
                 &mut home_hits,
@@ -182,6 +200,7 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
             Rect::new(inner_x, recent_y, inner_w, full.bottom().saturating_sub(recent_y)),
             recent_title,
             &recent_list,
+            scoped_total,
             view.recent_sessions.len(),
             view.hover,
             &mut home_hits,
@@ -191,7 +210,7 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
     // 7. 输入框悬浮补全菜单与模态选择器
     if view.permission.is_none()
         && view.elicitation.is_none()
-        && view.picker.is_none()
+        && !mask.has_blocking_modal
         && let Some(menu) = view.completion_menu
     {
         overlay_hits.completion = overlay::draw_completion_menu(
@@ -206,10 +225,12 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
         overlay_hits.picker = overlay::draw_picker(frame, full, picker, view.hover);
     }
 
-    let screen_snapshot = ScreenSnapshot::capture(frame.buffer_mut(), full);
-    let empty_meta = HashMap::new();
-    if let Some(sel) = view.selection {
-        apply_selection_highlight(frame.buffer_mut(), full, sel, Rect::default(), &empty_meta);
+    // 若补全菜单覆盖了输入框缩略图区域，剔除被遮挡的原生放置防止穿透浮层
+    let comp_rect = overlay_hits.completion.area;
+    if comp_rect.width > 0 && comp_rect.height > 0 {
+        input_layout
+            .image_placements
+            .retain(|p| !super::rects_intersect(p.rect, comp_rect));
     }
 
     FrameHits {
@@ -217,12 +238,15 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
         input_area: box_area,
         input_text_area: input_layout.text_area,
         input_text_width: text_w,
-        cursor_pos: input_layout.cursor_pos,
+        cursor_pos: if mask.allow_cursor {
+            input_layout.cursor_pos
+        } else {
+            None
+        },
         image_placements: input_layout.image_placements,
         composer_images: input_layout.image_hits,
         home: home_hits,
         overlay: overlay_hits,
-        screen_snapshot,
         ..FrameHits::default()
     }
 }
@@ -233,36 +257,36 @@ fn draw_header(frame: &mut Frame, area: Rect, view: &ViewState<'_>) {
         return;
     }
     let row0 = Rect::new(area.x, area.y, area.width, 1);
+    let ver = format!(" v{}", env!("CARGO_PKG_VERSION"));
+    let left_spans = vec![
+        Span::styled("◈ ", theme::accent()),
+        Span::styled("agy-tui", theme::accent_bold()),
+        Span::styled(ver.clone(), theme::faint()),
+    ];
+    let left_w = 2 + "agy-tui".width() + ver.width();
+    frame.render_widget(Paragraph::new(Line::from(left_spans)), row0);
+
+    let right_room = usize::from(area.width).saturating_sub(left_w + 3);
     if view.connecting {
-        let anim_frame = activity::frame_at(view.started_at.elapsed());
-        frame.render_widget(
-            Paragraph::new(activity::render_status_line(
+        if right_room >= 8 {
+            let anim_frame = activity::frame_at(view.started_at.elapsed());
+            let status_line = activity::render_status_line_clipped(
                 "正在连接 ACP 服务…",
                 "",
                 anim_frame,
-            )),
-            row0,
-        );
-    } else {
-        let ver = format!(" v{}", env!("CARGO_PKG_VERSION"));
-        let left_spans = vec![
-            Span::styled("◈ ", theme::accent()),
-            Span::styled("agy-tui", theme::accent_bold()),
-            Span::styled(ver.clone(), theme::faint()),
-        ];
-        let left_w = 2 + "agy-tui".width() + ver.width();
-        frame.render_widget(Paragraph::new(Line::from(left_spans)), row0);
-
-        let right_room = usize::from(area.width).saturating_sub(left_w + 3);
-        if right_room >= 8 && !view.agent_banner.trim().is_empty() {
-            let banner = linebreak::clip(view.agent_banner, right_room.saturating_sub(2) as u16);
-            let right_line = Line::from(vec![
-                Span::styled("● ", theme::good()),
-                Span::styled(banner, theme::dim()),
-            ])
+                Some(right_room as u16),
+            )
             .right_aligned();
-            frame.render_widget(Paragraph::new(right_line), row0);
+            frame.render_widget(Paragraph::new(status_line), row0);
         }
+    } else if right_room >= 8 && !view.agent_banner.trim().is_empty() {
+        let banner = linebreak::clip(view.agent_banner, right_room.saturating_sub(2) as u16);
+        let right_line = Line::from(vec![
+            Span::styled("● ", theme::good()),
+            Span::styled(banner, theme::dim()),
+        ])
+        .right_aligned();
+        frame.render_widget(Paragraph::new(right_line), row0);
     }
 
     // 第 2 行：工作区路径（左）+ 账号等级或当前主题标识（右）
@@ -354,14 +378,11 @@ fn draw_meta_row(frame: &mut Frame, area: Rect, view: &ViewState<'_>, hits: &mut
     };
 
     push_chip(view.model_label, theme::model(), HomeAction::Model);
-    push_chip(view.effort_label, theme::accent(), HomeAction::Effort);
-    push_chip(view.mode_label, theme::dim(), HomeAction::Mode);
+    push_chip(view.effort_label, theme::dim(), HomeAction::Effort);
+    push_chip(view.mode_label, theme::faint(), HomeAction::Mode);
 
     if view.queued_mode == QueuedMode::SendImmediately {
-        spans.push(Span::styled(" · ", theme::faint()));
-        let q_label = view.queued_mode.short_label();
-        spans.push(Span::styled(q_label.to_string(), theme::accent()));
-        cursor_x = cursor_x.saturating_add(3 + u16::try_from(q_label.width()).unwrap_or(0));
+        push_chip(view.queued_mode.short_label(), theme::warn(), HomeAction::Queue);
     }
 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -405,19 +426,19 @@ fn build_shortcut_chips() -> [ShortcutChip; 5] {
             action: HomeAction::Resume,
         },
         ShortcutChip {
-            key: "/model",
-            label: "模型",
-            action: HomeAction::Model,
-        },
-        ShortcutChip {
             key: "/theme",
             label: "主题",
             action: HomeAction::Theme,
         },
         ShortcutChip {
-            key: "Shift+Tab",
-            label: "模式",
-            action: HomeAction::Mode,
+            key: "/todos",
+            label: "待办",
+            action: HomeAction::Todos,
+        },
+        ShortcutChip {
+            key: "/thought",
+            label: "思考",
+            action: HomeAction::Thought,
         },
         ShortcutChip {
             key: "/help",
@@ -504,28 +525,30 @@ fn draw_shortcut_rows(
     }
 }
 
-/// 挑选首页展示的最多 3 条最近会话（优先匹配当前工作目录）。
+/// 挑选首页展示的最多 3 条最近会话（优先匹配当前工作目录并返回精确匹配总数）。
 fn select_home_sessions<'a>(
     sessions: &'a [SessionSummary],
     cwd: &str,
-) -> (&'static str, Vec<&'a SessionSummary>) {
-    let same_dir: Vec<&SessionSummary> = sessions
+) -> (&'static str, Vec<&'a SessionSummary>, usize) {
+    let same_dir_all: Vec<&SessionSummary> = sessions
         .iter()
         .filter(|s| same_directory(&s.cwd, cwd))
-        .take(3)
         .collect();
-    if !same_dir.is_empty() {
-        return ("最近会话 · 当前目录", same_dir);
+    if !same_dir_all.is_empty() {
+        let count = same_dir_all.len();
+        return ("最近会话 · 当前目录", same_dir_all.into_iter().take(3).collect(), count);
     }
-    ("最近会话", sessions.iter().take(3).collect())
+    ("最近会话", sessions.iter().take(3).collect(), sessions.len())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_recent_sessions(
     frame: &mut Frame,
     area: Rect,
     heading: &str,
     sessions: &[&SessionSummary],
-    total_sessions: usize,
+    scoped_total: usize,
+    all_total: usize,
     hover: &HoverTarget,
     hits: &mut HomeHits,
 ) {
@@ -533,7 +556,11 @@ fn draw_recent_sessions(
         return;
     }
     let header_area = Rect::new(area.x, area.y, area.width, 1);
-    let right_meta = format!("共 {total_sessions} 条 · 点击恢复");
+    let right_meta = if scoped_total < all_total {
+        format!("当前 {scoped_total} / 共 {all_total} 条 · 点击恢复")
+    } else {
+        format!("共 {all_total} 条 · 点击恢复")
+    };
     frame.render_widget(
         Paragraph::new(Line::styled(heading.to_string(), theme::side_title())),
         header_area,

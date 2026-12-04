@@ -8,29 +8,50 @@ use std::borrow::Cow;
 use ratatui::buffer::Buffer;
 use unicode_width::UnicodeWidthChar;
 
-/// 判断字符是否属于会破坏终端单元格排版或移动硬件光标的危险控制字符（不含 `\n`）。
+/// 判断字符是否属于会破坏终端单元格排版、移动硬件光标或引起宽窄失配的危险字符
+/// （含 `\n`、DEL、C1、软连字符、零宽连接/空格、Emoji 变体选择符与 BiDi 覆盖符）。
 #[inline]
 fn is_unsafe_cell_char(ch: char) -> bool {
     let cp = ch as u32;
-    cp < 0x20 || cp == 0x7f || (0x80..=0x9f).contains(&cp)
+    cp < 0x20
+        || cp == 0x7f
+        || (0x80..=0x9f).contains(&cp)
+        || matches!(
+            cp,
+            0x00ad
+                | 0x200b..=0x200d
+                | 0x2028
+                | 0x2029
+                | 0x202a..=0x202e
+                | 0x2066..=0x2069
+                | 0xfe0e
+                | 0xfe0f
+                | 0xfeff
+        )
 }
 
-/// 快速检测字符串是否包含需要清洗的回车、制表、ESC 或 C0/DEL/C1 控制字符。
+/// 判断字符是否属于多行文本中的危险控制字符（保留合法 `\n`，防止 `·`/`×` 等 `0xC2` 字符击穿快路径）。
+#[inline]
+fn is_unsafe_multiline_char(ch: char) -> bool {
+    ch != '\n' && is_unsafe_cell_char(ch)
+}
+
+/// 快速检测字符串是否包含需要清洗的回车、制表、ESC、C0/DEL/C1 或零宽/变体排版字符。
 #[inline]
 fn needs_multiline_sanitize(text: &str) -> bool {
     for &b in text.as_bytes() {
         if (b < 0x20 && b != b'\n') || b == 0x7f {
             return true;
         }
-        // UTF-8 中 U+0080..=U+009F 均以首字节 0xC2 编码
-        if b == 0xc2 {
-            return text.chars().any(is_unsafe_cell_char);
+        // UTF-8 中 U+0080..=U+00AD 以 0xC2 开头，U+200B..=U+2069 以 0xE2 开头，U+FE0E/FE0F/FEFF 以 0xEF 开头
+        if b == 0xc2 || b == 0xe2 || b == 0xef {
+            return text.chars().any(is_unsafe_multiline_char);
         }
     }
     false
 }
 
-/// 剥离常见 ANSI/VT 终端转义序列（CSI / OSC / DCS / SOS / PM / APC / 双字节 ESC）。
+/// 剥离常见 7-bit 与 8-bit C1 ANSI/VT 终端转义序列（CSI / OSC / DCS / SOS / PM / APC / 双字节 ESC）。
 ///
 /// 参数:
 /// - `text`: 可能包含终端着色或光标控制转义码的原始文本
@@ -39,7 +60,10 @@ fn needs_multiline_sanitize(text: &str) -> bool {
 /// - 不含转义码的借用或新分配文本
 pub fn strip_ansi(text: &str) -> Cow<'_, str> {
     let bytes = text.as_bytes();
-    if !bytes.contains(&0x1b) {
+    let has_c1_esc = bytes
+        .windows(2)
+        .any(|w| w[0] == 0xc2 && matches!(w[1], 0x90 | 0x98 | 0x9b | 0x9d | 0x9e | 0x9f));
+    if !bytes.contains(&0x1b) && !has_c1_esc {
         return Cow::Borrowed(text);
     }
 
@@ -48,6 +72,38 @@ pub fn strip_ansi(text: &str) -> Cow<'_, str> {
     let mut seg_start = 0usize;
 
     while i < bytes.len() {
+        // 0. 处理 8-bit C1 控制序列（UTF-8 编码：0xC2 0x9B=CSI, 0x9D=OSC, 0x90/98/9E/9F=DCS/SOS/PM/APC）
+        if bytes[i] == 0xc2 && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                0x9b => {
+                    out.push_str(&text[seg_start..i]);
+                    i += 2;
+                    while i < bytes.len() && (0x20..=0x3f).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() && (0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    seg_start = i;
+                    continue;
+                }
+                0x9d => {
+                    out.push_str(&text[seg_start..i]);
+                    i += 2;
+                    i = skip_string_seq(bytes, i, true);
+                    seg_start = i;
+                    continue;
+                }
+                0x90 | 0x98 | 0x9e | 0x9f => {
+                    out.push_str(&text[seg_start..i]);
+                    i += 2;
+                    i = skip_string_seq(bytes, i, false);
+                    seg_start = i;
+                    continue;
+                }
+                _ => {}
+            }
+        }
         if bytes[i] != 0x1b {
             i += 1;
             continue;
@@ -69,37 +125,13 @@ pub fn strip_ansi(text: &str) -> Cow<'_, str> {
                     i += 1;
                 }
             }
-            // 2. OSC 序列：ESC ] ... (BEL | ST)，遇未闭合换行停止以避免吞噬后续正文
+            // 2. OSC 序列：ESC ] ... (BEL | 7-bit ST | 8-bit ST)，遇未闭合换行停止以避免吞噬后续正文
             b']' => {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == 0x07 {
-                        i += 1;
-                        break;
-                    }
-                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                        i += 2;
-                        break;
-                    }
-                    if bytes[i] == b'\n' {
-                        break;
-                    }
-                    i += 1;
-                }
+                i = skip_string_seq(bytes, i + 1, true);
             }
-            // 3. DCS / SOS / PM / APC 字符串序列：ESC P/X/^/_ ... ST
+            // 3. DCS / SOS / PM / APC 字符串序列：ESC P/X/^/_ ... (7-bit ST | 8-bit ST)
             b'P' | b'X' | b'^' | b'_' => {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                        i += 2;
-                        break;
-                    }
-                    if bytes[i] == b'\n' {
-                        break;
-                    }
-                    i += 1;
-                }
+                i = skip_string_seq(bytes, i + 1, false);
             }
             // 4. nF 多字节转义序列（如字符集切换 ESC ( B）
             0x20..=0x2f => {
@@ -124,6 +156,27 @@ pub fn strip_ansi(text: &str) -> Cow<'_, str> {
         out.push_str(&text[seg_start..]);
     }
     Cow::Owned(out)
+}
+
+/// 跳过 OSC / DCS / SOS / PM / APC 字符串转义序列体，遇 BEL（可选）、7-bit ST (`ESC \`)、
+/// 8-bit ST (`0xC2 0x9C`) 或换行/回车即停止，避免未闭合序列吞噬后续正文。
+fn skip_string_seq(bytes: &[u8], mut i: usize, allow_bel: bool) -> usize {
+    while i < bytes.len() {
+        if allow_bel && bytes[i] == 0x07 {
+            return i + 1;
+        }
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+            return i + 2;
+        }
+        if bytes[i] == 0xc2 && i + 1 < bytes.len() && bytes[i + 1] == 0x9c {
+            return i + 2;
+        }
+        if bytes[i] == b'\n' || bytes[i] == b'\r' {
+            return i;
+        }
+        i += 1;
+    }
+    i
 }
 
 /// 规范化文本换行符：将任意 `\r+\n`（含 PTY 二次转义产生的 `\r\r\n`）折叠为 `\n`，
@@ -266,7 +319,7 @@ pub fn sanitize_inline(text: &str) -> String {
     out
 }
 
-/// 帧缓冲兜底清洗：在 `ratatui` 冲刷到终端前扫描整帧单元格，确保绝无 C0/DEL/C1 控制符漏出。
+/// 帧缓冲兜底清洗：在 `ratatui` 冲刷到终端前扫描整帧单元格，确保绝无控制符或零宽/变体选择符漏出。
 ///
 /// 参数:
 /// - `buf`: 本帧待提交的 `ratatui` 屏幕缓冲区
@@ -279,7 +332,7 @@ pub fn sanitize_buffer(buf: &mut Buffer) {
         let has_unsafe = sym
             .as_bytes()
             .iter()
-            .any(|&b| b < 0x20 || b == 0x7f || b == 0xc2)
+            .any(|&b| b < 0x20 || b == 0x7f || b == 0xc2 || b == 0xe2 || b == 0xef)
             && sym.chars().any(is_unsafe_cell_char);
         if has_unsafe {
             let cleaned: String = sym
@@ -293,6 +346,53 @@ pub fn sanitize_buffer(buf: &mut Buffer) {
             }
         }
     }
+}
+
+/// 在同步帧内物理擦拭正文右侧 1~2 列空白缓冲槽，彻底消除终端字体宽窄差异导致的孤立残影（如溢出 `▸`），
+/// 并在擦拭完成后精确恢复硬件光标位置。
+///
+/// 参数:
+/// - `out`: 终端输出流（位于 `BeginSynchronizedUpdate .. EndSynchronizedUpdate` 之间）
+/// - `rect`: 待擦拭的右侧缓冲槽矩形（已排除弹窗、补全菜单与可见滚动条）
+/// - `bg`: 当前主题背景色（透明模式为 `Color::Reset`）
+/// - `cursor_pos`: 本帧应恢复的硬件光标位置
+///
+/// 返回:
+/// - 写入成功返回 `Ok(())`
+pub fn scrub_gutter_spaces<W: std::io::Write>(
+    out: &mut W,
+    rect: ratatui::layout::Rect,
+    bg: ratatui::style::Color,
+    cursor_pos: Option<(u16, u16)>,
+) -> std::io::Result<()> {
+    use crossterm::style::{Color as CtColor, ResetColor, SetBackgroundColor};
+    use crossterm::{cursor, queue};
+
+    if rect.width == 0 || rect.height == 0 {
+        return Ok(());
+    }
+    let blanks = " ".repeat(usize::from(rect.width));
+    queue!(out, cursor::Hide)?;
+    match bg {
+        ratatui::style::Color::Rgb(r, g, b) => {
+            queue!(out, SetBackgroundColor(CtColor::Rgb { r, g, b }))?;
+        }
+        ratatui::style::Color::Indexed(i) => {
+            queue!(out, SetBackgroundColor(CtColor::AnsiValue(i)))?;
+        }
+        _ => {
+            queue!(out, ResetColor)?;
+        }
+    }
+    for y in rect.y..rect.bottom() {
+        queue!(out, cursor::MoveTo(rect.x, y))?;
+        out.write_all(blanks.as_bytes())?;
+    }
+    queue!(out, ResetColor)?;
+    if let Some((cx, cy)) = cursor_pos {
+        queue!(out, cursor::MoveTo(cx, cy), cursor::Show)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -325,7 +425,10 @@ mod tests {
     #[test]
     fn strips_ansi_csi_osc_and_control_chars_preserving_unicode() {
         let raw = "\x1b[1;32mOK\x1b[0m \x1b]8;;https://example.com\x07link\x1b]8;;\x1b\\ \x07\x08\x7f\u{009b}中文✨\tX";
-        assert_eq!(strip_ansi(raw), "OK link \x07\x08\x7f\u{009b}中文✨\tX");
+        assert_eq!(strip_ansi(raw), "OK link \x07\x08\x7f中文✨\tX");
+        assert_eq!(strip_ansi("\u{009b}31mRED\u{009b}0m"), "RED");
+        assert_eq!(sanitize_multiline("a\u{202e}b\u{2028}c", 4), "abc");
+        assert!(!super::needs_multiline_sanitize("640×320 · 正常\n第二行"));
         // "OK link 中文✨" 宽度 8 + 2 + 2 + 2 = 14，对齐到 4 列制表位 16 需补 2 个空格
         assert_eq!(sanitize_multiline(raw, 4), "OK link 中文✨  X");
         assert_eq!(sanitize_code_line("a\tb\r\x1b[31m!\x1b[0m", 4), "a   b!");
@@ -416,5 +519,24 @@ mod tests {
         assert!(rendered.contains("### ✨ Feature"), "missing feature heading:\n{rendered}");
         assert!(rendered.contains("ANSI colored line"), "missing ANSI-stripped line:\n{rendered}");
         assert!(rendered.contains("progress"), "missing bare-CR split line:\n{rendered}");
+    }
+
+    #[test]
+    fn strips_variation_selectors_zwj_and_scrubs_right_gutter_with_cursor_restore() {
+        let dirty = "hello\u{fe0f}\u{200d}\u{200b}\u{feff}\u{00ad}world";
+        assert_eq!(sanitize_inline(dirty), "helloworld");
+        assert_eq!(sanitize_multiline(dirty, 4), "helloworld");
+
+        let mut out = Vec::new();
+        super::scrub_gutter_spaces(
+            &mut out,
+            ratatui::layout::Rect::new(80, 2, 2, 3),
+            ratatui::style::Color::Reset,
+            Some((10, 20)),
+        )
+        .unwrap();
+        let seq = String::from_utf8_lossy(&out);
+        assert!(seq.contains("  "), "expected gutter blank spaces: {seq:?}");
+        assert!(seq.contains("\x1b[21;11H"), "expected cursor restore: {seq:?}");
     }
 }

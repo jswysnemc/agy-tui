@@ -136,9 +136,16 @@ fn shimmer_spans_with_colors(
                 0.0
             };
             let style = match (fg_rgb, bg_rgb) {
-                (Some(fg), Some(bg)) => Style::new()
-                    .fg(blend_rgb(fg, bg, intensity.clamp(0.0, 1.0) * 0.9))
-                    .add_modifier(Modifier::BOLD),
+                // 柔和暗底为常态，流光波峰向全亮前景色平滑提亮，避免波峰处文字融入背景消失
+                (Some(fg), Some(bg)) => {
+                    let dim_factor = 0.48 * (1.0 - intensity.clamp(0.0, 1.0));
+                    let color = blend_rgb(fg, bg, dim_factor);
+                    if intensity >= 0.45 {
+                        Style::new().fg(color).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(color)
+                    }
+                }
                 _ => {
                     if intensity < 0.2 {
                         Style::new().fg(fg_color).add_modifier(Modifier::DIM)
@@ -154,20 +161,65 @@ fn shimmer_spans_with_colors(
         .collect()
 }
 
-/// 组合完整的底部动态状态行：`左侧眨眼表情` + `流光状态文字` + `弱化耗时详情`。
-pub fn render_status_line(label: &str, detail: &str, frame: usize) -> Line<'static> {
+/// 组合完整的底部动态状态行：`左侧眨眼表情` + `流光状态文字` + `弱化耗时详情`（支持窄屏优雅省略）。
+///
+/// 参数:
+/// - `label`: 当前核心工作状态文案
+/// - `detail`: 次要耗时、后台与子代理计数详情
+/// - `frame`: 动画帧序号
+/// - `max_width`: 最大可用列宽（`None` 时不裁剪）
+///
+/// 返回:
+/// - 组装后的单行 `Line`
+pub fn render_status_line_clipped(
+    label: &str,
+    detail: &str,
+    frame: usize,
+    max_width: Option<u16>,
+) -> Line<'static> {
+    use unicode_width::UnicodeWidthStr;
+
+    let face = face_at(frame);
     let mut spans = Vec::with_capacity(label.chars().count() + 4);
-    // 表情使用正常前景色且不加粗，动感由眨眼与神情变化自然呈现
-    spans.push(Span::styled(face_at(frame), theme::text()));
+    let mut used = face.width();
+    spans.push(Span::styled(face, theme::text()));
+
     if !label.is_empty() {
-        spans.push(Span::raw(" "));
-        spans.extend(shimmer_spans(label, frame));
+        let label_budget = max_width
+            .map(|mw| usize::from(mw).saturating_sub(used + 1))
+            .unwrap_or(usize::MAX);
+        if label_budget > 0 {
+            let shown_label = if label.width() > label_budget {
+                crate::linebreak::clip(label, label_budget as u16)
+            } else {
+                label.to_string()
+            };
+            used += 1 + shown_label.width();
+            spans.push(Span::raw(" "));
+            spans.extend(shimmer_spans(&shown_label, frame));
+        }
     }
     if !detail.is_empty() {
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled(detail.to_string(), theme::dim()));
+        let detail_budget = max_width
+            .map(|mw| usize::from(mw).saturating_sub(used + 1))
+            .unwrap_or(usize::MAX);
+        if detail_budget >= 3 {
+            let shown_detail = if detail.width() > detail_budget {
+                crate::linebreak::clip(detail, detail_budget as u16)
+            } else {
+                detail.to_string()
+            };
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(shown_detail, theme::dim()));
+        }
     }
     Line::from(spans)
+}
+
+/// 组合完整的底部动态状态行：`左侧眨眼表情` + `流光状态文字` + `弱化耗时详情`。
+#[allow(dead_code)]
+pub fn render_status_line(label: &str, detail: &str, frame: usize) -> Line<'static> {
+    render_status_line_clipped(label, detail, frame, None)
 }
 
 /// 根据当前会话时间线的最新活跃节点与语言风格推导底部流光工作状态文案。
@@ -363,7 +415,7 @@ mod tests {
             None,
             Vec::new(),
         );
-        assert_eq!(infer_work_status(&tr), "等待写入");
+        assert_eq!(infer_work_status(&tr), "正在编辑");
 
         tr.append_assistant("已更新底部动效。");
         assert_eq!(infer_work_status(&tr), "正在生成");

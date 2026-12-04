@@ -30,24 +30,38 @@ pub enum Phase {
     Launched,
     Running,
     Completed,
+    Stopped,
     Failed,
 }
 
 impl Phase {
-    /// 返回当前阶段的中文标签；仅启动成功时不推断子任务已经结束。
-    fn label(self) -> &'static str {
-        match self {
-            Self::Launching => "启动中",
-            Self::Launched => "已启动",
-            Self::Running => "运行中",
-            Self::Completed => "已完成",
-            Self::Failed => "失败",
+    /// 按当前工具描述语言风格返回阶段标签；仅启动成功时不推断子任务已经结束。
+    ///
+    /// 参数:
+    /// - `style`: 工具与侧栏语言风格（中文或英文语义）
+    ///
+    /// 返回:
+    /// - 对应的短状态标签
+    pub fn label_styled(self, style: crate::ui::rows::ToolLabelStyle) -> &'static str {
+        match (style, self) {
+            (crate::ui::rows::ToolLabelStyle::Zh, Self::Launching) => "启动中",
+            (crate::ui::rows::ToolLabelStyle::Zh, Self::Launched) => "已启动",
+            (crate::ui::rows::ToolLabelStyle::Zh, Self::Running) => "运行中",
+            (crate::ui::rows::ToolLabelStyle::Zh, Self::Completed) => "已完成",
+            (crate::ui::rows::ToolLabelStyle::Zh, Self::Stopped) => "已停止",
+            (crate::ui::rows::ToolLabelStyle::Zh, Self::Failed) => "失败",
+            (crate::ui::rows::ToolLabelStyle::Semantic, Self::Launching) => "Launching",
+            (crate::ui::rows::ToolLabelStyle::Semantic, Self::Launched) => "Launched",
+            (crate::ui::rows::ToolLabelStyle::Semantic, Self::Running) => "Running",
+            (crate::ui::rows::ToolLabelStyle::Semantic, Self::Completed) => "Completed",
+            (crate::ui::rows::ToolLabelStyle::Semantic, Self::Stopped) => "Stopped",
+            (crate::ui::rows::ToolLabelStyle::Semantic, Self::Failed) => "Failed",
         }
     }
 
-    /// 返回当前阶段是否已有明确的结束信号。
-    fn finished(self) -> bool {
-        matches!(self, Self::Completed | Self::Failed)
+    /// 返回当前阶段是否已有明确的结束或停止信号。
+    pub fn finished(self) -> bool {
+        matches!(self, Self::Completed | Self::Stopped | Self::Failed)
     }
 }
 
@@ -65,6 +79,7 @@ pub struct Agent {
     current_tool: String,
     reply: String,
     first_stamp: Option<chrono::DateTime<chrono::FixedOffset>>,
+    last_stamp: Option<chrono::DateTime<chrono::FixedOffset>>,
     observed_duration: Duration,
     last_step: Option<u64>,
     tokens: u64,
@@ -88,18 +103,25 @@ impl Agent {
             tokens: 0,
             reply: String::new(),
             first_stamp: None,
+            last_stamp: None,
             observed_duration: Duration::ZERO,
             last_step: None,
         }
     }
 
-    /// 返回角色与阶段的单行摘要，供侧栏和窄屏正文共用。
-    pub fn headline(&self) -> String {
+    /// 返回角色与阶段的单行摘要（适配中文/英文语义风格），供侧栏和正文卡片共用。
+    ///
+    /// 参数:
+    /// - `style`: 当前语义语言风格
+    ///
+    /// 返回:
+    /// - 格式化后的 `<阶段> · <角色>` 单行摘要
+    pub fn headline_styled(&self, style: crate::ui::rows::ToolLabelStyle) -> String {
         let role = [&self.launch.role, &self.launch.kind, &self.tool]
             .into_iter()
             .find(|s| !s.is_empty())
             .unwrap_or(&self.tool);
-        format!("{} · {role}", self.phase.label())
+        format!("{} · {role}", self.phase.label_styled(style))
     }
 
     /// 返回可确认的模型、会话、工具及用量，不展示日志步骤或思考正文。
@@ -167,6 +189,7 @@ impl Agent {
             .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
         {
             let first = *self.first_stamp.get_or_insert(stamp);
+            self.last_stamp = Some(stamp);
             self.observed_duration = (stamp - first).to_std().unwrap_or_default();
         }
         if matches!(kind, "SESSION_FAILED" | "CONVERSATION_FAILED" | "CANCELLED") {
@@ -313,6 +336,63 @@ impl Tracker {
         !agent.phase.finished()
             && (agent.phase == Phase::Running
                 || agent.last_activity.elapsed() < Duration::from_secs(90))
+    }
+
+    /// 【子代理】【恢复会话结算】历史会话加载完成后一次性追平父/子日志，并将无实时运行证据的历史子代理收敛为终态，
+    /// 彻底避免恢复旧会话时将已停止的子代理误判为「启动中 / 已启动 / 运行中」。
+    ///
+    /// 参数:
+    /// - `parent_id`: 当前恢复的父会话 ID
+    pub fn on_session_loaded(&mut self, parent_id: Option<&str>) {
+        const LOAD_READ_CAP: u64 = 16 * 1024 * 1024;
+        // 1. 若具备本地日志目录与父会话 ID，立即追平父日志与全部已关联子日志以恢复真实的已完成/失败状态
+        if let Some((root, pid)) = self.root.as_deref().zip(parent_id) {
+            self.parent
+                .reconcile_with_cap(root, pid, &mut self.agents, LOAD_READ_CAP);
+            for agent in &mut self.agents {
+                if agent.phase.finished() {
+                    continue;
+                }
+                if let Some(id) = agent.id.clone()
+                    && id != pid
+                {
+                    for record in agent.cursor.read_bounded(root, &id, LOAD_READ_CAP) {
+                        agent.observe(&record, pid);
+                    }
+                }
+            }
+            self.last_poll = Some(Instant::now());
+        }
+
+        // 2. 追平后仍未落定终态的历史子代理：仅保留 60 秒内仍有日志写入的活跃任务，其余全部收敛为已停止/已完成
+        let now_utc = chrono::Utc::now();
+        let saw_restart_stop = self.parent.saw_restart_stop;
+        for agent in &mut self.agents {
+            if agent.phase.finished() {
+                continue;
+            }
+            match agent.phase {
+                Phase::Launching | Phase::Launched => {
+                    agent.phase = Phase::Stopped;
+                }
+                Phase::Running => {
+                    let is_stale = saw_restart_stop
+                        || agent.id.is_none()
+                        || agent.last_stamp.is_none_or(|ts| {
+                            now_utc.signed_duration_since(ts.with_timezone(&chrono::Utc))
+                                > chrono::Duration::seconds(60)
+                        });
+                    if is_stale {
+                        agent.phase = if agent.reported_to_parent {
+                            Phase::Completed
+                        } else {
+                            Phase::Stopped
+                        };
+                    }
+                }
+                Phase::Completed | Phase::Stopped | Phase::Failed => {}
+            }
+        }
     }
 
     /// 【子代理】【刷新摘要】按 250 毫秒节拍观察 `parent_id` 及其已识别的子日志，返回是否需要重绘。

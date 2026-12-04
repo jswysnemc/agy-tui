@@ -17,15 +17,19 @@ pub fn is_diff_lang(lang: &str) -> bool {
     )
 }
 
-/// 逐行解析并高亮 `diff` / `patch` 代码块（根据 `+++`/`---`/`diff --git` 自动推断源码语言）。
+/// 逐行解析并高亮 `diff` / `patch` 代码块（分离删除行与新增行状态，防止未闭合注释/字符串互相污染）。
 pub struct DiffBlockHighlighter {
-    code_hl: Option<Highlighter>,
+    old_hl: Option<Highlighter>,
+    new_hl: Option<Highlighter>,
 }
 
 impl DiffBlockHighlighter {
     /// 创建新的 Diff 代码块高亮器。
     pub fn new() -> Self {
-        Self { code_hl: None }
+        Self {
+            old_hl: None,
+            new_hl: None,
+        }
     }
 
     /// 【代码块】【Diff 高亮】高亮单行 diff 内容，返回 `(行内样式片段, 可选整行底色)`。
@@ -110,10 +114,10 @@ impl DiffBlockHighlighter {
             return (vec![Piece::new(line, theme::dim())], None);
         }
 
-        // 5. 新增行 `+...`：柔和绿底 + 加粗 `+` 标记 + 源码语法高亮（并提亮暗注释）
+        // 5. 新增行 `+...`：使用独立的 new_hl，防止删除行中未闭合注释/字符串污染新增行
         if let Some(body) = line.strip_prefix('+') {
             let mut pieces = vec![Piece::new("+", theme::added().add_modifier(Modifier::BOLD))];
-            if let Some(hl) = &mut self.code_hl {
+            if let Some(hl) = &mut self.new_hl {
                 pieces.extend(lift_comment_contrast(hl.line(body)));
             } else {
                 pieces.push(Piece::new(body, theme::added()));
@@ -121,10 +125,10 @@ impl DiffBlockHighlighter {
             return (pieces, Some(p.diff_added_bg));
         }
 
-        // 6. 删除行 `-...`：柔和红底 + 加粗 `-` 标记 + 源码语法高亮（并提亮暗注释）
+        // 6. 删除行 `-...`：使用独立的 old_hl，防止影响新增行或上下文行状态
         if let Some(body) = line.strip_prefix('-') {
             let mut pieces = vec![Piece::new("-", theme::removed().add_modifier(Modifier::BOLD))];
-            if let Some(hl) = &mut self.code_hl {
+            if let Some(hl) = &mut self.old_hl {
                 pieces.extend(lift_comment_contrast(hl.line(body)));
             } else {
                 pieces.push(Piece::new(body, theme::removed()));
@@ -132,10 +136,13 @@ impl DiffBlockHighlighter {
             return (pieces, Some(p.diff_removed_bg));
         }
 
-        // 7. 上下文行（前导空格或普通行）：保留源码语法高亮或默认正文色
+        // 7. 上下文行（前导空格或普通行）：同步推进 new_hl 与 old_hl 状态
         if let Some(body) = line.strip_prefix(' ') {
             let mut pieces = vec![Piece::new(" ", theme::dim())];
-            if let Some(hl) = &mut self.code_hl {
+            if let Some(old_hl) = &mut self.old_hl {
+                let _ = old_hl.line(body);
+            }
+            if let Some(hl) = &mut self.new_hl {
                 pieces.extend(hl.line(body));
             } else {
                 pieces.push(Piece::new(body, theme::dim()));
@@ -157,7 +164,8 @@ impl DiffBlockHighlighter {
             .unwrap_or(trimmed);
         if let Some(lang) = diff::language_from_path(Path::new(clean)).and_then(code::find_language)
         {
-            self.code_hl = Some(Highlighter::new(Some(lang)));
+            self.old_hl = Some(Highlighter::new(Some(lang)));
+            self.new_hl = Some(Highlighter::new(Some(lang)));
         }
     }
 }

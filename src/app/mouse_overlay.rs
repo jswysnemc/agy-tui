@@ -21,6 +21,14 @@ impl App {
     /// - `Some(redraw)` 表示事件已被浮层消费（`redraw` 指示是否需要重绘）
     /// - `None` 表示当前无活跃浮层拦截，交由主界面鼠标逻辑继续处理
     pub(super) fn handle_overlay_mouse(&mut self, mouse: MouseEvent) -> Option<bool> {
+        if self.wechat.login_overlay.is_some() {
+            // 微信扫码模态层全量拦截鼠标事件，防止点击/拖拽/滚轮穿透到底层对话与侧栏
+            let changed = self.selection.take().is_some() || self.hover != HoverTarget::None;
+            self.dragging = false;
+            self.dragging_scrollbar = false;
+            self.hover = HoverTarget::None;
+            return Some(changed);
+        }
         if self.picker.is_some() {
             return Some(self.handle_picker_mouse(mouse));
         }
@@ -536,5 +544,89 @@ impl App {
                 }
             }
         }
+    }
+
+    /// 【正文】【执行操作条按钮】按屏幕坐标命中并触发行内展开/查看完整文件/收起按钮。
+    pub(super) fn click_inline_button_at(&mut self, col: u16, row: u16) -> bool {
+        if !rect_contains(self.last_hits.body_text, col, row) {
+            return false;
+        }
+        let Some((entry_id, buttons)) = self.last_hits.inline_buttons.get(&row).cloned() else {
+            return false;
+        };
+        let rel_col = col.saturating_sub(self.last_hits.body.x);
+        let Some(btn) = buttons
+            .iter()
+            .find(|b| rel_col >= b.col_start && rel_col < b.col_end)
+        else {
+            return false;
+        };
+
+        // 1. 固定视口起点，避免展开或收起时将当前阅读位置推离屏幕
+        if self.auto_follow {
+            self.scroll = self
+                .last_hits
+                .total_body_rows
+                .saturating_sub(self.last_hits.visible_body_rows);
+        }
+        self.auto_follow = false;
+        self.selection = None;
+        self.hover = crate::ui::HoverTarget::None;
+
+        // 2. 按按钮语义执行对应操作
+        match btn.action {
+            crate::ui::rows::InlineAction::RevealStep { section, step } => {
+                self.transcript.reveal_fold_by(entry_id, section, step, false);
+            }
+            crate::ui::rows::InlineAction::RevealAll { section } => {
+                self.transcript.reveal_fold(entry_id, section, true);
+            }
+            crate::ui::rows::InlineAction::ReadFullFile => {
+                self.transcript.enable_read_full_file(entry_id);
+            }
+            crate::ui::rows::InlineAction::CollapseEntry => {
+                self.transcript.set_entry_expanded(entry_id, false);
+                if let Some(&start) = self.last_hits.entry_starts.get(&entry_id)
+                    && self.scroll > start
+                {
+                    self.scroll = start;
+                }
+            }
+            crate::ui::rows::InlineAction::ToggleUserImages => {
+                self.transcript.toggle_user_images_all(entry_id);
+            }
+            crate::ui::rows::InlineAction::OpenUserImage { image_index } => {
+                self.open_user_image_entry(entry_id, image_index);
+            }
+            crate::ui::rows::InlineAction::ToggleToolImages => {
+                self.transcript.toggle_tool_images_collapsed(entry_id);
+            }
+            crate::ui::rows::InlineAction::OpenToolImage { image_index } => {
+                self.open_tool_image_entry(entry_id, image_index);
+            }
+        }
+        true
+    }
+
+    /// 【正文】【展开折叠行】右键点击整条折叠行时展开该分区全部剩余内容。
+    pub(super) fn reveal_fold_at(&mut self, col: u16, row: u16, all: bool) -> bool {
+        if !rect_contains(self.last_hits.body_text, col, row) {
+            return false;
+        }
+        let Some(&(entry, section)) = self.last_hits.fold_rows.get(&row) else {
+            return false;
+        };
+        // 1. 固定当前视口起点，新增内容不会把点击位置推离屏幕
+        if self.auto_follow {
+            self.scroll = self
+                .last_hits
+                .total_body_rows
+                .saturating_sub(self.last_hits.visible_body_rows);
+        }
+        self.auto_follow = false;
+        self.selection = None;
+        self.hover = crate::ui::HoverTarget::None;
+        self.transcript.reveal_fold(entry, section, all);
+        true
     }
 }

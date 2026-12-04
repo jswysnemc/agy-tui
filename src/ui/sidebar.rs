@@ -1,5 +1,5 @@
 //! 右侧边栏（参考 LiteMiyu `ui/sidebar.rs`）：
-//! 会话信息、工作区、上下文进度条、用量统计、跳转消息、最近会话。
+//! 会话信息、工作区、待办、上下文进度条、Workers、最近会话与用量统计。
 
 use std::time::Instant;
 
@@ -8,15 +8,13 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{SessionLiveStatus, SidebarSessionItem, SidebarWorkerItem};
 use crate::background::BackgroundTask;
 use crate::linebreak;
 use crate::theme;
-use crate::todo::{self, TodoStatus};
-use crate::transcript::{Transcript, format_short, short_id};
+use crate::transcript::{Transcript, short_id};
 use crate::ui::HoverTarget;
 use crate::ui::activity;
 use crate::ui::overlay::format_compact_time;
@@ -33,8 +31,9 @@ pub struct SidebarHits {
     pub todo_entry_id: Option<u64>,
     pub bg_rows: Vec<(u16, u64)>,         // (screen_y, entry_id)
     pub subagent_rows: Vec<(u16, u64)>,
-    pub jump_rows: Vec<(u16, u64)>,       // (screen_y, entry_id)
     pub session_rows: Vec<(u16, String)>, // (screen_y, session_id)
+    /// 侧边栏最大可滚动行数（`total_lines - visible_height`）
+    pub max_scroll: usize,
 }
 
 pub struct SidebarData<'a> {
@@ -44,7 +43,6 @@ pub struct SidebarData<'a> {
     pub tier: Option<&'a str>,
     pub busy: bool,
     pub tick: usize,
-    pub current_user_entry: Option<u64>,
     pub background_tasks: &'a [BackgroundTask],
     pub subagents: &'a [crate::subagent::Agent],
     pub started_at: Instant,
@@ -53,6 +51,7 @@ pub struct SidebarData<'a> {
     pub active_worker_header: Option<&'a (String, String, String, bool)>,
     pub tool_labels: ToolLabelStyle,
     pub hover: &'a HoverTarget,
+    pub sidebar_scroll: usize,
 }
 
 pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHits {
@@ -83,17 +82,13 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut bg_marks: Vec<(usize, u64)> = Vec::new();
     let mut subagent_marks = Vec::new();
-    let mut jump_marks: Vec<(usize, u64)> = Vec::new();
     let mut session_marks: Vec<(usize, String)> = Vec::new();
 
-    // 1. 会话（查看 Worker 时在顶部明确标识协议与创建者）
+    // 1. 会话（查看 Worker 时在顶部明确标识协议与创建者，适配当前语义语言风格）
     if let Some((w_name, w_acp, parent_short, closed)) = data.active_worker_header {
         let heading = format!("Worker · {w_name}");
         lines.push(Line::styled(linebreak::clip(&heading, w), theme::accent_bold()));
-        let mut w_meta = format!("  ACP {w_acp} · 父 {parent_short}");
-        if *closed {
-            w_meta.push_str(" · 已关闭");
-        }
+        let w_meta = data.tool_labels.sidebar_worker_meta(w_acp, parent_short, *closed);
         lines.push(Line::styled(linebreak::clip(&w_meta, w), theme::dim()));
     } else {
         let title = data
@@ -101,41 +96,94 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
             .title
             .as_deref()
             .filter(|t| !t.trim().is_empty())
-            .unwrap_or("未命名会话");
+            .unwrap_or_else(|| data.tool_labels.sidebar_untitled_session());
         lines.push(Line::styled(linebreak::clip(title, w), theme::side_title()));
         if let Some(sid) = &data.transcript.session_id {
             lines.push(Line::styled(format!("  #{}", short_id(sid)), theme::dim()));
         }
     }
-    let mut meta = format!("  模式 {}", data.mode_label);
-    if let Some(tier) = data.tier {
-        meta.push_str(&format!(" · {tier}"));
-    }
+    let meta = data.tool_labels.sidebar_mode_meta(data.mode_label, data.tier);
     lines.push(Line::styled(linebreak::clip(&meta, w), theme::faint()));
 
-    // 2. 工作区
+    // 2. 工作区（紧凑单行尾部优先路径，避免深层目录在侧栏顶部占据 4~5 行）
     lines.push(Line::default());
-    lines.push(Line::styled("工作区", theme::side_title()));
-    for part in wrap_path(data.cwd, usize::from(w.saturating_sub(2)).max(1)) {
-        lines.push(Line::styled(format!("  {part}"), theme::dim()));
-    }
+    lines.push(Line::styled(
+        data.tool_labels.sidebar_workspace_title(),
+        theme::side_title(),
+    ));
+    let collapsed_cwd = crate::paths::collapse_home_dir(data.cwd.trim());
+    let short_cwd = crate::ui::format::shorten_path_left(&collapsed_cwd, w.saturating_sub(2).max(4));
+    lines.push(Line::styled(format!("  {short_cwd}"), theme::dim()));
 
-    // 2.5 后台运行任务（仅存在运行中后台任务时紧凑展示，点击定位对应工具行）
+    // 2.5 子代理与后台运行任务（统一左对齐状态符 + 右对齐耗时 + 超限计数提示）
     let hover_bg = theme::palette().row_focus_bg;
+    let spin_idx = ((data.started_at.elapsed().as_millis() / 250) as usize) % BG_SPINNER.len();
+    let spinner = BG_SPINNER[spin_idx];
     if !data.subagents.is_empty() {
         lines.push(Line::default());
-        lines.push(Line::styled(
-            format!("{} ({})", data.tool_labels.subagent_label(), data.subagents.len()),
-            theme::side_title(),
-        ));
+        lines.push(Line::from(vec![
+            Span::styled(data.tool_labels.subagent_label(), theme::side_title()),
+            Span::styled(format!(" ({})", data.subagents.len()), theme::dim()),
+        ]));
         let mut recent: Vec<_> = data.subagents.iter().rev().collect();
-        recent.sort_by_key(|agent| matches!(agent.phase, crate::subagent::Phase::Completed | crate::subagent::Phase::Failed));
-        for agent in recent.into_iter().take(3) {
+        recent.sort_by_key(|agent| agent.phase.finished());
+        let content_room = usize::from(w.saturating_sub(2));
+        for agent in recent.iter().take(3) {
             subagent_marks.push((lines.len(), agent.entry_id));
             let hovered = *data.hover == HoverTarget::SidebarSubagent(agent.entry_id);
-            let label = format!("{} {}", agent.headline(), agent.elapsed_label());
-            let style = if hovered { theme::accent_bold().bg(hover_bg) } else { theme::dim() };
-            lines.push(pad_hover_line(vec![Span::styled(linebreak::clip(label.trim_end(), w), style)], w, hovered, hover_bg));
+            let row_bg = if hovered {
+                Style::new().bg(hover_bg)
+            } else {
+                Style::new()
+            };
+            let (sym, sym_style) = match agent.phase {
+                crate::subagent::Phase::Failed => ("✕ ", theme::error().patch(row_bg)),
+                crate::subagent::Phase::Completed => ("✓ ", theme::good().patch(row_bg)),
+                crate::subagent::Phase::Stopped => ("○ ", theme::faint().patch(row_bg)),
+                crate::subagent::Phase::Launched => ("◌ ", theme::dim().patch(row_bg)),
+                crate::subagent::Phase::Launching | crate::subagent::Phase::Running => (
+                    match spinner {
+                        "◐" => "◐ ",
+                        "◓" => "◓ ",
+                        "◑" => "◑ ",
+                        _ => "◒ ",
+                    },
+                    theme::accent().patch(row_bg),
+                ),
+            };
+            let text_style = if hovered {
+                theme::text().add_modifier(Modifier::BOLD).patch(row_bg)
+            } else if agent.phase == crate::subagent::Phase::Stopped {
+                theme::faint().patch(row_bg)
+            } else {
+                theme::dim().patch(row_bg)
+            };
+            let elapsed_str = agent.elapsed_label();
+            let elapsed_w = elapsed_str.width();
+            let headline = agent.headline_styled(data.tool_labels);
+            let spans = if !elapsed_str.is_empty() && content_room > elapsed_w + 6 {
+                let title_room = (content_room - elapsed_w - 1) as u16;
+                let clipped = linebreak::clip(&headline, title_room);
+                let pad = content_room.saturating_sub(clipped.width() + elapsed_w).max(1);
+                vec![
+                    Span::styled(sym, sym_style),
+                    Span::styled(clipped, text_style),
+                    Span::styled(" ".repeat(pad), row_bg),
+                    Span::styled(elapsed_str, theme::faint().patch(row_bg)),
+                ]
+            } else {
+                vec![
+                    Span::styled(sym, sym_style),
+                    Span::styled(linebreak::clip(&headline, w.saturating_sub(2)), text_style),
+                ]
+            };
+            lines.push(pad_hover_line(spans, w, hovered, hover_bg));
+        }
+        if data.subagents.len() > 3 {
+            lines.push(Line::styled(
+                data.tool_labels.sidebar_more_count(data.subagents.len() - 3),
+                theme::faint(),
+            ));
         }
     }
     if !data.background_tasks.is_empty() {
@@ -147,8 +195,6 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
                 theme::accent(),
             ),
         ]));
-        let spin_idx = ((data.started_at.elapsed().as_millis() / 250) as usize) % BG_SPINNER.len();
-        let spinner = BG_SPINNER[spin_idx];
         let content_room = usize::from(w.saturating_sub(2));
         for task in data.background_tasks.iter().take(3) {
             let row_idx = lines.len();
@@ -202,232 +248,25 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
         }
     }
 
-    // 2.6 任务清单（实时跟踪 agy `update_steps` 与标准 ACP `plan`，点击定位到时间线任务卡片）
-    let mut todo_rows: Option<(usize, usize)> = None;
-    if !data.transcript.latest_plan.is_empty() {
-        lines.push(Line::default());
-        let todo_start = lines.len();
-        let todo_hover = matches!(data.hover, HoverTarget::SidebarTodo);
-        let row_bg = if todo_hover {
-            Style::new().bg(hover_bg)
-        } else {
-            Style::new()
-        };
-        let counts = todo::count_items(&data.transcript.latest_plan);
-        let all_done = counts.all_done();
-        let title_style = if todo_hover {
-            theme::accent_bold().patch(row_bg)
-        } else if all_done {
-            theme::good()
-        } else {
-            theme::side_title()
-        };
-        let count_style = if all_done {
-            theme::good().patch(row_bg)
-        } else if counts.failed > 0 {
-            theme::error().patch(row_bg)
-        } else {
-            theme::accent().patch(row_bg)
-        };
-        lines.push(pad_hover_line(
-            vec![
-                Span::styled(data.tool_labels.plan_title(), title_style),
-                Span::styled(
-                    format!(" ({}/{})", counts.finished(), counts.total),
-                    count_style,
-                ),
-            ],
-            w,
-            todo_hover,
-            hover_bg,
-        ));
-        let (window, above, below) = todo::visible_window(&data.transcript.latest_plan, 6);
-        let text_room = w.saturating_sub(4).max(4);
-        if above > 0 {
-            lines.push(pad_hover_line(
-                vec![Span::styled(
-                    data.tool_labels.todo_omitted_above(above, true),
-                    theme::faint().patch(row_bg),
-                )],
-                w,
-                todo_hover,
-                hover_bg,
-            ));
-        }
-        for item in window {
-            let st = todo::parse_status(&item.status);
-            let (sym, sym_style, text_style) =
-                todo::status_visual(st, data.busy && st == TodoStatus::InProgress, data.tick);
-            let shown_text_style = if todo_hover {
-                theme::text().patch(row_bg)
-            } else {
-                text_style.patch(row_bg)
-            };
-            lines.push(pad_hover_line(
-                vec![
-                    Span::styled("  ", row_bg),
-                    Span::styled(format!("{sym} "), sym_style.patch(row_bg)),
-                    Span::styled(linebreak::clip(&item.content, text_room), shown_text_style),
-                ],
-                w,
-                todo_hover,
-                hover_bg,
-            ));
-        }
-        if below > 0 {
-            lines.push(pad_hover_line(
-                vec![Span::styled(
-                    data.tool_labels.todo_omitted_below(below),
-                    theme::faint().patch(row_bg),
-                )],
-                w,
-                todo_hover,
-                hover_bg,
-            ));
-        }
-        todo_rows = Some((todo_start, lines.len()));
-    }
+    // 2.6 待办 Todos（默认单行摘要节省侧栏空间；展开或关闭紧凑模式时显示步骤窗口）
+    let todo_rows = super::sidebar_telemetry::append_todos_section(&mut lines, data, w, hover_bg);
 
     // 3. 上下文（整段可点击查看状态/触发压缩）
-    let mut context_rows: Option<(usize, usize)> = None;
-    if data.transcript.context_window > 0 {
-        lines.push(Line::default());
-        let ctx_start = lines.len();
-        let ctx_hover = matches!(data.hover, HoverTarget::SidebarContext);
-        let ctx_title_style = if ctx_hover {
-            theme::accent_bold().bg(hover_bg)
-        } else {
-            theme::side_title()
-        };
-        let ctx_meta_style = if ctx_hover {
-            theme::text().bg(hover_bg)
-        } else {
-            theme::dim()
-        };
-        lines.push(pad_hover_line(
-            vec![Span::styled("上下文", ctx_title_style)],
-            w,
-            ctx_hover,
-            hover_bg,
-        ));
-        let used = data.transcript.context_used;
-        let win = data.transcript.context_window;
-        let pct = (used as f64 / win.max(1) as f64) * 100.0;
-        lines.push(pad_hover_line(
-            vec![Span::styled(
-                format!(
-                    "  {} / {} · {:.1}%",
-                    format_short(used),
-                    format_short(win),
-                    pct
-                ),
-                ctx_meta_style,
-            )],
-            w,
-            ctx_hover,
-            hover_bg,
-        ));
-        let bar_w = usize::from(w.saturating_sub(2)).clamp(8, 22);
-        let raw_filled = ((used as f64 / win.max(1) as f64) * bar_w as f64).round() as usize;
-        let filled = if used > 0 { raw_filled.max(1) } else { 0 }.min(bar_w);
-        let empty = bar_w.saturating_sub(filled);
-        let bar_pad = if ctx_hover {
-            Style::new().bg(hover_bg)
-        } else {
-            Style::new()
-        };
-        lines.push(pad_hover_line(
-            vec![
-                Span::styled("  ", bar_pad),
-                Span::styled("▰".repeat(filled), theme::accent().patch(bar_pad)),
-                Span::styled("▱".repeat(empty), theme::faint().patch(bar_pad)),
-            ],
-            w,
-            ctx_hover,
-            hover_bg,
-        ));
-        context_rows = Some((ctx_start, lines.len()));
-    }
+    let context_rows =
+        super::sidebar_telemetry::append_context_section(&mut lines, data, w, hover_bg);
 
-    // 4. 用量
-    let total_io = data.transcript.total_input + data.transcript.total_output;
-    if total_io > 0 {
-        lines.push(Line::default());
-        lines.push(Line::styled("用量", theme::side_title()));
-        lines.push(Line::styled(
-            format!("  共 {} token", format_short(total_io + data.transcript.total_cached_read)),
-            theme::dim(),
-        ));
-        lines.push(Line::styled(
-            format!(
-                "  输入 {} · 输出 {}",
-                format_short(data.transcript.total_input),
-                format_short(data.transcript.total_output)
-            ),
-            theme::dim(),
-        ));
-        let denom = data.transcript.total_input + data.transcript.total_cached_read;
-        if denom > 0 && data.transcript.total_cached_read > 0 {
-            let hit = (data.transcript.total_cached_read * 100) / denom;
-            lines.push(Line::styled(format!("  缓存命中 {hit}%"), theme::dim()));
-        }
-    }
-
-    // 5. 跳转消息
-    let prompts = data.transcript.user_prompts(8);
-    if !prompts.is_empty() {
-        lines.push(Line::default());
-        lines.push(Line::styled("跳转消息", theme::side_title()));
-        for (eid, text) in prompts {
-            let row_idx = lines.len();
-            jump_marks.push((row_idx, eid));
-            let is_cur = data.current_user_entry == Some(eid);
-            let is_hover = matches!(data.hover, HoverTarget::SidebarJump(id) if *id == eid);
-            let row_bg = if is_hover {
-                Style::new().bg(hover_bg)
-            } else {
-                Style::new()
-            };
-            let lead = if is_cur {
-                Span::styled("❱ ", theme::accent().patch(row_bg))
-            } else if is_hover {
-                Span::styled("› ", theme::accent().patch(row_bg))
-            } else {
-                Span::styled("  ", row_bg)
-            };
-            let style = if is_hover {
-                theme::text().add_modifier(Modifier::BOLD).patch(row_bg)
-            } else if is_cur {
-                theme::text()
-            } else {
-                theme::dim()
-            };
-            lines.push(pad_hover_line(
-                vec![
-                    lead,
-                    Span::styled(linebreak::clip(&text, w.saturating_sub(2)), style),
-                ],
-                w,
-                is_hover,
-                hover_bg,
-            ));
-        }
-    }
-
-    // 5.5 Workers 独立分区（由 `agy-tui worker spawn` 创建的并行 Worker，与普通会话清晰隔离）
-    let spin_idx = ((data.started_at.elapsed().as_millis() / 250) as usize) % BG_SPINNER.len();
-    let spinner = BG_SPINNER[spin_idx];
+    // 4. 高频行动区前置：Workers 与最近会话优先于被动统计，保证首屏可达
     super::sidebar_workers::append_workers_section(
         &mut lines,
         &mut session_marks,
         data.sidebar_workers,
         w,
         spinner,
+        data.tool_labels,
         data.hover,
         hover_bg,
     );
 
-    // 6. 最近会话（融合实时并行会话与历史冷会话，清晰区分 待输入 / 运行中 / 已激活 / 未激活）
     if !data.sidebar_sessions.is_empty() {
         lines.push(Line::default());
         let waiting_cnt = data
@@ -445,19 +284,41 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
             .iter()
             .filter(|s| s.status != SessionLiveStatus::Inactive)
             .count();
-        let mut header_spans = vec![Span::styled("最近会话", theme::side_title())];
+        let sessions_title = data.tool_labels.sidebar_sessions_title();
+        let mut header_spans = vec![Span::styled(sessions_title, theme::side_title())];
+        let mut header_used = sessions_title.width();
+        let max_hdr = usize::from(w);
         if waiting_cnt > 0 {
-            header_spans.push(Span::styled(" · ", theme::faint()));
-            header_spans.push(Span::styled(
-                format!("{waiting_cnt}待输入"),
-                theme::warn().add_modifier(Modifier::BOLD),
-            ));
+            let tag = match data.tool_labels {
+                ToolLabelStyle::Zh => format!("{waiting_cnt}待输入"),
+                ToolLabelStyle::Semantic => format!("{waiting_cnt} wait"),
+            };
+            if header_used + 3 + tag.width() <= max_hdr {
+                header_spans.push(Span::styled(" · ", theme::faint()));
+                header_spans.push(Span::styled(
+                    tag.clone(),
+                    theme::warn().add_modifier(Modifier::BOLD),
+                ));
+                header_used += 3 + tag.width();
+            }
         }
         if running_cnt > 0 {
-            header_spans.push(Span::styled(" · ", theme::faint()));
-            header_spans.push(Span::styled(format!("{running_cnt}运行"), theme::accent()));
+            let tag = match data.tool_labels {
+                ToolLabelStyle::Zh => format!("{running_cnt}运行"),
+                ToolLabelStyle::Semantic => format!("{running_cnt} run"),
+            };
+            if header_used + 3 + tag.width() <= max_hdr {
+                header_spans.push(Span::styled(" · ", theme::faint()));
+                header_spans.push(Span::styled(tag, theme::accent()));
+            }
         } else if waiting_cnt == 0 && active_cnt > 1 {
-            header_spans.push(Span::styled(format!(" ({active_cnt}并行)"), theme::dim()));
+            let tag = match data.tool_labels {
+                ToolLabelStyle::Zh => format!(" ({active_cnt}并行)"),
+                ToolLabelStyle::Semantic => format!(" ({active_cnt} live)"),
+            };
+            if header_used + tag.width() <= max_hdr {
+                header_spans.push(Span::styled(tag, theme::dim()));
+            }
         }
         lines.push(Line::from(header_spans));
 
@@ -485,7 +346,10 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
                 SessionLiveStatus::WaitingInput => (
                     "◈ ",
                     theme::warn().add_modifier(Modifier::BOLD).patch(row_bg),
-                    "待输入".to_string(),
+                    match data.tool_labels {
+                        ToolLabelStyle::Zh => "待输入".to_string(),
+                        ToolLabelStyle::Semantic => "Wait".to_string(),
+                    },
                     theme::warn().add_modifier(Modifier::BOLD).patch(row_bg),
                 ),
                 SessionLiveStatus::Running => (
@@ -500,18 +364,25 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
                     } else {
                         theme::accent().patch(row_bg)
                     },
-                    "运行中".to_string(),
+                    match data.tool_labels {
+                        ToolLabelStyle::Zh => "运行中".to_string(),
+                        ToolLabelStyle::Semantic => "Running".to_string(),
+                    },
                     theme::accent().patch(row_bg),
                 ),
                 SessionLiveStatus::ActiveIdle { unread_done: true } => (
-                    "● ",
+                    "◉ ",
                     theme::good().add_modifier(Modifier::BOLD).patch(row_bg),
-                    "已完成".to_string(),
+                    data.tool_labels.sidebar_status_tag("done", None),
                     theme::good().patch(row_bg),
                 ),
                 SessionLiveStatus::ActiveIdle { unread_done: false } => {
                     let t = format_compact_time(&s.updated_at);
-                    let tag = if t.is_empty() { "空闲".into() } else { t };
+                    let tag = if t.is_empty() {
+                        data.tool_labels.sidebar_status_tag("idle", None)
+                    } else {
+                        t
+                    };
                     (
                         "● ",
                         theme::good().patch(row_bg),
@@ -525,7 +396,11 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
                 }
                 SessionLiveStatus::Inactive => {
                     let t = format_compact_time(&s.updated_at);
-                    let tag = if t.is_empty() { "未激活".into() } else { t };
+                    let tag = if t.is_empty() {
+                        data.tool_labels.sidebar_status_tag("inactive", None)
+                    } else {
+                        t
+                    };
                     (
                         "○ ",
                         theme::faint().patch(row_bg),
@@ -581,49 +456,70 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
         }
     }
 
+    // 5. 紧凑用量遥测（合并为 2~3 行置于底部；用户消息跳转已迁至正文顶部右侧 `more` 弹窗）
+    super::sidebar_telemetry::append_usage_section(&mut lines, data);
+
     let max_h = usize::from(inner.height);
-    hits.subagent_rows.extend(subagent_marks.into_iter().filter(|(row, _)| *row < max_h)
-        .map(|(row, entry)| (inner.y + row as u16, entry)));
-    if let Some((start, end)) = todo_rows
-        && start < max_h
-    {
-        let shown_end = end.min(max_h);
-        hits.todo_area = Rect::new(
-            inner.x,
-            inner.y + start as u16,
-            inner.width,
-            (shown_end - start) as u16,
-        );
-        hits.todo_entry_id = data.transcript.latest_plan_entry_id;
+    let total_lines = lines.len();
+    let overflow = total_lines > max_h && max_h >= 2;
+    let body_h = if overflow { max_h - 1 } else { max_h };
+    let max_scroll = total_lines.saturating_sub(body_h);
+    let scroll = data.sidebar_scroll.min(max_scroll);
+    hits.max_scroll = max_scroll;
+
+    let visible_end = scroll + body_h;
+    hits.subagent_rows.extend(
+        subagent_marks
+            .into_iter()
+            .filter(|(row, _)| *row >= scroll && *row < visible_end)
+            .map(|(row, entry)| (inner.y + (row - scroll) as u16, entry)),
+    );
+    if let Some((start, end)) = todo_rows {
+        let vis_start = start.max(scroll);
+        let vis_end = end.min(visible_end);
+        if vis_start < vis_end {
+            hits.todo_area = Rect::new(
+                inner.x,
+                inner.y + (vis_start - scroll) as u16,
+                inner.width,
+                (vis_end - vis_start) as u16,
+            );
+            hits.todo_entry_id = data.transcript.latest_plan_entry_id;
+        }
     }
-    if let Some((start, end)) = context_rows
-        && start < max_h {
-            let shown_end = end.min(max_h);
+    if let Some((start, end)) = context_rows {
+        let vis_start = start.max(scroll);
+        let vis_end = end.min(visible_end);
+        if vis_start < vis_end {
             hits.context_area = Rect::new(
                 inner.x,
-                inner.y + start as u16,
+                inner.y + (vis_start - scroll) as u16,
                 inner.width,
-                (shown_end - start) as u16,
+                (vis_end - vis_start) as u16,
             );
         }
-    for (row_idx, eid) in bg_marks {
-        if row_idx < max_h {
-            hits.bg_rows.push((inner.y + row_idx as u16, eid));
-        }
     }
-    for (row_idx, eid) in jump_marks {
-        if row_idx < max_h {
-            hits.jump_rows.push((inner.y + row_idx as u16, eid));
+    for (row_idx, eid) in bg_marks {
+        if row_idx >= scroll && row_idx < visible_end {
+            hits.bg_rows.push((inner.y + (row_idx - scroll) as u16, eid));
         }
     }
     for (row_idx, sid) in session_marks {
-        if row_idx < max_h {
-            hits.session_rows.push((inner.y + row_idx as u16, sid));
+        if row_idx >= scroll && row_idx < visible_end {
+            hits.session_rows
+                .push((inner.y + (row_idx - scroll) as u16, sid));
         }
     }
 
-    lines.truncate(max_h);
-    frame.render_widget(Paragraph::new(lines), inner);
+    let mut shown: Vec<Line<'static>> = lines.into_iter().skip(scroll).take(body_h).collect();
+    if overflow {
+        let below = max_scroll.saturating_sub(scroll);
+        let hint = data.tool_labels.sidebar_scroll_hint(scroll, below);
+        if !hint.is_empty() {
+            shown.push(Line::styled(linebreak::clip(&hint, w), theme::faint()));
+        }
+    }
+    frame.render_widget(Paragraph::new(shown), inner);
     hits
 }
 
@@ -637,7 +533,7 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
 ///
 /// 返回:
 /// - 构造完毕的 `Line`
-fn pad_hover_line(
+pub(super) fn pad_hover_line(
     mut spans: Vec<Span<'static>>,
     width: u16,
     hovered: bool,
@@ -651,36 +547,4 @@ fn pad_hover_line(
         }
     }
     Line::from(spans)
-}
-
-fn wrap_path(path: &str, room: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut rest: Vec<&str> = path.graphemes(true).collect();
-    while !rest.is_empty() {
-        let mut used = 0;
-        let mut fit = 0;
-        for g in &rest {
-            let w = g.width();
-            if used + w > room {
-                break;
-            }
-            used += w;
-            fit += 1;
-        }
-        if fit == rest.len() {
-            lines.push(rest.concat());
-            break;
-        }
-        let cut = rest[..fit]
-            .iter()
-            .rposition(|g| *g == "/" || *g == "\\")
-            .filter(|at| *at > 0)
-            .map_or(fit.max(1), |at| at + 1);
-        lines.push(rest[..cut].concat());
-        rest.drain(..cut);
-    }
-    if lines.is_empty() {
-        lines.push(String::new());
-    }
-    lines
 }

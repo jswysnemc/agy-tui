@@ -401,7 +401,7 @@ impl App {
             background: BackgroundTracker::default(),
             subagents: self.subagents.fresh_with_same_root(),
             todo_call_ids: HashSet::new(),
-            todo_bar_expanded: true,
+            todo_bar_expanded: !self.todos_compact,
             busy: false,
             queued_messages,
             in_flight_prompts: Vec::new(),

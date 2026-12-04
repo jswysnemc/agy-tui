@@ -67,7 +67,13 @@ fn hard(cells: &[&str], start: usize, at: usize) -> usize {
 }
 
 fn blank(g: &str) -> bool {
-    g.trim().is_empty()
+    // 仅将单个可断空白字符视为行尾空白；多空格组合用于行内公式/图形原子占位，绝不误判为空白；
+    // NBSP (\u{00A0}) 属于不换行空格，同样不作为断行空白。
+    let mut chars = g.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    chars.next().is_none() && first.is_whitespace() && first != '\u{00A0}'
 }
 
 fn marked(set: &str, g: &str) -> bool {
@@ -122,5 +128,27 @@ mod tests {
         let got = fold("会先睡十五秒再读文件。）", 20);
         assert!(got.iter().all(|l| !l.starts_with('。')));
         assert_eq!(fold("看这里（注释）", 8), ["看这里", "（注释）"]);
+    }
+
+    #[test]
+    fn multi_space_placeholder_and_nbsp_wrap_instead_of_overflowing() {
+        // 1. 模拟行内公式占位的整段多空格 grapheme，超宽时必须换行而不得当成可忽略行尾空白溢出
+        let placeholder = " ".repeat(12);
+        let cells = vec!["a", "b", " ", placeholder.as_str(), " ", "c"];
+        let got: Vec<String> = lines(&cells, 12)
+            .into_iter()
+            .map(|r| cells[r].concat())
+            .collect();
+        assert_eq!(got.len(), 3, "multi-space placeholder should wrap onto its own row: {got:?}");
+        assert_eq!(got[0].trim_end(), "ab");
+        assert!(
+            got[1].starts_with(&placeholder),
+            "multi-space placeholder must land on row 1 instead of overflowing row 0: {got:?}"
+        );
+        assert_eq!(got[2], "c");
+
+        // 2. 非断行空格 NBSP 不应被当作可吞掉的普通空格
+        let nbsp_lines = fold("A\u{00A0}B", 10);
+        assert_eq!(nbsp_lines, ["A\u{00A0}B"]);
     }
 }

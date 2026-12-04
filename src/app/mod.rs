@@ -68,6 +68,12 @@ pub struct UserPrefs {
     pub queued_mode: QueuedMode,
     #[serde(default)]
     pub tool_labels: ToolLabelStyle,
+    /// 是否将思考块默认收起为单行（默认 `false`，即展示末尾 3 行预览）
+    #[serde(default)]
+    pub thought_compact: bool,
+    /// 是否将待办清单（Todos）默认收起为单行（默认 `true`）
+    #[serde(default = "default_true")]
+    pub todos_compact: bool,
     #[serde(default)]
     pub wechat_enabled: bool,
 }
@@ -88,6 +94,8 @@ impl Default for UserPrefs {
             show_sidebar: true,
             queued_mode: QueuedMode::default(),
             tool_labels: ToolLabelStyle::default(),
+            thought_compact: false,
+            todos_compact: true,
             wechat_enabled: false,
         }
     }
@@ -144,10 +152,12 @@ const LOCAL_COMMANDS: &[(&str, &str)] = &[
     ("image", "粘贴剪贴板图片或附加本地图片路径 (/image [路径])"),
     ("theme", "切换配色主题（支持 /theme reload | export [名] | dir）"),
     ("tools", "切换工具描述风格 (zh 中文 / en 语义英文如 Ran·Read·Edited)"),
+    ("thought", "配置思考展示形态 (compact 单行收起 / preview 3行预览 / expanded 展开)"),
+    ("todos", "切换待办 Todos 默认单行收起或展开 (compact / expand / toggle)"),
     ("wechat", "配置微信接入（扫码登录 / 开关守护 / 查看状态）"),
     ("bg", "切换铺底色 / 透明继承终端背景"),
     ("sidebar", "显示 / 隐藏右侧边栏 (Ctrl+B)"),
-    ("todo", "展开 / 收起任务清单 (Ctrl+T)"),
+    ("todo", "展开 / 收起待办清单 (Ctrl+T，同 /todos)"),
     ("copy", "复制回答原文（/copy [n|all]）；或鼠标直接拖拽划词自动复制"),
     ("mouse", "开关鼠标捕获（关闭后可直接终端划词）"),
     ("help", "查看快捷键与命令帮助"),
@@ -187,6 +197,10 @@ pub struct App {
     pub subagents: crate::subagent::Tracker,
     pub todo_call_ids: HashSet<String>,
     pub todo_bar_expanded: bool,
+    /// 思考块默认是否收起为单行（持久化偏好）
+    pub thought_compact: bool,
+    /// 待办 Todos 默认是否收起为单行（持久化偏好，默认 `true`）
+    pub todos_compact: bool,
     pub busy: bool,
     pub queued_mode: QueuedMode,
     pub queued_messages: VecDeque<QueuedMessage>,
@@ -196,6 +210,7 @@ pub struct App {
     pub async_turn_saw_usage: bool,
     pub connecting: bool,
     pub scroll: usize,
+    pub sidebar_scroll: usize,
     pub auto_follow: bool,
     pub show_sidebar: bool,
     pub tool_labels: ToolLabelStyle,
@@ -265,7 +280,9 @@ impl App {
             background: BackgroundTracker::default(),
             subagents: Default::default(),
             todo_call_ids: HashSet::new(),
-            todo_bar_expanded: true,
+            todo_bar_expanded: false,
+            thought_compact: false,
+            todos_compact: true,
             busy: false,
             queued_mode: QueuedMode::default(),
             queued_messages: VecDeque::new(),
@@ -275,6 +292,7 @@ impl App {
             async_turn_saw_usage: false,
             connecting: !demo,
             scroll: 0,
+            sidebar_scroll: 0,
             auto_follow: true,
             show_sidebar,
             tool_labels: ToolLabelStyle::default(),
@@ -577,9 +595,11 @@ impl App {
             busy: self.is_generating(),
             connecting: self.connecting,
             scroll: self.scroll,
+            sidebar_scroll: self.sidebar_scroll,
             auto_follow: self.auto_follow,
             show_sidebar: self.show_sidebar,
             todo_bar_expanded: self.todo_bar_expanded,
+            dragging_scrollbar: self.dragging_scrollbar,
             tool_labels: self.tool_labels,
             tick: self.tick,
             started_at: self.started_at,
@@ -615,6 +635,7 @@ impl App {
                 .saturating_sub(hits.visible_body_rows);
             self.scroll = self.scroll.min(max_s);
         }
+        self.sidebar_scroll = self.sidebar_scroll.min(hits.sidebar.max_scroll);
         self.last_hits = hits;
     }
 
@@ -625,6 +646,8 @@ impl App {
             show_sidebar: self.show_sidebar,
             queued_mode: self.queued_mode,
             tool_labels: self.tool_labels,
+            thought_compact: self.thought_compact,
+            todos_compact: self.todos_compact,
             wechat_enabled: self.wechat.persisted_enabled,
         };
         prefs.save();

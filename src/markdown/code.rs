@@ -61,20 +61,64 @@ pub struct Language {
     pub diff: bool,
 }
 
-static LANGUAGES: OnceLock<Vec<Language>> = OnceLock::new();
+struct PrecompiledLang {
+    lang: Language,
+    keywords: HashSet<String>,
+    types: HashSet<String>,
+    constants: HashSet<String>,
+}
+
+static LANGUAGES: OnceLock<Vec<PrecompiledLang>> = OnceLock::new();
+
+fn all_languages() -> &'static [PrecompiledLang] {
+    LANGUAGES.get_or_init(|| {
+        serde_json::from_str::<CodeFile>(CODE_JSON)
+            .map(|f| {
+                f.languages
+                    .into_iter()
+                    .map(|l| {
+                        let keywords = l
+                            .keywords
+                            .iter()
+                            .map(|k| {
+                                if l.ignore_case {
+                                    k.to_lowercase()
+                                } else {
+                                    k.clone()
+                                }
+                            })
+                            .collect();
+                        let types = l.types.iter().cloned().collect();
+                        let constants = l.constants.iter().cloned().collect();
+                        PrecompiledLang {
+                            lang: l,
+                            keywords,
+                            types,
+                            constants,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
 
 pub fn find_language(name: &str) -> Option<&'static Language> {
     let key = name.trim().to_ascii_lowercase();
     if key.is_empty() {
         return None;
     }
-    let all = LANGUAGES.get_or_init(|| {
-        serde_json::from_str::<CodeFile>(CODE_JSON)
-            .map(|f| f.languages)
-            .unwrap_or_default()
-    });
-    all.iter()
-        .find(|l| l.names.iter().any(|n| n.eq_ignore_ascii_case(&key)))
+    all_languages()
+        .iter()
+        .find(|p| p.lang.names.iter().any(|n| n.eq_ignore_ascii_case(&key)))
+        .map(|p| &p.lang)
+}
+
+fn find_precompiled(language: &'static Language) -> Option<&'static PrecompiledLang> {
+    let ptr = std::ptr::from_ref(language);
+    all_languages()
+        .iter()
+        .find(|p| std::ptr::eq(&p.lang, ptr))
 }
 
 pub use super::shell_highlight::{detect_shell_language, highlight_shell_line};
@@ -88,34 +132,30 @@ enum State {
 
 pub struct Highlighter {
     language: Option<&'static Language>,
-    keywords: HashSet<String>,
-    types: HashSet<&'static str>,
-    constants: HashSet<&'static str>,
+    compiled: Option<&'static PrecompiledLang>,
     state: State,
 }
 
 impl Highlighter {
     pub fn new(language: Option<&'static Language>) -> Self {
-        let fold = |w: &str| {
-            if language.is_some_and(|l| l.ignore_case) {
-                w.to_lowercase()
-            } else {
-                w.to_string()
-            }
-        };
+        let compiled = language.and_then(find_precompiled);
         Self {
             language,
-            keywords: language.map_or_else(HashSet::new, |l| {
-                l.keywords.iter().map(|k| fold(k)).collect()
-            }),
-            types: language.map_or_else(HashSet::new, |l| {
-                l.types.iter().map(String::as_str).collect()
-            }),
-            constants: language.map_or_else(HashSet::new, |l| {
-                l.constants.iter().map(String::as_str).collect()
-            }),
+            compiled,
             state: State::Code,
         }
+    }
+
+    fn has_keyword(&self, word: &str) -> bool {
+        self.compiled.is_some_and(|c| c.keywords.contains(word))
+    }
+
+    fn has_type(&self, word: &str) -> bool {
+        self.compiled.is_some_and(|c| c.types.contains(word))
+    }
+
+    fn has_constant(&self, word: &str) -> bool {
+        self.compiled.is_some_and(|c| c.constants.contains(word))
     }
 
     pub fn line(&mut self, line: &str) -> Vec<Piece> {
@@ -134,9 +174,9 @@ impl Highlighter {
 
     fn is_keyword(&self, word: &str) -> bool {
         if self.language.is_some_and(|l| l.ignore_case) {
-            self.keywords.contains(&word.to_lowercase())
+            self.has_keyword(&word.to_lowercase())
         } else {
-            self.keywords.contains(word)
+            self.has_keyword(word)
         }
     }
 
@@ -354,11 +394,11 @@ impl Highlighter {
         if in_tag && matches!(line.prev_solid(i), Some('<' | '/')) {
             return (end, theme::code_keyword());
         }
-        let style = if self.constants.contains(word) {
+        let style = if self.has_constant(word) {
             theme::code_constant()
         } else if self.is_keyword(word) {
             theme::code_keyword()
-        } else if self.types.contains(word) {
+        } else if self.has_type(word) {
             theme::code_type()
         } else if shouting(word) {
             theme::code_constant()

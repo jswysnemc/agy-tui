@@ -1,9 +1,11 @@
 //! 有界图片解码（防解压炸弹与 EXIF 方向校正）、缩略图画布合成与单元格比例尺寸计算。
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
@@ -19,14 +21,15 @@ const MAX_IMAGE_SIDE: u32 = 16384;
 const MAX_IMAGE_PIXELS: u64 = 16 * 1024 * 1024;
 const MAX_DECODE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TILE_SIDE: usize = 512;
+const DIM_CACHE_MAX: usize = 256;
 
-/// 可预览图片来源：支持本地文件路径或内存 Base64 图像数据。
+/// 可预览图片来源：支持本地文件路径或内存 Base64 图像数据（`Arc<str>` 零拷贝共享）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageSource {
     LocalPath(PathBuf),
     Base64 {
         mime_type: String,
-        data: String,
+        data: Arc<str>,
         path: Option<PathBuf>,
     },
 }
@@ -179,7 +182,7 @@ fn read_source_bytes(source: &ImageSource) -> Result<Vec<u8>> {
     }
 }
 
-/// 仅读取图片头部像素尺寸（不分配整帧像素缓冲，供工具标题栏轻量显示分辨率）。
+/// 仅读取图片头部像素尺寸（带全局有界缓存，避免 30 FPS 帧循环重复解码多 MB Base64 或重读磁盘）。
 ///
 /// 参数:
 /// - `source`: 图片来源
@@ -187,6 +190,33 @@ fn read_source_bytes(source: &ImageSource) -> Result<Vec<u8>> {
 /// 返回:
 /// - 成功返回 `Some((width, height))`
 pub fn probe_dimensions(source: &ImageSource) -> Option<(u32, u32)> {
+    static DIM_CACHE: OnceLock<Mutex<(HashMap<u64, Option<(u32, u32)>>, VecDeque<u64>)>> =
+        OnceLock::new();
+    let cache = DIM_CACHE.get_or_init(|| Mutex::new((HashMap::new(), VecDeque::new())));
+    let key = source.cache_key();
+
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.0.get(&key)
+    {
+        return *hit;
+    }
+
+    let computed = probe_dimensions_uncached(source);
+    if let Ok(mut guard) = cache.lock() {
+        if !guard.0.contains_key(&key) {
+            if guard.1.len() >= DIM_CACHE_MAX
+                && let Some(old) = guard.1.pop_front()
+            {
+                guard.0.remove(&old);
+            }
+            guard.1.push_back(key);
+        }
+        guard.0.insert(key, computed);
+    }
+    computed
+}
+
+fn probe_dimensions_uncached(source: &ImageSource) -> Option<(u32, u32)> {
     if is_svg_source(source) {
         let bytes = read_source_bytes(source).ok()?;
         let text = std::str::from_utf8(&bytes).ok()?;

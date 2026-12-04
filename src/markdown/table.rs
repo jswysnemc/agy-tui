@@ -12,8 +12,6 @@ use crate::theme;
 
 pub type Cell = Vec<Piece>;
 
-const RULE_MAX: usize = 20;
-
 pub fn render(head: &[Cell], rows: &[Vec<Cell>], aligns: &[Alignment], width: u16) -> Vec<Folded> {
     let columns = head.len().max(rows.iter().map(Vec::len).max().unwrap_or(0));
     if columns == 0 {
@@ -45,9 +43,19 @@ pub fn render(head: &[Cell], rows: &[Vec<Cell>], aligns: &[Alignment], width: u1
 
     let mut out = vec![rule("┌", "┬", "┐")];
     out.extend(row_lines(head, &widths, aligns, true));
-    for row in rows {
+    if !rows.is_empty() {
         out.push(rule("├", "┼", "┤"));
-        out.extend(row_lines(row, &widths, aligns, false));
+    }
+    let mut prev_multiline = false;
+    for (idx, row) in rows.iter().enumerate() {
+        let rendered = row_lines(row, &widths, aligns, false);
+        let is_multiline = rendered.len() > 1;
+        // 仅在存在多行折行数据行时才插入行间横线，常规单行数据省略内横线降低约 40% 网格噪声
+        if idx > 0 && (prev_multiline || is_multiline) {
+            out.push(rule("├", "┼", "┤"));
+        }
+        out.extend(rendered);
+        prev_multiline = is_multiline;
     }
     out.push(rule("└", "┴", "┘"));
     out
@@ -74,11 +82,12 @@ fn bounded(mut widths: Vec<usize>, room: usize) -> Vec<usize> {
 }
 
 fn stacked(head: &[Cell], rows: &[Vec<Cell>], width: u16) -> Vec<Folded> {
-    let rule = "─".repeat(usize::from(width).min(RULE_MAX));
     let mut out = Vec::new();
     for (r, row) in rows.iter().enumerate() {
         if r > 0 {
-            out.push(line(vec![Span::styled(rule.clone(), theme::faint())]));
+            // 与 Markdown 水平分隔线 <hr> 区分，使用轻量居中点线分隔卡片
+            let sep = "· · ·".to_string();
+            out.push(line(vec![Span::styled(sep, theme::faint())]));
         }
         for (c, cell) in row.iter().enumerate() {
             let title: String = head
@@ -96,7 +105,14 @@ fn stacked(head: &[Cell], rows: &[Vec<Cell>], width: u16) -> Vec<Folded> {
                 pieces.push(Piece::new(format!("{title}{colon}"), theme::md_table_head()));
             }
             pieces.extend(cell.iter().cloned());
-            out.extend(fold(&pieces, width.max(1)));
+            let folded = fold(&pieces, width.saturating_sub(2).max(1));
+            for (fi, mut fl) in folded.into_iter().enumerate() {
+                if fi > 0 {
+                    // 续行挂起缩进 2 列，使「键：值」卡片边界更易扫读
+                    fl.spans.insert(0, Span::raw("  "));
+                }
+                out.push(fl);
+            }
         }
     }
     out

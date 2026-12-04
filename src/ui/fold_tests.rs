@@ -192,7 +192,7 @@ fn picker_footer_hint_buttons_align_hover_without_bg_and_trigger_actions() {
 
     // 1. 点击底栏用量格打开「上下文与会话状态」弹窗
     term.draw(|f| app.render(f)).unwrap();
-    let usage = app.last_hits.usage_cell;
+    let usage = app.last_hits.footer.usage_cell;
     click(&mut app, usage.x + 1, usage.y);
     assert!(app.picker.as_ref().is_some_and(|p| p.kind == PickerKind::Status));
     term.draw(|f| app.render(f)).unwrap();
@@ -396,7 +396,6 @@ fn sticky_top_user_prompt_appears_when_scrolled_past_and_jumps_on_click() {
         "unexpected sticky prompt row: {sticky_row:?}"
     );
 
-    let before_bg = term.backend().buffer()[(sticky_area.x + 2, sticky_area.y)].bg;
     assert!(send_mouse(
         &mut app,
         MouseEventKind::Moved,
@@ -407,7 +406,7 @@ fn sticky_top_user_prompt_appears_when_scrolled_past_and_jumps_on_click() {
     term.draw(|f| app.render(f)).unwrap();
     assert_eq!(
         term.backend().buffer()[(sticky_area.x + 2, sticky_area.y)].bg,
-        before_bg
+        theme::palette().row_focus_bg
     );
 
     // 3. 点击黏性条：跳回完整用户消息顶部，重绘后完整多行消息可见且黏性条自动隐去

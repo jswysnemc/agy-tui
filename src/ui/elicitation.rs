@@ -65,6 +65,7 @@ pub fn draw_elicitation_drawer(
     area: Rect,
     state: &ElicitationState,
     hover: &HoverTarget,
+    show_cursor: bool,
 ) -> ElicitationHits {
     let mut hits = ElicitationHits {
         area,
@@ -75,9 +76,9 @@ pub fn draw_elicitation_drawer(
 
     let field_count = state.req.fields.len();
     let title = if field_count > 1 {
-        format!(" ◈ 代理提问 ({}/{}) ", state.active_field + 1, field_count)
+        format!(" ◇ 代理提问 ({}/{}) ", state.active_field + 1, field_count)
     } else {
-        " ◈ 代理提问 ".to_string()
+        " ◇ 代理提问 ".to_string()
     };
 
     let bottom_y = area.bottom().saturating_sub(1);
@@ -159,12 +160,14 @@ pub fn draw_elicitation_drawer(
     let field = &state.req.fields[active];
     let ans = &state.answers[active];
     let max_w = usize::from(inner.width);
+    let mut tab_line: Option<Line<'static>> = None;
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut cursor_pos: Option<(u16, u16)> = None;
+    let mut focus_line: usize = 0;
     let mut raw_tabs: Vec<(u16, u16, usize)> = Vec::new();
     let mut raw_options: Vec<(usize, usize, bool)> = Vec::new();
 
-    // 1. 多题导航页签（记录每个页签横向坐标，供鼠标单击切题）
+    // 1. 多题导航页签固定在首行（不随选项滚动出视野，保证随时可点击切换）
     if field_count > 1 {
         let mut tab_spans: Vec<Span<'static>> = Vec::new();
         let mut tab_x = inner.x;
@@ -178,8 +181,15 @@ pub fn draw_elicitation_drawer(
                 raw_tabs.push((tab_x, w, i));
             }
             tab_x = tab_x.saturating_add(label_w).saturating_add(1);
+            // 激活页签使用次级强调态，避免与下方当前聚焦选项形成双 picked_bar 主焦点竞争
             let style = if i == active {
-                theme::picked_bar()
+                if p.surface == ratatui::style::Color::Reset {
+                    theme::accent_bold().add_modifier(ratatui::style::Modifier::UNDERLINED)
+                } else {
+                    theme::accent_bold()
+                        .bg(p.surface)
+                        .add_modifier(ratatui::style::Modifier::UNDERLINED)
+                }
             } else if done {
                 theme::good()
             } else {
@@ -188,8 +198,14 @@ pub fn draw_elicitation_drawer(
             tab_spans.push(Span::styled(label, style));
             tab_spans.push(Span::raw(" "));
         }
-        lines.push(Line::from(tab_spans));
+        tab_line = Some(Line::from(tab_spans));
     }
+
+    let body_top_y = if tab_line.is_some() {
+        inner.y.saturating_add(1)
+    } else {
+        inner.y
+    };
 
     // 2. 问题标题与补充描述
     let req_mark = if field.required { "* " } else { "" };
@@ -207,41 +223,56 @@ pub fn draw_elicitation_drawer(
         ));
     }
 
-    // 3. 选项 / 文本输入区
+    // 3. 选项 / 文本输入区（精确记录当前激活光标所在行 focus_line）
     match &field.kind {
         ElicitationFieldKind::SingleSelect(opts) => {
             for (idx, opt) in opts.iter().enumerate() {
-                raw_options.push((lines.len(), idx, false));
+                let row_idx = lines.len();
+                raw_options.push((row_idx, idx, false));
                 let is_cur = !ans.editing_text && ans.cursor_opt == idx;
+                if is_cur {
+                    focus_line = row_idx;
+                }
                 let is_picked = ans.selected_idx == Some(idx);
                 let mark = if is_picked { "●" } else { "○" };
                 let num = idx + 1;
-                let desc = if opt.description.is_empty() {
-                    String::new()
-                } else {
-                    format!(" — {}", opt.description)
-                };
-                let label = format!(" {mark} [{num}] {}{desc}", opt.label);
-                let clipped = linebreak::clip(&label, inner.width);
+                let head = format!(" {mark} [{num}] {}", opt.label);
                 if is_cur {
+                    let full = if opt.description.is_empty() {
+                        head
+                    } else {
+                        format!("{head} — {}", opt.description)
+                    };
+                    let clipped = linebreak::clip(&full, inner.width);
                     let pad = max_w.saturating_sub(clipped.width());
                     lines.push(Line::styled(
                         format!("{clipped}{}", " ".repeat(pad)),
                         theme::picked_bar(),
                     ));
                 } else {
-                    let st = if is_picked {
-                        theme::good()
+                    let st = if is_picked { theme::good() } else { theme::text() };
+                    let head_clipped = linebreak::clip(&head, inner.width);
+                    let rem = usize::from(inner.width).saturating_sub(head_clipped.width());
+                    if !opt.description.is_empty() && rem >= 6 {
+                        let desc_clipped =
+                            linebreak::clip(&format!(" — {}", opt.description), rem as u16);
+                        lines.push(Line::from(vec![
+                            Span::styled(head_clipped, st),
+                            Span::styled(desc_clipped, theme::dim()),
+                        ]));
                     } else {
-                        theme::text()
-                    };
-                    lines.push(Line::styled(clipped, st));
+                        lines.push(Line::styled(head_clipped, st));
+                    }
                 }
             }
             if field.other_key.is_some() {
-                raw_options.push((lines.len(), opts.len(), true));
+                let row_idx = lines.len();
+                raw_options.push((row_idx, opts.len(), true));
                 let is_cur = ans.editing_text || ans.cursor_opt == opts.len();
-                let row_y = inner.y + lines.len() as u16;
+                if is_cur {
+                    focus_line = row_idx;
+                }
+                let row_y = body_top_y + row_idx as u16;
                 cursor_pos = push_write_in_line(
                     &mut lines,
                     &ans.text,
@@ -255,19 +286,23 @@ pub fn draw_elicitation_drawer(
         }
         ElicitationFieldKind::MultiSelect { options, .. } => {
             for (idx, opt) in options.iter().enumerate() {
-                raw_options.push((lines.len(), idx, false));
+                let row_idx = lines.len();
+                raw_options.push((row_idx, idx, false));
                 let is_cur = !ans.editing_text && ans.cursor_opt == idx;
+                if is_cur {
+                    focus_line = row_idx;
+                }
                 let is_on = ans.checked.get(idx).copied().unwrap_or(false);
                 let mark = if is_on { "[x]" } else { "[ ]" };
                 let num = idx + 1;
-                let desc = if opt.description.is_empty() {
-                    String::new()
-                } else {
-                    format!(" — {}", opt.description)
-                };
-                let label = format!(" {mark} {num}. {}{desc}", opt.label);
-                let clipped = linebreak::clip(&label, inner.width);
+                let head = format!(" {mark} [{num}] {}", opt.label);
                 if is_cur {
+                    let full = if opt.description.is_empty() {
+                        head
+                    } else {
+                        format!("{head} — {}", opt.description)
+                    };
+                    let clipped = linebreak::clip(&full, inner.width);
                     let pad = max_w.saturating_sub(clipped.width());
                     lines.push(Line::styled(
                         format!("{clipped}{}", " ".repeat(pad)),
@@ -275,13 +310,28 @@ pub fn draw_elicitation_drawer(
                     ));
                 } else {
                     let st = if is_on { theme::good() } else { theme::text() };
-                    lines.push(Line::styled(clipped, st));
+                    let head_clipped = linebreak::clip(&head, inner.width);
+                    let rem = usize::from(inner.width).saturating_sub(head_clipped.width());
+                    if !opt.description.is_empty() && rem >= 6 {
+                        let desc_clipped =
+                            linebreak::clip(&format!(" — {}", opt.description), rem as u16);
+                        lines.push(Line::from(vec![
+                            Span::styled(head_clipped, st),
+                            Span::styled(desc_clipped, theme::dim()),
+                        ]));
+                    } else {
+                        lines.push(Line::styled(head_clipped, st));
+                    }
                 }
             }
             if field.other_key.is_some() {
-                raw_options.push((lines.len(), options.len(), true));
+                let row_idx = lines.len();
+                raw_options.push((row_idx, options.len(), true));
                 let is_cur = ans.editing_text || ans.cursor_opt == options.len();
-                let row_y = inner.y + lines.len() as u16;
+                if is_cur {
+                    focus_line = row_idx;
+                }
+                let row_y = body_top_y + row_idx as u16;
                 cursor_pos = push_write_in_line(
                     &mut lines,
                     &ans.text,
@@ -295,11 +345,15 @@ pub fn draw_elicitation_drawer(
         }
         ElicitationFieldKind::Boolean { .. } => {
             for (idx, text) in [" [1] 是 (Yes)", " [2] 否 (No)"].iter().enumerate() {
-                raw_options.push((lines.len(), idx, false));
+                let row_idx = lines.len();
+                raw_options.push((row_idx, idx, false));
                 let is_cur = ans.cursor_opt == idx;
+                if is_cur {
+                    focus_line = row_idx;
+                }
                 let is_picked = (idx == 0) == ans.bool_val;
                 let mark = if is_picked { "●" } else { "○" };
-                let label = format!(" {mark}{text}");
+                let label = linebreak::clip(&format!(" {mark}{text}"), inner.width);
                 if is_cur {
                     let pad = max_w.saturating_sub(label.width());
                     lines.push(Line::styled(
@@ -316,37 +370,47 @@ pub fn draw_elicitation_drawer(
         }
         ElicitationFieldKind::Text { .. } | ElicitationFieldKind::Number { .. } => {
             lines.push(Line::default());
-            let row_y = inner.y + lines.len() as u16;
+            let row_idx = lines.len();
+            focus_line = row_idx;
+            let row_y = body_top_y + row_idx as u16;
             cursor_pos = push_text_input_line(&mut lines, &ans.text, inner.x, row_y, inner.width);
         }
     }
 
-    // 4. 若当前行超出可见高度，围绕激活行滚动窗口，并换算可见热区屏幕坐标
-    let visible_h = usize::from(inner.height);
-    let scroll_off = if lines.len() > visible_h {
-        let focus_line = lines.len().saturating_sub(1);
-        focus_line.saturating_sub(visible_h.saturating_sub(1))
+    // 4. 固定顶部页签行，并围绕激活选项 focus_line 滚动下方可视窗口
+    let body_h = usize::from(inner.height.saturating_sub(u16::from(tab_line.is_some())));
+    let scroll_off = if body_h > 0 && lines.len() > body_h {
+        let max_off = lines.len().saturating_sub(body_h);
+        let centered = focus_line.saturating_sub(body_h / 2);
+        centered.min(max_off)
     } else {
         0
     };
-    if scroll_off == 0 && !raw_tabs.is_empty() {
+    if tab_line.is_some() && inner.height > 0 {
         for (tx, tw, idx) in raw_tabs {
             hits.tabs.push((Rect::new(tx, inner.y, tw, 1), idx));
         }
     }
     for (line_idx, opt_idx, is_other) in raw_options {
-        if line_idx >= scroll_off && line_idx < scroll_off + visible_h {
-            let sy = inner.y + (line_idx - scroll_off) as u16;
+        if line_idx >= scroll_off && line_idx < scroll_off + body_h {
+            let sy = body_top_y + (line_idx - scroll_off) as u16;
             hits.options
                 .push((Rect::new(inner.x, sy, inner.width, 1), opt_idx, is_other));
         }
     }
-    let rendered: Vec<Line<'static>> = lines.into_iter().skip(scroll_off).take(visible_h).collect();
+    let mut rendered: Vec<Line<'static>> = Vec::with_capacity(usize::from(inner.height));
+    if let Some(tline) = tab_line {
+        rendered.push(tline);
+    }
+    rendered.extend(lines.into_iter().skip(scroll_off).take(body_h));
     frame.render_widget(Paragraph::new(rendered), inner);
 
-    if let Some((cx, cy)) = cursor_pos {
-        let adj_y = cy.saturating_sub(scroll_off as u16);
-        if adj_y >= inner.y && adj_y < inner.bottom() {
+    if show_cursor
+        && let Some((cx, cy)) = cursor_pos
+        && cy >= body_top_y.saturating_add(scroll_off as u16)
+    {
+        let adj_y = cy - scroll_off as u16;
+        if adj_y >= body_top_y && adj_y < inner.bottom() {
             frame.set_cursor_position((cx.min(inner.right().saturating_sub(1)), adj_y));
         }
     }

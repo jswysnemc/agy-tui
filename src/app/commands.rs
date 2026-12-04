@@ -155,6 +155,14 @@ impl App {
                 self.handle_tool_labels_command(arg);
                 true
             }
+            "thought" | "thinking" => {
+                self.handle_thought_command(arg);
+                true
+            }
+            "todos" | "tasks" => {
+                self.handle_todos_command(arg);
+                true
+            }
             "wechat" | "wx" => {
                 self.handle_wechat_command(arg);
                 true
@@ -186,7 +194,11 @@ impl App {
                 true
             }
             "todo" => {
-                self.toggle_todo_bar();
+                if arg.is_empty() {
+                    self.toggle_todo_bar();
+                } else {
+                    self.handle_todos_command(arg);
+                }
                 true
             }
             "copy" => {
@@ -326,6 +338,117 @@ impl App {
         self.toast(format!("工具描述风格已切换为：{}", style.label()), false);
     }
 
+    /// 应用持久化的思考与待办展示紧凑度偏好（启动加载及切换会话后同步调用）。
+    ///
+    /// 参数:
+    /// - `thought_compact`: 是否将思考块默认收起为单行
+    /// - `todos_compact`: 是否将待办 Todos 默认收起为单行
+    pub fn apply_display_prefs(&mut self, thought_compact: bool, todos_compact: bool) {
+        self.thought_compact = thought_compact;
+        self.todos_compact = todos_compact;
+        self.todo_bar_expanded = !todos_compact;
+        let thought_mode = if thought_compact {
+            crate::transcript::ThoughtDisplay::Collapsed
+        } else {
+            crate::transcript::ThoughtDisplay::Preview
+        };
+        self.transcript.default_thought_display = thought_mode;
+        self.transcript.default_plan_expanded = !todos_compact;
+    }
+
+    /// 处理 `/thought` 命令：切换思考块单行收起、3 行预览或展开全部，并持久化偏好。
+    ///
+    /// 参数:
+    /// - `arg`: 可选子参数（空参数打开选择器，支持 `compact|on|single|1`、`preview|3|off`、`expanded|all`、`toggle`）
+    fn handle_thought_command(&mut self, arg: &str) {
+        let sub = arg.trim().to_ascii_lowercase();
+        if sub.is_empty() {
+            self.open_thought_picker();
+            return;
+        }
+        match sub.as_str() {
+            "compact" | "single" | "one" | "1" | "collapse" | "collapsed" | "on" => {
+                self.set_thought_compact(true);
+            }
+            "preview" | "3" | "default" | "off" => {
+                self.set_thought_compact(false);
+            }
+            "expanded" | "expand" | "full" | "all" => {
+                self.thought_compact = false;
+                self.transcript
+                    .apply_thought_display_all(crate::transcript::ThoughtDisplay::Expanded);
+                self.save_prefs();
+                self.toast("已将思考块切换为展开全部", false);
+            }
+            "toggle" => self.set_thought_compact(!self.thought_compact),
+            _ => self.toast("用法: /thought [compact|preview|expanded|toggle]", true),
+        }
+    }
+
+    /// 设置思考块是否默认收起为单行，并立即更新当前会话思考条目与持久化偏好。
+    ///
+    /// 参数:
+    /// - `compact`: `true` 为单行收起，`false` 为末尾 3 行预览
+    pub(super) fn set_thought_compact(&mut self, compact: bool) {
+        self.thought_compact = compact;
+        let mode = if compact {
+            crate::transcript::ThoughtDisplay::Collapsed
+        } else {
+            crate::transcript::ThoughtDisplay::Preview
+        };
+        self.transcript.apply_thought_display_all(mode);
+        self.save_prefs();
+        self.toast(
+            if compact {
+                "思考展示已切换为单行收起"
+            } else {
+                "思考展示已切换为末尾 3 行预览"
+            },
+            false,
+        );
+    }
+
+    /// 处理 `/todos`（含 `/tasks` 兼容别名）命令：配置待办清单默认单行收起或展开。
+    ///
+    /// 参数:
+    /// - `arg`: 可选子参数（空参数打开选择器，支持 `compact|single|1|hide`、`expand|expanded|show`、`toggle`）
+    fn handle_todos_command(&mut self, arg: &str) {
+        let sub = arg.trim().to_ascii_lowercase();
+        if sub.is_empty() {
+            self.open_todos_picker();
+            return;
+        }
+        match sub.as_str() {
+            "compact" | "single" | "one" | "1" | "collapse" | "hide" => {
+                self.set_todos_compact(true);
+            }
+            "expand" | "expanded" | "full" | "show" => {
+                self.set_todos_compact(false);
+            }
+            "toggle" => self.set_todos_compact(!self.todos_compact),
+            _ => self.toast("用法: /todos [compact|expand|toggle]", true),
+        }
+    }
+
+    /// 设置待办 Todos 默认单行收起或展开，同步更新底部停靠条、侧边栏与时间线待办卡片并持久化。
+    ///
+    /// 参数:
+    /// - `compact`: `true` 为单行收起（默认），`false` 为展开清单
+    pub(super) fn set_todos_compact(&mut self, compact: bool) {
+        self.todos_compact = compact;
+        self.todo_bar_expanded = !compact;
+        self.transcript.apply_plan_expanded_all(!compact);
+        self.save_prefs();
+        self.toast(
+            if compact {
+                "待办 (Todos) 已切换为单行收起"
+            } else {
+                "待办 (Todos) 已切换为展开清单"
+            },
+            false,
+        );
+    }
+
     /// 【微信接入】【命令分发】处理 `/wechat [on|off|toggle|auto on|auto off|login|status|logout]` 命令。
     ///
     /// 参数:
@@ -442,18 +565,18 @@ impl App {
         self.sync_wechat_state();
     }
 
-    /// 切换底部任务清单停靠条的展开/收起状态（无任务清单时弹出轻量提示）。
+    /// 切换底部待办停靠条的展开/收起状态（无待办时弹出轻量提示）。
     pub(super) fn toggle_todo_bar(&mut self) {
         if self.transcript.latest_plan.is_empty() {
-            self.toast("当前会话暂无任务清单", false);
+            self.toast("当前会话暂无待办 (Todos)", false);
             return;
         }
         self.todo_bar_expanded = !self.todo_bar_expanded;
         let counts = crate::todo::count_items(&self.transcript.latest_plan);
         let msg = if self.todo_bar_expanded {
-            format!("已展开任务清单 ({}/{})", counts.finished(), counts.total)
+            format!("已展开待办 ({}/{})", counts.finished(), counts.total)
         } else {
-            "已收起底部任务清单为单行".to_string()
+            "已收起待办为单行".to_string()
         };
         self.toast(msg, false);
     }

@@ -36,8 +36,16 @@ pub fn draw(frame: &mut Frame, full: Rect, overlay: &WechatLoginOverlay) {
         6
     };
     let need_h = qr_h.saturating_add(extra_h).max(12);
-    let popup_w = need_w.min(full.width.saturating_sub(2)).max(24);
-    let popup_h = need_h.min(full.height.saturating_sub(2)).max(10);
+    let max_w = full.width.max(1);
+    let max_h = full.height.max(1);
+    let popup_w = need_w
+        .min(full.width.saturating_sub(2).max(1))
+        .max(24.min(max_w))
+        .min(max_w);
+    let popup_h = need_h
+        .min(full.height.saturating_sub(2).max(1))
+        .max(10.min(max_h))
+        .min(max_h);
     let x = full.x + full.width.saturating_sub(popup_w) / 2;
     let y = full.y + full.height.saturating_sub(popup_h) / 2;
     let popup = Rect::new(x, y, popup_w, popup_h);
@@ -61,7 +69,7 @@ pub fn draw(frame: &mut Frame, full: Rect, overlay: &WechatLoginOverlay) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(theme::accent())
+        .border_style(phase_style)
         .title_top(title)
         .title_bottom(Line::from(Span::styled(footer_hint, theme::faint())).alignment(Alignment::Right))
         .style(Style::new().bg(p.panel_bg).fg(p.text));
@@ -123,11 +131,13 @@ pub fn draw(frame: &mut Frame, full: Rect, overlay: &WechatLoginOverlay) {
         lines.push(Line::from(Span::styled(clipped_url, theme::faint())).alignment(Alignment::Center));
     }
 
-    // 3. 若微信触发安全验证码，展示单行验证码输入槽
+    // 3. 若微信触发安全验证码，展示单行验证码输入槽并定位硬件光标
+    let mut verify_cursor: Option<(u16, u16)> = None;
     if overlay.phase == WechatLoginPhase::NeedVerifyCode
         && lines.len() + 1 < usize::from(inner.height)
     {
         lines.push(Line::raw(""));
+        let input_row = lines.len() as u16;
         let input_text = if overlay.verify_input.is_empty() {
             "请直接输入手机收到的验证码…".to_string()
         } else {
@@ -138,16 +148,34 @@ pub fn draw(frame: &mut Frame, full: Rect, overlay: &WechatLoginOverlay) {
         } else {
             Style::new().fg(p.text).add_modifier(Modifier::BOLD)
         };
+        let prefix = "验证码: ";
+        let total_w = prefix.width() + input_text.width();
+        let line_x = inner.x + inner.width.saturating_sub(total_w as u16) / 2;
+        let cur_offset = if overlay.verify_input.is_empty() {
+            prefix.width()
+        } else {
+            prefix.width() + overlay.verify_input.width()
+        };
+        let cx = line_x
+            .saturating_add(cur_offset as u16)
+            .min(inner.right().saturating_sub(1));
+        verify_cursor = Some((cx, inner.y.saturating_add(input_row)));
         lines.push(
             Line::from(vec![
-                Span::styled("验证码: ", theme::accent_bold()),
+                Span::styled(prefix, theme::accent_bold()),
                 Span::styled(input_text, input_style),
             ])
             .alignment(Alignment::Center),
         );
     }
 
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(
+        Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }),
+        inner,
+    );
+    if let Some(pos) = verify_cursor {
+        frame.set_cursor_position(pos);
+    }
 }
 
 fn phase_badge(phase: WechatLoginPhase) -> &'static str {

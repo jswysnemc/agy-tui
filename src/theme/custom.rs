@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use ratatui::style::Color;
 use serde::{Deserialize, Serialize};
 
-use super::palette::{Palette, apply_transparent_mode, md3_overlay};
+use super::palette::{Palette, md3_overlay};
 use super::presets::ThemePreset;
 
 /// 已解析加载的用户自定义主题。
@@ -172,21 +172,31 @@ pub fn load_custom_themes_from_dir(dir: &Path) -> Vec<CustomTheme> {
 pub fn parse_custom_theme(raw: &str, path: &Path) -> Option<CustomTheme> {
     let spec: CustomThemeFile = serde_json::from_str(raw).ok()?;
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("custom");
-    // 1. 归一化主题 ID，若与内置主题 ID 撞名则自动附加 `custom-` 前缀避免覆盖内置预设
-    let mut id = sanitize_theme_id(spec.id.as_deref().unwrap_or(stem));
+    // 1. 归一化主题 ID；纯非 ASCII 名称附加确定性 4 位哈希后缀防冲突，撞名内置预设或别名时加 `custom-` 前缀
+    let raw_id_src = spec.id.as_deref().unwrap_or(stem);
+    let mut id = sanitize_theme_id(raw_id_src);
     if id.is_empty() {
-        id = "custom".to_string();
+        let mut h: u32 = 0x811c_9dc5;
+        for b in raw_id_src.as_bytes() {
+            h ^= u32::from(*b);
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        id = format!("custom-{:04x}", (h ^ (h >> 16)) & 0xffff);
     }
-    if ThemePreset::ALL.iter().any(|p| p.id() == id) {
+    if ThemePreset::parse(&id).is_some() {
         id = format!("custom-{id}");
     }
 
-    // 2. 选择基底预设并在指定 `seed` 时通过 MD3 HCT 自动派生整套 44 色
+    // 2. 选择基底预设（未显式指定 `base` 且 `dark: false` 时回退浅色基底）并在指定 `seed` 时经 MD3 HCT 派生
     let base_preset = spec
         .base
         .as_deref()
         .and_then(ThemePreset::parse)
-        .unwrap_or(ThemePreset::MiyuNight);
+        .unwrap_or(if spec.dark == Some(false) {
+            ThemePreset::MiyuDay
+        } else {
+            ThemePreset::MiyuNight
+        });
     let mut palette = base_preset.base_palette();
     if let Some(seed_raw) = spec.seed.as_deref()
         && let Some(seed) = parse_seed_rgb(seed_raw)
@@ -202,12 +212,10 @@ pub fn parse_custom_theme(raw: &str, path: &Path) -> Option<CustomTheme> {
         }
     }
 
+    // 4. 仅记录透明标记，透明覆写统一由激活态 `rebuild_active_palette` 执行，保留选择器色板可读性
     let transparent = spec
         .transparent
         .unwrap_or(base_preset == ThemePreset::Terminal || palette.background == Color::Reset);
-    if transparent {
-        apply_transparent_mode(&mut palette);
-    }
 
     let display_name = spec
         .name
@@ -374,4 +382,39 @@ fn palette_slots(p: &Palette) -> [(&'static str, Color); 44] {
         ("code_macro", p.code_macro),
         ("code_parameter", p.code_parameter),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_theme_handles_light_default_non_ascii_names_and_alias_collisions() {
+        // 1. 未指定 base 且 dark: false 时应默认回退浅色基底 MiyuDay
+        let light = parse_custom_theme(
+            r##"{"name":"Soft Light","dark":false,"seed":"#3b82f6"}"##,
+            Path::new("/tmp/soft-light.json"),
+        )
+        .expect("parse light custom theme");
+        assert_eq!(light.base_preset, ThemePreset::MiyuDay);
+
+        // 2. 纯中文文件名应生成互不冲突的 custom-<4hex> 标识
+        let c1 = parse_custom_theme(r##"{"name":"夜晚"}"##, Path::new("/tmp/夜晚.json")).unwrap();
+        let c2 = parse_custom_theme(r##"{"name":"清晨"}"##, Path::new("/tmp/清晨.json")).unwrap();
+        assert!(c1.id.starts_with("custom-"));
+        assert!(c2.id.starts_with("custom-"));
+        assert_ne!(c1.id, c2.id);
+
+        // 3. 与内置别名（如 dark / mocha）撞名时应自动加 custom- 前缀
+        let alias = parse_custom_theme(r##"{"id":"dark"}"##, Path::new("/tmp/dark.json")).unwrap();
+        assert_eq!(alias.id, "custom-dark");
+    }
+
+    #[test]
+    fn terminal_theme_toggle_bg_stays_transparent() {
+        crate::theme::init(ThemePreset::Terminal, false);
+        assert!(!crate::theme::paint_bg());
+        assert!(!crate::theme::toggle_bg());
+        assert!(!crate::theme::paint_bg());
+    }
 }

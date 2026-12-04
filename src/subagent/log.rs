@@ -14,8 +14,13 @@ pub(super) struct Cursor {
 }
 
 impl Cursor {
-    /// 【子代理】【读取日志】仅从 `root` 下的固定会话文件读取新字节，返回已完整写入的 JSON 行。
+    /// 【子代理】【读取日志】仅从 `root` 下的固定会话文件增量读取新字节（单拍上限 128 KiB），返回已完整写入的 JSON 行。
     pub fn read(&mut self, root: &Path, session: &str) -> Vec<Value> {
+        self.read_bounded(root, session, 128 * 1024)
+    }
+
+    /// 【子代理】【全量追平日志】在恢复历史会话时一次追平最多 `max_bytes` 字节日志，避免大日志耗时多拍才同步状态。
+    pub fn read_bounded(&mut self, root: &Path, session: &str, max_bytes: u64) -> Vec<Value> {
         let Some(path) = crate::paths::agy_transcript_path(root, session) else {
             return Vec::new();
         };
@@ -36,7 +41,7 @@ impl Cursor {
             return Vec::new();
         }
         let mut bytes = Vec::new();
-        if file.take(128 * 1024).read_to_end(&mut bytes).is_err() {
+        if file.take(max_bytes).read_to_end(&mut bytes).is_err() {
             return Vec::new();
         }
         self.offset += bytes.len() as u64;

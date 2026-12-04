@@ -30,6 +30,8 @@ const TOOL_IMAGE_MAX_ROWS: usize = 9;
 pub(super) struct ResolvedToolImage {
     pub source: ImageSource,
     pub display_path: Option<String>,
+    /// 对应 `EntryKind::Tool.images` 中的原始下标（仅当来源为 ACP 显式图片时有效）
+    pub explicit_index: Option<usize>,
 }
 
 /// 判断工具在当前状态下是否应在工具条下方默认展示紧凑小图（涵盖 `read_file` 读图、生图、截图等）。
@@ -53,6 +55,7 @@ fn push_unique_image(
     seen_keys: &mut Vec<u64>,
     source: ImageSource,
     display_path: Option<String>,
+    explicit_index: Option<usize>,
 ) {
     if let Some(p) = display_path.as_deref()
         && out.iter().any(|item| item.display_path.as_deref() == Some(p))
@@ -65,6 +68,7 @@ fn push_unique_image(
         out.push(ResolvedToolImage {
             source,
             display_path,
+            explicit_index,
         });
     }
 }
@@ -88,18 +92,24 @@ pub(super) fn resolve_tool_images(
     let mut out: Vec<ResolvedToolImage> = Vec::new();
     let mut seen_keys = Vec::<u64>::new();
 
-    // 1. 优先加入 ACP 显式解析出的图片块与路径
-    for img in explicit_images {
+    // 1. 优先加入 ACP 显式解析出的图片块与路径，并保留原始索引防止去重/跳过导致打开错图
+    for (orig_idx, img) in explicit_images.iter().enumerate() {
         if let Some(data) = &img.base64_data {
             let source = ImageSource::Base64 {
                 mime_type: img
                     .mime_type
                     .clone()
                     .unwrap_or_else(|| "image/png".to_string()),
-                data: data.clone(),
+                data: std::sync::Arc::from(data.as_str()),
                 path: img.path.as_deref().map(PathBuf::from),
             };
-            push_unique_image(&mut out, &mut seen_keys, source, img.path.clone());
+            push_unique_image(
+                &mut out,
+                &mut seen_keys,
+                source,
+                img.path.clone(),
+                Some(orig_idx),
+            );
         } else if let Some(path) = &img.path
             && term_image::is_supported_image_path(path)
             && std::path::Path::new(path).is_file()
@@ -109,6 +119,7 @@ pub(super) fn resolve_tool_images(
                 &mut seen_keys,
                 ImageSource::LocalPath(PathBuf::from(path)),
                 Some(path.clone()),
+                Some(orig_idx),
             );
         }
     }
@@ -131,12 +142,16 @@ pub(super) fn resolve_tool_images(
                 &mut seen_keys,
                 ImageSource::LocalPath(PathBuf::from(p)),
                 Some(p.to_string()),
+                None,
             );
         }
     }
 
-    // 3. 兼容 JSON / 文本输出中返回的图片保存路径（如 SAI `image_generation` 或 `[Image: source: ...]`）
-    if let Ok(val) = serde_json::from_str::<Value>(output.trim()) {
+    // 3. 兼容 JSON / 文本输出中返回的图片保存路径（先做首字符快速过滤，避免非 JSON 输出每帧触发解析）
+    let trimmed_out = output.trim();
+    if (trimmed_out.starts_with('{') || trimmed_out.starts_with('['))
+        && let Ok(val) = serde_json::from_str::<Value>(trimmed_out)
+    {
         if let Some(arr) = val["images"].as_array() {
             for item in arr {
                 if let Some(p) = item["local_path"]
@@ -149,6 +164,7 @@ pub(super) fn resolve_tool_images(
                         &mut seen_keys,
                         ImageSource::LocalPath(PathBuf::from(p)),
                         Some(p.to_string()),
+                        None,
                     );
                 }
             }
@@ -163,10 +179,11 @@ pub(super) fn resolve_tool_images(
                     &mut seen_keys,
                     ImageSource::LocalPath(PathBuf::from(p)),
                     Some(p.to_string()),
+                    None,
                 );
             }
         }
-    } else if let Some(rest) = output.trim().strip_prefix("[Image: source: ")
+    } else if let Some(rest) = trimmed_out.strip_prefix("[Image: source: ")
         && let Some((p, _)) = rest.rsplit_once(", image/")
         && std::path::Path::new(p.trim()).is_file()
     {
@@ -176,6 +193,7 @@ pub(super) fn resolve_tool_images(
             &mut seen_keys,
             ImageSource::LocalPath(PathBuf::from(&clean)),
             Some(clean),
+            None,
         );
     }
 
@@ -204,6 +222,7 @@ pub(super) fn resolve_tool_images(
                         &mut seen_keys,
                         ImageSource::LocalPath(PathBuf::from(&decoded)),
                         Some(decoded),
+                        None,
                     );
                 }
             }
@@ -213,17 +232,20 @@ pub(super) fn resolve_tool_images(
     out
 }
 
-/// 生成展示在工具标题行右侧的紧凑图片元信息徽标（如 `PNG 160×96` 或 `2 张图片`）。
-pub(super) fn header_image_badge(images: &[ResolvedToolImage]) -> Option<String> {
+/// 生成展示在工具标题行右侧的紧凑图片元信息徽标（如 `PNG 160×96` 或 `2 张图片` / `2 images`）。
+pub(super) fn header_image_badge(
+    images: &[ResolvedToolImage],
+    tool_labels: super::ToolLabelStyle,
+) -> Option<String> {
     let first = images.first()?;
     if images.len() > 1 {
-        return Some(format!("{} 张图片", images.len()));
+        return Some(tool_labels.image_count_label(images.len()));
     }
     let fmt = first.source.format_badge();
     if let Some((w, h)) = term_image::probe_dimensions(&first.source) {
         Some(format!("{fmt} {w}×{h}"))
     } else {
-        Some(format!("{fmt} 图片"))
+        Some(fmt.to_string())
     }
 }
 
@@ -268,6 +290,7 @@ pub(super) fn push_tool_image_rows(
     expanded: bool,
     show_collapse_bar: bool,
     width: u16,
+    tool_labels: super::ToolLabelStyle,
     out: &mut Vec<RenderRow>,
     inline_images: &mut Vec<BodyImageBlock>,
 ) {
@@ -315,7 +338,8 @@ pub(super) fn push_tool_image_rows(
                 let mut spans = Vec::with_capacity(hb_spans.len() + 1);
                 spans.push(Span::raw("  "));
                 spans.extend(hb_spans.iter().cloned());
-                let (links, buttons) = tool_image_click_target(&link_target, idx, col_offset, cols);
+                let click_idx = item.explicit_index.unwrap_or(idx);
+                let (links, buttons) = tool_image_click_target(&link_target, click_idx, col_offset, cols);
                 out.push(RenderRow {
                     entry_id,
                     spans,
@@ -342,16 +366,24 @@ pub(super) fn push_tool_image_rows(
                 placement_kind: crate::term_image::PlacementKind::ToolInline,
             });
 
-            // 3. 完整展开态附带图片分辨率与打开提示；紧凑小图态附带「▾ 收起小图」与打开入口
+            // 3. 完整展开态附带分辨率与真实可点击「打开原图」入口（不再误触收起）；紧凑小图态附带「▴ 收起小图」
             if expanded {
                 let fmt = item.source.format_badge();
-                let meta = format!("  {fmt} {}×{} · 点击图片打开原图", preview.orig_width, preview.orig_height);
+                let prefix = format!("  {fmt} {}×{} · ", preview.orig_width, preview.orig_height);
+                let open_lbl = tool_labels.open_image_label();
+                let cs = u16::try_from(prefix.width()).unwrap_or(u16::MAX);
+                let ow = u16::try_from(open_lbl.width()).unwrap_or(0);
+                let click_idx = item.explicit_index.unwrap_or(idx);
+                let (links, buttons) = tool_image_click_target(&link_target, click_idx, cs, ow);
                 out.push(RenderRow {
                     entry_id,
-                    spans: vec![Span::styled(linebreak::clip(&meta, width), theme::faint())],
-                    links: Vec::new(),
-                    buttons: Vec::new(),
-                    action: RowAction::Toggle,
+                    spans: vec![
+                        Span::styled(prefix, theme::faint()),
+                        Span::styled(open_lbl, theme::md_url()),
+                    ],
+                    links,
+                    buttons,
+                    action: RowAction::None,
                     copy_meta: RowCopyMeta {
                         content_left: 2,
                         decorative: true,
@@ -363,7 +395,7 @@ pub(super) fn push_tool_image_rows(
                 let mut buttons = Vec::new();
                 let mut links = Vec::new();
                 let mut col = 2usize;
-                let collapse_lbl = "▾ 收起小图";
+                let collapse_lbl = tool_labels.image_toggle_label(true, true);
                 let cw = collapse_lbl.width();
                 spans.push(Span::styled(collapse_lbl, theme::dim()));
                 buttons.push(InlineButton {
@@ -375,20 +407,21 @@ pub(super) fn push_tool_image_rows(
 
                 if images.len() > visible_count {
                     let rest = images.len() - visible_count;
-                    let more = format!(" · 还有 {rest} 张（点击标题展开）");
+                    let more = format!(" · +{rest}");
                     if col + more.width() <= usize::from(width) {
                         spans.push(Span::styled(more, theme::faint()));
                     }
                 } else {
                     let sep = " · ";
-                    let open_lbl = "打开原图";
+                    let open_lbl = tool_labels.open_image_label();
                     if col + sep.width() + open_lbl.width() <= usize::from(width) {
                         spans.push(Span::styled(sep, theme::faint()));
                         col += sep.width();
                         let ow = u16::try_from(open_lbl.width()).unwrap_or(0);
                         let cs = u16::try_from(col).unwrap_or(u16::MAX);
                         spans.push(Span::styled(open_lbl, theme::md_url()));
-                        let (l, b) = tool_image_click_target(&link_target, idx, cs, ow);
+                        let click_idx = item.explicit_index.unwrap_or(idx);
+                        let (l, b) = tool_image_click_target(&link_target, click_idx, cs, ow);
                         links.extend(l);
                         buttons.extend(b);
                     }
@@ -419,7 +452,7 @@ pub(super) fn push_tool_image_rows(
     }
 
     if expanded && show_collapse_bar {
-        out.push(fold::collapse_bar(entry_id));
+        out.push(fold::collapse_bar(entry_id, width, tool_labels));
     }
 }
 
@@ -497,7 +530,7 @@ mod tests {
         let initial = read_screen(&term);
         assert!(initial.contains("PNG 160×96"), "header should show single image badge:\n{initial}");
         assert!(!initial.contains("2 张图片"), "base64 + read_path must deduplicate:\n{initial}");
-        assert!(initial.contains("▾ 收起小图"), "default read-image tool should show collapse button:\n{initial}");
+        assert!(initial.contains("▴ 收起小图"), "default read-image tool should show collapse button:\n{initial}");
         assert!(initial.contains('▀'), "default read-image tool should render thumbnail:\n{initial}");
 
         // 2. Kitty 协议下产出高清放置
@@ -539,7 +572,7 @@ mod tests {
         });
         term.draw(|f| app.render(f)).unwrap();
         let collapsed = read_screen(&term);
-        assert!(collapsed.contains("▸ 展开小图"), "collapsed header should show expand button:\n{collapsed}");
+        assert!(collapsed.contains("展开小图"), "collapsed header should show expand button:\n{collapsed}");
         assert!(!collapsed.contains('▀'), "collapsed read-image tool must hide thumbnail:\n{collapsed}");
 
         // 4. 点击标题行「▸ 展开小图」重新展开小图

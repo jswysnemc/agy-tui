@@ -18,6 +18,18 @@ fn shared_fontdb() -> Arc<usvg::fontdb::Database> {
     }))
 }
 
+/// 在后台线程异步预热系统字体库，避免用户收到首张 SVG/Mermaid 时主 UI 线程卡顿。
+pub fn prewarm_fontdb_background() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("agy-fontdb-prewarm".into())
+            .spawn(|| {
+                let _ = shared_fontdb();
+            });
+    });
+}
+
 /// 构造复用了共享字体库的 `usvg::Options`。
 fn usvg_options() -> usvg::Options<'static> {
     usvg::Options {
