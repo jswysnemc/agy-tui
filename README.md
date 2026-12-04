@@ -28,10 +28,10 @@
 
 | 能力域 | 核心特性 |
 | --- | --- |
-| **Agy 深度适配与多会话并行** | 零配置直连 `agy acp` 并复用本地凭据；支持多会话后台并行运行、侧边栏毫秒级热切换与实时状态徽标；集成模型、思考等级、执行模式切换与上下文/缓存命中统计。 |
-| **多 ACP 异构 Worker 编排** | 提供 `agy-tui worker` 子命令与独立 ACP 后端池，允许运行中的 Agent 派发 `agy` / `codex` / `claude` 或自定义 ACP Worker，支持同步阻塞回传、异步回执推送与侧栏独立观测。 |
-| **微信双向桥接与远程操控** | 多实例共享后台守护进程，支持终端二维码扫码登录、多实例定向路由、权限与提问表单远程审批、纯文本配置菜单以及图文/视频/文件双向传输。 |
-| **终端富媒体与专业排版** | 支持 Box-drawing 自适应表格、Unicode/光栅化 Mermaid 图表、LaTeX 公式、独立 SVG 与终端内联图片预览（Kitty / iTerm2 / Sixel / 半块字符回退）、20+ 语言语法高亮与词级 Diff 折叠。 |
+| **Agy 深度适配与多会话并行** | 零配置直连 `agy acp` 并复用本地凭据；支持多会话后台并行运行、侧边栏毫秒级热切换与实时状态徽标；集成模型、持久化思考等级、执行模式切换与紧凑上下文/缓存统计。 |
+| **多 ACP 异构 Worker 编排** | 提供 `agy-tui worker` 子命令与独立 ACP 后端池，支持派发 `agy` / `codex` / `claude` 或自定义 ACP Worker，涵盖角色模板、Fan-in 聚合等待、Git Worktree 隔离与合并、权限/路径/超时护栏以及侧栏总览与 `Alt+1..9` 快捷切入。 |
+| **微信双向桥接与远程操控** | 多实例共享后台守护进程，具备长轮询自愈与心跳重连能力，支持终端二维码扫码登录、多实例定向路由、权限与提问表单远程审批、纯文本配置菜单以及图文/视频/文件双向传输。 |
+| **终端富媒体与专业排版** | 支持 Box-drawing 自适应表格、Unicode/光栅化 Mermaid 图表、LaTeX 公式、独立 SVG 与终端内联图片预览（Kitty / iTerm2 / Sixel / 半块字符回退）、20+ 语言语法高亮、词级 Diff 折叠、长用户消息折叠以及完整折行展开的交互式问答卡片。 |
 | **跨后端语义归一化** | 统一归一化 Codex ACP 与 Claude ACP 工具名称、类别、路径、Diff 与流式输出；支持 `/tools` 切换中文标签或语义英文动词（`Ran` / `Read` / `Edited` / `Explored`）。 |
 | **多平台输入与低延迟渲染** | 支持 `Shift+Enter` 换行、外部编辑器（`Ctrl+G`）、`/` `#` `@` 三触发符悬浮补全、Windows/Linux 剪贴板截图粘贴、划词自动复制与 DEC Mode 2026 同步帧刷新。 |
 
@@ -96,7 +96,7 @@ agy-tui --demo
 
 ### 顶层子命令
 
-- `agy-tui worker <spawn|send|list|status|cancel|close>`：供运行中的 Agent 编排并行 Worker 会话。
+- `agy-tui worker <spawn|send|wait|backends|merge|list|status|cancel|close>`：供运行中的 Agent 编排并行 Worker 会话。
 - `agy-tui wechat <login|send-file|send-text|status|daemon>`：微信扫码登录、消息/媒体发送与守护进程管理。
 
 ---
@@ -121,12 +121,15 @@ agy-tui --demo
 | 快捷键 / 命令 | 功能说明 |
 | --- | --- |
 | `/resume` · `/new [目录]` · `/clear` | 检索恢复历史会话（`Tab` 切换当前目录与全部会话） / 新建并行会话（支持指定目录） |
-| `/model` · `/effort` · `/mode` | 交互式切换模型、思考等级与执行模式 |
+| `/model` · `/effort` · `/mode` | 交互式切换模型、思考等级与执行模式（思考等级偏好自动持久化并在恢复会话或切换模型后自动应用） |
 | `Shift+Tab` | 循环切换执行模式（`default` / `accept-edits` / `plan`） |
-| `Ctrl+B` / `/sidebar` | 显示或隐藏右侧边栏（含会话列表、Worker 分区、子代理与后台任务） |
-| `Ctrl+T` / `/todo` | 展开或收起底部任务清单停靠条 |
-| `Ctrl+O` | 展开或折叠全部思考过程与工具详情（单个读取/Diff 卡片支持鼠标点击展开） |
-| `PgUp` / `PgDn` / 滚轮 / `End` | 滚动时间线 / 返回底部并恢复自动跟随 |
+| `Ctrl+B` / `/sidebar` / 右上角 `[◂]` `[▸]` | 显示或隐藏右侧边栏（含项目身份、子代理、待办、上下文与用量、Worker 与最近会话）并持久化 |
+| `Alt+1..9` | 一键切入右侧边栏中按优先级排序的第 1 至第 9 个 Worker 会话 |
+| 右上角 `[more (N) ▾]` | 打开当前会话全部用户消息跳转弹窗，选择后直达对应提问位置 |
+| `Ctrl+T` / `/todos [compact\|expand\|toggle]` | 切换底部待办清单停靠条，或配置待办默认单行收起 / 展开（别名 `/todo`、`/tasks`） |
+| `/thought [compact\|preview\|expanded\|toggle]` | 配置思考块展示为单行收起（附单行速览）、末尾 3 行预览或全部展开 |
+| `Ctrl+O` | 展开或折叠全部思考过程与工具详情（长用户消息超出 8 行自动折叠，可按需步进或全文展开；提问卡片回答后默认展开完整问答细则） |
+| `PgUp` / `PgDn` / 滚轮 / `End` | 滚动时间线或超长提问抽屉（正文滚动条悬停时自动显示） / 返回底部并恢复自动跟随 |
 | `Esc` | 中断当前生成 / 关闭浮层 / 清空输入 |
 
 ### 外观、复制与微信管理
@@ -167,6 +170,21 @@ agy-tui worker spawn --acp agy --model hydrogen --effort low --oneshot --wait --
 # 向存活 Worker 发送后续指令（复用完整对话上下文）
 agy-tui worker send codex-worker --wait "补充对应的修复建议"
 
+# 使用角色预设、分组、目录白名单与独立 Git Worktree 隔离修改
+agy-tui worker spawn \
+  --name fix-auth \
+  --role coder \
+  --group sprint-1 \
+  --worktree \
+  --scope ./src/auth \
+  --timeout 180 \
+  --prompt "修复令牌刷新竞态并补充单元测试"
+
+# 聚合等待整组 Worker 完成、查看后端能力与合并 Worktree 改动
+agy-tui worker wait --group sprint-1 --json
+agy-tui worker backends --json
+agy-tui worker merge fix-auth
+
 # 查看列表、查询末条回复、中断或清理
 agy-tui worker list --json
 agy-tui worker status codex-worker --last
@@ -177,9 +195,10 @@ agy-tui worker close --all
 
 ### 关键机制说明
 
-- **同步与异步回传**：携带 `--wait` 时阻塞等待本轮结束并直接输出末条正文；不携带 `--wait` 时立即返回，Worker 完成后由宿主自动将末条正文以 `[Worker 回复]` 形式注入父会话（父会话忙碌时自动排队）。
-- **配置严格校验**：指定 `--model` 或 `--effort` 若在目标 ACP 后端中无法匹配，会立即报错并列出可选值，避免静默回退至错误模型。
-- **权限与资源防护**：支持 `--permission ask|auto|deny` 三种审批策略，内置默认最大并发存活数（8）与最大嵌套派生深度（2）限制。
+- **同步、异步与 Fan-in 聚合**：携带 `--wait` 阻塞等待单 Worker 结束；不携带 `--wait` 时后台运行并在完成后以 `[Worker 回复]` 注入父会话；多 Worker 并行时可通过 `--group` 配合 `worker wait --group` 屏障等待并合批去重。
+- **角色模板与配置严格校验**：内置 `researcher` / `coder` / `reviewer` / `qa` 角色预设并支持自定义配置；指定 `--model` 或 `--effort` 无法匹配目标 ACP 后端时立即报错并列出可选值。
+- **权限、目录、超时与 Worktree 护栏**：支持 `ask` / `readonly` / `auto` / `deny` 四种权限策略、`--scope` 写入目录白名单、`--timeout` 单轮硬超时与 `--worktree` 独立分支隔离，内置最大并发存活数（8）与最大嵌套深度（2）限制。
+- **侧边栏实时观测与热键**：右侧边栏 Worker 分区汇总待审/报错/运行状态，待审与报错项自动置顶高亮，支持鼠标点击或 `Alt+1..9` 快捷切入。
 
 ---
 
