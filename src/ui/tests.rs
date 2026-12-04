@@ -38,10 +38,13 @@ fn demo_screen_renders_cleanly_at_wide_and_narrow_sizes() {
         assert!(top_view.contains("修复方案输出"), "missing heading at {w}x{h}");
         assert!(top_view.contains("┌"), "missing boxed table at {w}x{h}");
         if w >= 115 {
-            assert!(top_view.contains("工作区"), "missing sidebar at {w}x{h}");
+            assert!(
+                top_view.contains("上下文") && top_view.contains("最近会话"),
+                "missing sidebar at {w}x{h}"
+            );
             assert!(top_view.contains("▰"), "missing context bar fill at {w}x{h}");
             assert!(
-                top_view.contains("3分前") && top_view.contains("昨天"),
+                top_view.contains("3分") && !top_view.contains("3分前") && top_view.contains("昨天"),
                 "sidebar recent sessions should show compact relative time at {w}x{h}:\n{top_view}"
             );
         }

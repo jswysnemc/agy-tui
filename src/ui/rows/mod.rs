@@ -15,6 +15,7 @@ use crate::transcript::{
 mod cache;
 mod fold;
 mod plan;
+mod question;
 mod read_group;
 mod read_preview;
 mod subagent;
@@ -198,9 +199,17 @@ pub fn build_body(
         let entry = &entries[idx];
         entry_starts.insert(entry.id, rows.len());
         match &entry.kind {
-            EntryKind::User { images } => {
-                build_user(entry, images, width, tool_labels, &mut rows, &mut inline_images)
-            }
+            EntryKind::User { images } => build_user(
+                entry,
+                images,
+                transcript
+                    .fold_reveal(entry.id, FoldSection::UserText)
+                    .effective_limit(USER_TEXT_FOLD_LIMIT),
+                width,
+                tool_labels,
+                &mut rows,
+                &mut inline_images,
+            ),
             EntryKind::Thought {
                 started,
                 elapsed,
@@ -289,9 +298,29 @@ pub fn build_body(
     }
 }
 
+/// 用户消息文字区默认最多展示的视觉行数，超出后折叠并提供步进/全文展开与收起入口。
+const USER_TEXT_FOLD_LIMIT: usize = 8;
+
+/// 为折叠操作条补齐用户消息左侧 `┃ ` 竖条并平移内部行内按钮的列范围。
+fn wrap_user_bar_row(mut row: RenderRow, bar: &Span<'static>) -> RenderRow {
+    row.spans.insert(0, bar.clone());
+    for (a, b, _) in &mut row.links {
+        *a = a.saturating_add(2);
+        *b = b.saturating_add(2);
+    }
+    for btn in &mut row.buttons {
+        btn.col_start = btn.col_start.saturating_add(2);
+        btn.col_end = btn.col_end.saturating_add(2);
+    }
+    row.copy_meta.content_left = 2;
+    row.copy_meta.decorative = true;
+    row
+}
+
 fn build_user(
     entry: &Entry,
     images: &[crate::transcript::ImageChip],
+    text_limit: usize,
     width: u16,
     tool_labels: ToolLabelStyle,
     out: &mut Vec<RenderRow>,
@@ -324,7 +353,9 @@ fn build_user(
         .as_deref()
         .unwrap_or_else(|| entry.text.trim_matches('\n'));
 
+    // 1. 先按可用宽度折出全部文字视觉行，超过 8 行时自动折叠并提供展开/收起条
     let clean_display = crate::sanitize::sanitize_multiline(display_text, 4);
+    let mut text_rows = Vec::new();
     for raw_line in clean_display.split('\n') {
         let cells: Vec<&str> = raw_line.graphemes(true).collect();
         for (wrap_idx, range) in linebreak::lines(&cells, inner_w).into_iter().enumerate() {
@@ -334,7 +365,7 @@ fn build_user(
             let mut spans = Vec::with_capacity(1 + styled_spans.len());
             spans.push(bar.clone());
             spans.extend(styled_spans);
-            out.push(RenderRow {
+            text_rows.push(RenderRow {
                 entry_id: entry.id,
                 spans,
                 links: line_links,
@@ -348,6 +379,32 @@ fn build_user(
             });
         }
     }
+
+    let total_text_rows = text_rows.len();
+    let omitted = total_text_rows.saturating_sub(text_limit);
+    out.extend(text_rows.into_iter().take(text_limit));
+
+    let inner_bar_w = width.saturating_sub(2).max(10);
+    if omitted > 0 {
+        if let Some(fold_row) = fold::action_bar(
+            entry.id,
+            fold::ActionBarOptions {
+                fold: Some((FoldSection::UserText, omitted)),
+                show_full_file: false,
+                show_collapse: text_limit > USER_TEXT_FOLD_LIMIT,
+                width: inner_bar_w,
+                tool_labels,
+            },
+        ) {
+            out.push(wrap_user_bar_row(fold_row, &bar));
+        }
+    } else if total_text_rows > USER_TEXT_FOLD_LIMIT {
+        out.push(wrap_user_bar_row(
+            fold::collapse_bar(entry.id, inner_bar_w, tool_labels),
+            &bar,
+        ));
+    }
+
     user_image::push_user_image_controls_and_previews(
         entry.id,
         images,

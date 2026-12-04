@@ -428,7 +428,10 @@ fn worker_model_config_turn_reply_and_sidebar_separation() {
         }
         rendered.push('\n');
     }
-    assert!(rendered.contains("Workers (1)"));
+    assert!(
+        rendered.lines().any(|l| l.contains("Workers") && l.trim_end().ends_with('1')),
+        "expected Workers header with count 1:\n{rendered}"
+    );
     assert!(rendered.contains("coder"));
     assert!(rendered.contains("codex · GPT-5.4"));
 

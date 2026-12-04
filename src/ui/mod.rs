@@ -2,6 +2,7 @@
 
 pub mod activity;
 mod elicitation;
+mod elicitation_layout;
 mod footer;
 pub mod footer_hits;
 pub mod format;
@@ -98,6 +99,7 @@ pub enum HoverTarget {
     TodoBarToggle,
     StickyUserPrompt(u64),
     TopMore,
+    SidebarToggle,
     Scrollbar,
     HomeAction(usize, HomeAction),
     HomeSession(String),
@@ -295,7 +297,7 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
             input_text_width(content_w),
         )
     } else if let Some(el) = view.elicitation {
-        let drawer_h = elicitation::drawer_height(el, main_area.height)
+        let drawer_h = elicitation::drawer_height(el, content_w, main_area.height)
             .min(main_area.height.saturating_sub(1).max(1));
         let y = footer_y.saturating_sub(drawer_h);
         (
@@ -391,35 +393,33 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
         .filter(|e| matches!(e.kind, crate::transcript::EntryKind::User { .. }) && !e.text.trim().is_empty())
         .count();
 
+    // 宽屏（>= 115 列）在正文顶部最右侧提供侧边栏显隐切换小按钮 `[◂]` / `[▸]`
+    let sidebar_toggle = (full.width >= 115).then_some(side_w > 0);
     let (actual_body_top, sticky_hit) = if let Some((eid, raw_text)) = sticky_data {
         // 顶部保留 1 行呼吸上边距（与右侧边栏顶沿齐平），黏性条下方再留 1 行空白分隔正文
-        let sticky_area = Rect::new(content_x, main_area.y.saturating_add(1), text_room, 1);
+        let sticky_area = Rect::new(content_x, main_area.y.saturating_add(1), content_w, 1);
         let hit = sticky_prompt::draw(
             frame,
             sticky_area,
             eid,
             raw_text,
             user_prompt_count,
+            sidebar_toggle,
             view.tool_labels,
             view.hover,
         );
         (sticky_body_top, hit)
     } else {
-        // 无黏性条时在主对话顶部最右侧渲染独立 `more` 按钮，点击打开用户消息跳转弹窗
-        let more_area = sticky_prompt::draw_top_more(
+        // 无黏性条时在主对话顶部最右侧渲染独立 `more` 与侧栏开关按钮
+        let hit = sticky_prompt::draw_top_controls(
             frame,
-            Rect::new(content_x, main_area.y, text_room, 1),
+            Rect::new(content_x, main_area.y, content_w, 1),
             user_prompt_count,
+            sidebar_toggle,
             view.tool_labels,
             view.hover,
         );
-        (
-            body_top,
-            StickyPromptHit {
-                more_area,
-                ..StickyPromptHit::default()
-            },
-        )
+        (body_top, hit)
     };
     let body_area = Rect::new(
         content_x,

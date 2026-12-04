@@ -61,6 +61,10 @@ pub struct ElicitationHits {
     pub url_row: Option<Rect>,
     /// 底部边框提示动作按钮热区（如 `Enter 提交`、`O 打开链接`、`Esc 取消`）
     pub footer_actions: Vec<(Rect, OverlayFooterAction)>,
+    /// 当前提问内容区实际渲染的垂直滚动偏移量
+    pub scroll_offset: usize,
+    /// 当前提问内容区最大可滚动行数（大于 0 表示内容超出可视高度，支持滚轮/PageUp/PageDown 滚动）
+    pub max_scroll: usize,
 }
 
 /// 输入框上方悬浮补全菜单（`/` 命令、`#` Skills、`@` 文件）鼠标热区。

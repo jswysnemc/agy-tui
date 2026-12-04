@@ -3,10 +3,11 @@
 
 use serde_json::Value;
 
-use crate::acp::ToolDiff;
+use crate::acp::{ToolDiff, ToolImage};
 use crate::acp::tool_norm::{is_placeholder_name, refine_merged_tool};
 
-use super::{Entry, EntryKind, Transcript};
+use super::question::is_question_tool;
+use super::{Entry, EntryKind, ToolSnapshot, Transcript};
 
 impl Transcript {
     /// 插入或增量合并一条工具调用记录（兼容 Codex / Claude 分步补全元信息的更新序列）。
@@ -47,10 +48,12 @@ impl Transcript {
                 raw_input: ri,
                 output: out,
                 diffs: existing_diffs,
+                expanded,
                 ..
             } = &mut e.kind
                 && *cid == call_id
             {
+                let was_question = is_question_tool(n, k);
                 if let Some(v) = name
                     && (!is_placeholder_name(&v) || is_placeholder_name(n))
                 {
@@ -82,17 +85,21 @@ impl Transcript {
                 *n = refined.name;
                 *k = refined.kind;
                 *t = refined.title;
+                if !was_question && is_question_tool(n, k) {
+                    *expanded = true;
+                }
                 return e.id;
             }
         }
 
-        // 2. 首次出现时归一化并新建工具条目
+        // 2. 首次出现时归一化并新建工具条目（向用户提问类工具默认展开，便于直接查看问题与回答细则）
         let id = self.alloc_id();
         self.note_turn_token();
         let raw_name = name.unwrap_or_else(|| "tool".into());
         let raw_kind = kind.unwrap_or_else(|| "other".into());
         let raw_title = title.unwrap_or_else(|| raw_name.clone());
         let refined = refine_merged_tool(&raw_name, &raw_kind, &raw_title, raw_input.as_ref(), &diffs);
+        let default_expanded = is_question_tool(&refined.name, &refined.kind);
         self.entries.push(Entry {
             id,
             text: String::new(),
@@ -106,11 +113,77 @@ impl Transcript {
                 output: output.unwrap_or_default(),
                 diffs,
                 images: Vec::new(),
-                expanded: false,
+                expanded: default_expanded,
                 image_collapsed: false,
             },
         });
         id
+    }
+
+    /// 根据 ACP `call_id` 读取已合并的工具条目快照。
+    ///
+    /// 参数:
+    /// - `call_id`: ACP 工具调用唯一标识
+    ///
+    /// 返回:
+    /// - 找到匹配工具条目时返回 `Some(ToolSnapshot)`
+    pub fn tool_snapshot(&self, call_id: &str) -> Option<ToolSnapshot<'_>> {
+        for e in self.entries.iter().rev() {
+            if let EntryKind::Tool {
+                call_id: cid,
+                name,
+                title,
+                status,
+                raw_input,
+                output,
+                ..
+            } = &e.kind
+                && cid == call_id
+            {
+                return Some(ToolSnapshot {
+                    entry_id: e.id,
+                    name,
+                    title,
+                    status,
+                    raw_input: raw_input.as_ref(),
+                    output,
+                });
+            }
+        }
+        None
+    }
+
+    /// 切换指定工具条目的默认小图展开/收起状态（不影响整条工具详情展开）。
+    ///
+    /// 参数:
+    /// - `entry_id`: 工具条目 ID
+    ///
+    /// 返回:
+    /// - 找到对应工具条目时返回 `true`
+    pub fn toggle_tool_images_collapsed(&mut self, entry_id: u64) -> bool {
+        for e in &mut self.entries {
+            if e.id == entry_id {
+                if let EntryKind::Tool { image_collapsed, .. } = &mut e.kind {
+                    *image_collapsed = !*image_collapsed;
+                    return true;
+                }
+                break;
+            }
+        }
+        false
+    }
+
+    /// 读取指定工具条目中第 `image_index` 张显式图片附件（供无本地路径图片落盘后用 `xdg-open` 打开）。
+    pub fn tool_image_item(&self, entry_id: u64, image_index: usize) -> Option<&ToolImage> {
+        self.entries.iter().find_map(|e| {
+            if e.id == entry_id
+                && let EntryKind::Tool { images, .. } = &e.kind
+            {
+                images.get(image_index)
+            } else {
+                None
+            }
+        })
     }
 
     /// 向指定 `call_id` 工具条目追加流式终端或 MCP 输出增量片段。

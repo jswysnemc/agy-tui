@@ -205,7 +205,7 @@ fn sidebar_wheel_scroll_shifts_items_and_hit_coordinates() {
         })
         .collect();
 
-    let mut terminal = Terminal::new(TestBackend::new(130, 22)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(130, 26)).unwrap();
     terminal.draw(|f| app.render(f)).unwrap();
 
     let side = app.last_hits.sidebar.area;
@@ -546,9 +546,12 @@ fn top_right_more_modal_hover_scrollbar_sidebar_i18n_and_partial_read_failure() 
     term.draw(|f| app.render(f)).unwrap();
     let text = buffer_to_text(term.backend().buffer(), 130, 26);
 
-    // 1. 右侧边栏已去除「跳转消息」并完成英文语义化适配
+    // 1. 右侧边栏已去除「跳转消息」，顶部紧凑身份区直接展示项目名与路径，且完成英文语义化适配
     assert!(!text.contains("跳转消息"), "sidebar must not show 跳转消息:\n{text}");
-    assert!(text.contains("Workspace"), "sidebar should show Workspace:\n{text}");
+    assert!(
+        text.contains("agy-tui") && text.contains("/tmp/agy-tui"),
+        "sidebar should show compact workspace identity:\n{text}"
+    );
     assert!(text.contains("Context"), "sidebar should show Context:\n{text}");
     assert!(text.contains("Usage"), "sidebar should show Usage:\n{text}");
 
@@ -681,4 +684,54 @@ fn right_gutter_scrub_and_sticky_nav_distinct_coloring() {
         theme::palette().accent,
         "sticky Jump hint must use dedicated accent color"
     );
+}
+
+#[test]
+fn top_right_sidebar_toggle_button_hover_and_click_roundtrip() {
+    use crate::ui::HoverTarget;
+
+    // 透明模式下右上角应展示方括号形态 `[▸]` / `[◂]` 并支持悬停与点击开合侧栏
+    theme::init(ThemePreset::MiyuLavender, false);
+    let mut app = App::new(None, "/tmp/agy-tui".into(), None, true, false);
+    app.connecting = false;
+    app.show_sidebar = true;
+    app.transcript.push_notice("会话已就绪", false);
+    let click_at = |a: &mut App, x: u16, y: u16| {
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            a.handle_mouse(MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE });
+        }
+    };
+
+    let mut term = Terminal::new(TestBackend::new(130, 24)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let toggle_open = app.last_hits.sticky_prompt.sidebar_toggle_area;
+    assert!(toggle_open.width >= 3 && toggle_open.height == 1);
+    assert!(app.last_hits.sidebar.area.width > 0);
+    let open_row = buffer_to_text(term.backend().buffer(), 130, 1);
+    assert!(open_row.contains("[▸]"), "open sidebar should show [▸]: {open_row:?}");
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: toggle_open.x + 1,
+        row: toggle_open.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.hover, HoverTarget::SidebarToggle);
+    click_at(&mut app, toggle_open.x + 1, toggle_open.y);
+    assert!(!app.show_sidebar);
+
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(app.last_hits.sidebar.area.width, 0);
+    let toggle_closed = app.last_hits.sticky_prompt.sidebar_toggle_area;
+    assert!(toggle_closed.width >= 3);
+    let closed_row = buffer_to_text(term.backend().buffer(), 130, 1);
+    assert!(closed_row.contains("[◂]"), "closed sidebar should show [◂]: {closed_row:?}");
+
+    click_at(&mut app, toggle_closed.x + 1, toggle_closed.y);
+    assert!(app.show_sidebar);
+    term.draw(|f| app.render(f)).unwrap();
+    assert!(app.last_hits.sidebar.area.width > 0);
 }

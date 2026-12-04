@@ -80,7 +80,7 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
         let max_dh = full.height.saturating_sub(header_h + 2).min(14).max(1);
         (req.options.len() as u16 + 5).clamp(7u16.min(max_dh), max_dh)
     } else if let Some(el) = view.elicitation {
-        elicitation::drawer_height(el, full.height)
+        elicitation::drawer_height(el, box_w, full.height)
             .min(full.height.saturating_sub(header_h + 2).max(1))
     } else {
         box_h
@@ -126,7 +126,7 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
         );
         (InputBoxLayout::default(), box_y.saturating_add(dh))
     } else if let Some(el) = view.elicitation {
-        let dh = elicitation::drawer_height(el, full.height)
+        let dh = elicitation::drawer_height(el, box_w, full.height)
             .min(full.bottom().saturating_sub(box_y).max(1));
         overlay_hits.elicitation = elicitation::draw_elicitation_drawer(
             frame,

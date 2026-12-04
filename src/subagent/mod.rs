@@ -109,7 +109,16 @@ impl Agent {
         }
     }
 
-    /// 返回角色与阶段的单行摘要（适配中文/英文语义风格），供侧栏和正文卡片共用。
+    /// 返回子代理纯角色名称（去除重复状态前缀，供侧边栏配合前置状态图标精简展示）。
+    pub fn role_label(&self) -> &str {
+        [&self.launch.role, &self.launch.kind, &self.tool]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .map(String::as_str)
+            .unwrap_or(&self.tool)
+    }
+
+    /// 返回角色与阶段的单行摘要（适配中文/英文语义风格），供正文卡片使用。
     ///
     /// 参数:
     /// - `style`: 当前语义语言风格
@@ -117,11 +126,7 @@ impl Agent {
     /// 返回:
     /// - 格式化后的 `<阶段> · <角色>` 单行摘要
     pub fn headline_styled(&self, style: crate::ui::rows::ToolLabelStyle) -> String {
-        let role = [&self.launch.role, &self.launch.kind, &self.tool]
-            .into_iter()
-            .find(|s| !s.is_empty())
-            .unwrap_or(&self.tool);
-        format!("{} · {role}", self.phase.label_styled(style))
+        format!("{} · {}", self.phase.label_styled(style), self.role_label())
     }
 
     /// 返回可确认的模型、会话、工具及用量，不展示日志步骤或思考正文。

@@ -1,11 +1,11 @@
-//! 右侧边栏（参考 LiteMiyu `ui/sidebar.rs`）：
-//! 会话信息、工作区、待办、上下文进度条、Workers、最近会话与用量统计。
+//! 右侧边栏：统一 2 列瑞士网格（左 0 列标题/图标槽、右轴对齐指标/耗时/时间）、
+//! 紧凑身份头、活跃任务与遥测分组、发丝分隔线及会话切换区。
 
 use std::time::Instant;
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
@@ -17,11 +17,13 @@ use crate::theme;
 use crate::transcript::{Transcript, short_id};
 use crate::ui::HoverTarget;
 use crate::ui::activity;
-use crate::ui::overlay::format_compact_time;
+use crate::ui::format::format_compact_time_styled;
 use crate::ui::rows::ToolLabelStyle;
 
 /// 后台任务旋转指示符（4 帧顺时针几何圆点，避免 Emoji）。
 const BG_SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
+/// 最近会话默认展示条数上限（活跃/运行中会话不受此上限限制，超出时底部显示 `+N more`）。
+const MAX_DEFAULT_SESSIONS: usize = 6;
 
 #[derive(Default, Debug, Clone)]
 pub struct SidebarHits {
@@ -63,14 +65,17 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
         return hits;
     }
 
-    // 左侧柔和竖线分隔符
-    let sep_lines: Vec<Line<'static>> = (0..area.height)
-        .map(|_| Line::styled("│", theme::faint()))
-        .collect();
-    frame.render_widget(
-        Paragraph::new(sep_lines),
-        Rect::new(area.x, area.y, 1, area.height),
-    );
+    // 左侧柔和竖线分隔符（上下各缩进 1 行，与内容顶底对齐，呈现悬浮面板质感）
+    let sep_h = area.height.saturating_sub(2);
+    if sep_h > 0 {
+        let sep_lines: Vec<Line<'static>> = (0..sep_h)
+            .map(|_| Line::styled("│", theme::faint()))
+            .collect();
+        frame.render_widget(
+            Paragraph::new(sep_lines),
+            Rect::new(area.x, area.y + 1, 1, sep_h),
+        );
+    }
 
     let inner = Rect::new(
         area.x + 2,
@@ -79,52 +84,98 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
         area.height.saturating_sub(2),
     );
     let w = inner.width;
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let mut bg_marks: Vec<(usize, u64)> = Vec::new();
-    let mut subagent_marks = Vec::new();
-    let mut session_marks: Vec<(usize, String)> = Vec::new();
-
-    // 1. 会话（查看 Worker 时在顶部明确标识协议与创建者，适配当前语义语言风格）
-    if let Some((w_name, w_acp, parent_short, closed)) = data.active_worker_header {
-        let heading = format!("Worker · {w_name}");
-        lines.push(Line::styled(linebreak::clip(&heading, w), theme::accent_bold()));
-        let w_meta = data.tool_labels.sidebar_worker_meta(w_acp, parent_short, *closed);
-        lines.push(Line::styled(linebreak::clip(&w_meta, w), theme::dim()));
-    } else {
-        let title = data
-            .transcript
-            .title
-            .as_deref()
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| data.tool_labels.sidebar_untitled_session());
-        lines.push(Line::styled(linebreak::clip(title, w), theme::side_title()));
-        if let Some(sid) = &data.transcript.session_id {
-            lines.push(Line::styled(format!("  #{}", short_id(sid)), theme::dim()));
-        }
-    }
-    let meta = data.tool_labels.sidebar_mode_meta(data.mode_label, data.tier);
-    lines.push(Line::styled(linebreak::clip(&meta, w), theme::faint()));
-
-    // 2. 工作区（紧凑单行尾部优先路径，避免深层目录在侧栏顶部占据 4~5 行）
-    lines.push(Line::default());
-    lines.push(Line::styled(
-        data.tool_labels.sidebar_workspace_title(),
-        theme::side_title(),
-    ));
-    let collapsed_cwd = crate::paths::collapse_home_dir(data.cwd.trim());
-    let short_cwd = crate::ui::format::shorten_path_left(&collapsed_cwd, w.saturating_sub(2).max(4));
-    lines.push(Line::styled(format!("  {short_cwd}"), theme::dim()));
-
-    // 2.5 子代理与后台运行任务（统一左对齐状态符 + 右对齐耗时 + 超限计数提示）
     let hover_bg = theme::palette().row_focus_bg;
+    let transparent_hover = hover_bg == Color::Reset;
     let spin_idx = ((data.started_at.elapsed().as_millis() / 250) as usize) % BG_SPINNER.len();
     let spinner = BG_SPINNER[spin_idx];
+    let divider_line = Line::styled("─".repeat(usize::from(w)), theme::faint());
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut bg_marks: Vec<(usize, u64)> = Vec::new();
+    let mut subagent_marks: Vec<(usize, u64)> = Vec::new();
+    let mut session_marks: Vec<(usize, String)> = Vec::new();
+
+    // 1. 紧凑身份头（3 行）：主标题粗体 + 右对齐 #ID / 路径 / 模式与账号档位，消除与 Sessions 首行重复
+    let collapsed_cwd = crate::paths::collapse_home_dir(data.cwd.trim());
+    let short_cwd = crate::ui::format::shorten_path_left(&collapsed_cwd, w.max(4));
+    if let Some((w_name, w_acp, parent_short, closed)) = data.active_worker_header {
+        lines.push(build_section_header(
+            &format!("Worker · {w_name}"),
+            theme::accent_bold(),
+            vec![Span::styled(format!("ACP {w_acp}"), theme::faint())],
+            w,
+            false,
+            hover_bg,
+        ));
+        let w_meta = data
+            .tool_labels
+            .sidebar_worker_meta(w_acp, parent_short, *closed)
+            .trim_start()
+            .to_string();
+        lines.push(Line::styled(linebreak::clip(&w_meta, w), theme::dim()));
+        lines.push(Line::styled(short_cwd, theme::faint()));
+    } else {
+        let project_name = std::path::Path::new(data.cwd.trim())
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                data.transcript
+                    .title
+                    .as_deref()
+                    .filter(|t| !t.trim().is_empty())
+            })
+            .unwrap_or_else(|| data.tool_labels.sidebar_untitled_session());
+        let id_spans = data
+            .transcript
+            .session_id
+            .as_deref()
+            .map(|sid| vec![Span::styled(format!("#{}", short_id(sid)), theme::faint())])
+            .unwrap_or_default();
+        lines.push(build_section_header(
+            project_name,
+            theme::text().add_modifier(Modifier::BOLD),
+            id_spans,
+            w,
+            false,
+            hover_bg,
+        ));
+        lines.push(Line::styled(short_cwd, theme::dim()));
+        let meta = match data.tier {
+            Some(tier) if !tier.trim().is_empty() => format!("{} · {tier}", data.mode_label),
+            _ => data.mode_label.to_string(),
+        };
+        lines.push(Line::styled(linebreak::clip(&meta, w), theme::faint()));
+    }
+    lines.push(divider_line.clone());
+
+    // 2. 当前会话活跃区：Subagents / Background / Todos（全部对齐 0 列符号槽 + 2 列文字）
     if !data.subagents.is_empty() {
         lines.push(Line::default());
-        lines.push(Line::from(vec![
-            Span::styled(data.tool_labels.subagent_label(), theme::side_title()),
-            Span::styled(format!(" ({})", data.subagents.len()), theme::dim()),
-        ]));
+        let active_sub = data
+            .subagents
+            .iter()
+            .filter(|a| !a.phase.finished())
+            .count();
+        let right_spans = if active_sub > 0 {
+            vec![
+                Span::styled(
+                    data.tool_labels.sidebar_badge_running(active_sub),
+                    theme::accent(),
+                ),
+                Span::styled(format!(" · {}", data.subagents.len()), theme::faint()),
+            ]
+        } else {
+            vec![Span::styled(data.subagents.len().to_string(), theme::dim())]
+        };
+        lines.push(build_section_header(
+            data.tool_labels.sidebar_subagents_title(),
+            theme::side_title(),
+            right_spans,
+            w,
+            false,
+            hover_bg,
+        ));
         let mut recent: Vec<_> = data.subagents.iter().rev().collect();
         recent.sort_by_key(|agent| agent.phase.finished());
         let content_room = usize::from(w.saturating_sub(2));
@@ -152,7 +203,17 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
                 ),
             };
             let text_style = if hovered {
-                theme::text().add_modifier(Modifier::BOLD).patch(row_bg)
+                let s = theme::text().add_modifier(Modifier::BOLD).patch(row_bg);
+                if transparent_hover {
+                    s.add_modifier(Modifier::UNDERLINED)
+                } else {
+                    s
+                }
+            } else if matches!(
+                agent.phase,
+                crate::subagent::Phase::Launching | crate::subagent::Phase::Running
+            ) {
+                theme::text().patch(row_bg)
             } else if agent.phase == crate::subagent::Phase::Stopped {
                 theme::faint().patch(row_bg)
             } else {
@@ -160,10 +221,11 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
             };
             let elapsed_str = agent.elapsed_label();
             let elapsed_w = elapsed_str.width();
-            let headline = agent.headline_styled(data.tool_labels);
-            let spans = if !elapsed_str.is_empty() && content_room > elapsed_w + 6 {
+            // 侧边栏去掉与前置图标重复的「Completed · 」前缀，直接展示完整角色名
+            let role_name = agent.role_label();
+            let spans = if !elapsed_str.is_empty() && content_room > elapsed_w + 5 {
                 let title_room = (content_room - elapsed_w - 1) as u16;
-                let clipped = linebreak::clip(&headline, title_room);
+                let clipped = linebreak::clip(role_name, title_room);
                 let pad = content_room.saturating_sub(clipped.width() + elapsed_w).max(1);
                 vec![
                     Span::styled(sym, sym_style),
@@ -174,7 +236,7 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
             } else {
                 vec![
                     Span::styled(sym, sym_style),
-                    Span::styled(linebreak::clip(&headline, w.saturating_sub(2)), text_style),
+                    Span::styled(linebreak::clip(role_name, w.saturating_sub(2)), text_style),
                 ]
             };
             lines.push(pad_hover_line(spans, w, hovered, hover_bg));
@@ -186,15 +248,20 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
             ));
         }
     }
+
     if !data.background_tasks.is_empty() {
         lines.push(Line::default());
-        lines.push(Line::from(vec![
-            Span::styled(data.tool_labels.background_tasks_label(), theme::side_title()),
-            Span::styled(
-                format!(" ({})", data.background_tasks.len()),
+        lines.push(build_section_header(
+            data.tool_labels.background_tasks_label(),
+            theme::side_title(),
+            vec![Span::styled(
+                data.background_tasks.len().to_string(),
                 theme::accent(),
-            ),
-        ]));
+            )],
+            w,
+            false,
+            hover_bg,
+        ));
         let content_room = usize::from(w.saturating_sub(2));
         for task in data.background_tasks.iter().take(3) {
             let row_idx = lines.len();
@@ -208,7 +275,12 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
             };
             let lead = Span::styled(format!("{spinner} "), theme::accent().patch(row_bg));
             let text_style = if is_hover {
-                theme::text().add_modifier(Modifier::BOLD).patch(row_bg)
+                let s = theme::text().add_modifier(Modifier::BOLD).patch(row_bg);
+                if transparent_hover {
+                    s.add_modifier(Modifier::UNDERLINED)
+                } else {
+                    s
+                }
             } else {
                 theme::text()
             };
@@ -219,7 +291,7 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
             } else {
                 theme::faint()
             };
-            let spans = if content_room > elapsed_w + 6 {
+            let spans = if content_room > elapsed_w + 5 {
                 let title_room = (content_room - elapsed_w - 1) as u16;
                 let clipped = linebreak::clip(&task.label, title_room);
                 let pad = content_room
@@ -248,14 +320,22 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
         }
     }
 
-    // 2.6 待办 Todos（默认单行摘要节省侧栏空间；展开或关闭紧凑模式时显示步骤窗口）
+    // 2.6 待办 Todos（始终保持多行排版）
     let todo_rows = super::sidebar_telemetry::append_todos_section(&mut lines, data, w, hover_bg);
 
-    // 3. 上下文（整段可点击查看状态/触发压缩）
+    // 3. 当前会话遥测成组（Context 默认样式 + 紧邻 Usage）
     let context_rows =
         super::sidebar_telemetry::append_context_section(&mut lines, data, w, hover_bg);
+    super::sidebar_telemetry::append_usage_section(&mut lines, data, w);
 
-    // 4. 高频行动区前置：Workers 与最近会话优先于被动统计，保证首屏可达
+    // 4. 跨会话切换区（发丝线隔开当前会话与切换面板：Workers + Sessions）
+    let has_switch_sections =
+        !data.sidebar_workers.is_empty() || !data.sidebar_sessions.is_empty();
+    if has_switch_sections && lines.len() > 4 {
+        lines.push(Line::default());
+        lines.push(divider_line);
+    }
+
     super::sidebar_workers::append_workers_section(
         &mut lines,
         &mut session_marks,
@@ -284,47 +364,49 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
             .iter()
             .filter(|s| s.status != SessionLiveStatus::Inactive)
             .count();
-        let sessions_title = data.tool_labels.sidebar_sessions_title();
-        let mut header_spans = vec![Span::styled(sessions_title, theme::side_title())];
-        let mut header_used = sessions_title.width();
-        let max_hdr = usize::from(w);
+        let mut right_badges = Vec::new();
         if waiting_cnt > 0 {
-            let tag = match data.tool_labels {
-                ToolLabelStyle::Zh => format!("{waiting_cnt}待输入"),
-                ToolLabelStyle::Semantic => format!("{waiting_cnt} wait"),
-            };
-            if header_used + 3 + tag.width() <= max_hdr {
-                header_spans.push(Span::styled(" · ", theme::faint()));
-                header_spans.push(Span::styled(
-                    tag.clone(),
-                    theme::warn().add_modifier(Modifier::BOLD),
-                ));
-                header_used += 3 + tag.width();
-            }
+            right_badges.push(Span::styled(
+                match data.tool_labels {
+                    ToolLabelStyle::Zh => format!("{waiting_cnt}待输入"),
+                    ToolLabelStyle::Semantic => format!("{waiting_cnt} wait"),
+                },
+                theme::warn().add_modifier(Modifier::BOLD),
+            ));
         }
         if running_cnt > 0 {
-            let tag = match data.tool_labels {
-                ToolLabelStyle::Zh => format!("{running_cnt}运行"),
-                ToolLabelStyle::Semantic => format!("{running_cnt} run"),
-            };
-            if header_used + 3 + tag.width() <= max_hdr {
-                header_spans.push(Span::styled(" · ", theme::faint()));
-                header_spans.push(Span::styled(tag, theme::accent()));
+            if !right_badges.is_empty() {
+                right_badges.push(Span::styled(" · ", theme::faint()));
             }
+            right_badges.push(Span::styled(
+                match data.tool_labels {
+                    ToolLabelStyle::Zh => format!("{running_cnt}运行"),
+                    ToolLabelStyle::Semantic => format!("{running_cnt} run"),
+                },
+                theme::accent(),
+            ));
         } else if waiting_cnt == 0 && active_cnt > 1 {
-            let tag = match data.tool_labels {
-                ToolLabelStyle::Zh => format!(" ({active_cnt}并行)"),
-                ToolLabelStyle::Semantic => format!(" ({active_cnt} live)"),
-            };
-            if header_used + tag.width() <= max_hdr {
-                header_spans.push(Span::styled(tag, theme::dim()));
-            }
+            right_badges.push(Span::styled(
+                match data.tool_labels {
+                    ToolLabelStyle::Zh => format!("{active_cnt}并行"),
+                    ToolLabelStyle::Semantic => format!("{active_cnt} live"),
+                },
+                theme::dim(),
+            ));
         }
-        lines.push(Line::from(header_spans));
+        lines.push(build_section_header(
+            data.tool_labels.sidebar_sessions_title(),
+            theme::side_title(),
+            right_badges,
+            w,
+            false,
+            hover_bg,
+        ));
 
-        // 左侧固定 4 列（2 列焦点箭头 + 2 列状态符号），右侧预留状态徽标或时间
-        let content_room = usize::from(w.saturating_sub(4));
-        for s in data.sidebar_sessions.iter().take(10) {
+        // 统一 2 列图标槽（0 列状态圆点，2 列起标题，右侧齐平多语言紧凑时间），默认收束至 6 条（活跃会话全保留）
+        let show_limit = active_cnt.max(MAX_DEFAULT_SESSIONS);
+        let content_room = usize::from(w.saturating_sub(2));
+        for s in data.sidebar_sessions.iter().take(show_limit) {
             let row_idx = lines.len();
             session_marks.push((row_idx, s.session_id.clone()));
             let is_cur = s.is_current;
@@ -334,13 +416,6 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
                 Style::new().bg(hover_bg)
             } else {
                 Style::new()
-            };
-            let focus_lead = if is_cur {
-                Span::styled("❱ ", theme::accent_bold().patch(row_bg))
-            } else if is_hover {
-                Span::styled("› ", theme::accent().patch(row_bg))
-            } else {
-                Span::styled("  ", row_bg)
             };
             let (status_sym, status_sym_style, right_tag, right_style) = match s.status {
                 SessionLiveStatus::WaitingInput => (
@@ -366,7 +441,7 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
                     },
                     match data.tool_labels {
                         ToolLabelStyle::Zh => "运行中".to_string(),
-                        ToolLabelStyle::Semantic => "Running".to_string(),
+                        ToolLabelStyle::Semantic => "Run".to_string(),
                     },
                     theme::accent().patch(row_bg),
                 ),
@@ -377,33 +452,42 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
                     theme::good().patch(row_bg),
                 ),
                 SessionLiveStatus::ActiveIdle { unread_done: false } => {
-                    let t = format_compact_time(&s.updated_at);
+                    let t = format_compact_time_styled(&s.updated_at, data.tool_labels);
                     let tag = if t.is_empty() {
                         data.tool_labels.sidebar_status_tag("idle", None)
                     } else {
                         t
                     };
+                    let dot_style = if is_cur {
+                        theme::accent_bold().patch(row_bg)
+                    } else {
+                        theme::good().patch(row_bg)
+                    };
                     (
                         "● ",
-                        theme::good().patch(row_bg),
+                        dot_style,
                         tag,
-                        if is_hover {
-                            theme::text().patch(row_bg)
-                        } else {
+                        if is_hover || is_cur {
                             theme::dim().patch(row_bg)
+                        } else {
+                            theme::faint().patch(row_bg)
                         },
                     )
                 }
                 SessionLiveStatus::Inactive => {
-                    let t = format_compact_time(&s.updated_at);
+                    let t = format_compact_time_styled(&s.updated_at, data.tool_labels);
                     let tag = if t.is_empty() {
                         data.tool_labels.sidebar_status_tag("inactive", None)
                     } else {
                         t
                     };
                     (
-                        "○ ",
-                        theme::faint().patch(row_bg),
+                        if is_hover { "› " } else { "○ " },
+                        if is_hover {
+                            theme::accent().patch(row_bg)
+                        } else {
+                            theme::faint().patch(row_bg)
+                        },
                         tag,
                         if is_hover {
                             theme::dim().patch(row_bg)
@@ -413,7 +497,14 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
                     )
                 }
             };
-            let title_style = if is_hover || is_cur {
+            let title_style = if is_hover {
+                let s = theme::text().add_modifier(Modifier::BOLD).patch(row_bg);
+                if transparent_hover {
+                    s.add_modifier(Modifier::UNDERLINED)
+                } else {
+                    s
+                }
+            } else if is_cur {
                 theme::text().add_modifier(Modifier::BOLD).patch(row_bg)
             } else {
                 match s.status {
@@ -439,7 +530,6 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
                 let clipped = linebreak::clip(&label, title_room);
                 let pad = content_room.saturating_sub(clipped.width() + tag_w).max(1);
                 vec![
-                    focus_lead,
                     Span::styled(status_sym, status_sym_style),
                     Span::styled(clipped, title_style),
                     Span::styled(" ".repeat(pad), row_bg),
@@ -447,17 +537,20 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
                 ]
             } else {
                 vec![
-                    focus_lead,
                     Span::styled(status_sym, status_sym_style),
-                    Span::styled(linebreak::clip(&label, w.saturating_sub(4)), title_style),
+                    Span::styled(linebreak::clip(&label, w.saturating_sub(2)), title_style),
                 ]
             };
             lines.push(pad_hover_line(spans, w, is_hover, hover_bg));
         }
+        if data.sidebar_sessions.len() > show_limit {
+            lines.push(Line::styled(
+                data.tool_labels
+                    .sidebar_more_count(data.sidebar_sessions.len() - show_limit),
+                theme::faint(),
+            ));
+        }
     }
-
-    // 5. 紧凑用量遥测（合并为 2~3 行置于底部；用户消息跳转已迁至正文顶部右侧 `more` 弹窗）
-    super::sidebar_telemetry::append_usage_section(&mut lines, data);
 
     let max_h = usize::from(inner.height);
     let total_lines = lines.len();
@@ -523,23 +616,60 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
     hits
 }
 
-/// 悬停高亮行时补齐右侧底色到侧边栏净宽，使高亮条左右齐整。
+/// 构造统一的侧边栏双列标题/摘要行（左侧标题，右侧元信息严格右对齐至 `width`）。
 ///
 /// 参数:
-/// - `spans`: 行内片段
-/// - `width`: 侧边栏净宽
+/// - `left_text`: 左侧主标题或摘要文案
+/// - `left_style`: 左侧文字样式
+/// - `right_spans`: 右侧元信息片段集合（为空时仅展示左侧）
+/// - `width`: 侧边栏内容净宽
 /// - `hovered`: 是否处于悬停态
-/// - `bg`: 悬停底色
+/// - `hover_bg`: 悬停底色
 ///
 /// 返回:
-/// - 构造完毕的 `Line`
+/// - 左右双列对齐的 `Line`
+pub(super) fn build_section_header(
+    left_text: &str,
+    left_style: Style,
+    right_spans: Vec<Span<'static>>,
+    width: u16,
+    hovered: bool,
+    hover_bg: Color,
+) -> Line<'static> {
+    let total_w = usize::from(width);
+    let row_bg = if hovered {
+        Style::new().bg(hover_bg)
+    } else {
+        Style::new()
+    };
+    let right_w: usize = right_spans.iter().map(|s| s.content.width()).sum();
+    if right_w == 0 || total_w <= right_w + 4 {
+        return pad_hover_line(
+            vec![Span::styled(linebreak::clip(left_text, width), left_style)],
+            width,
+            hovered,
+            hover_bg,
+        );
+    }
+    let left_room = total_w.saturating_sub(right_w + 1).max(3) as u16;
+    let clipped = linebreak::clip(left_text, left_room);
+    let pad = total_w.saturating_sub(clipped.width() + right_w).max(1);
+    let mut spans = vec![
+        Span::styled(clipped, left_style),
+        Span::styled(" ".repeat(pad), row_bg),
+    ];
+    spans.extend(right_spans);
+    pad_hover_line(spans, width, hovered, hover_bg)
+}
+
+/// 悬停高亮行时补齐右侧底色到侧边栏净宽，使高亮条左右齐整。
 pub(super) fn pad_hover_line(
     mut spans: Vec<Span<'static>>,
     width: u16,
     hovered: bool,
-    bg: ratatui::style::Color,
+    bg: Color,
 ) -> Line<'static> {
-    if hovered {
+    if hovered && bg != Color::Reset {
         let used: usize = spans.iter().map(|s| s.content.width()).sum();
         let pad = usize::from(width).saturating_sub(used);
         if pad > 0 {

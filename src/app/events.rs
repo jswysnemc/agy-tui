@@ -136,6 +136,9 @@ impl App {
             }
             AcpEvent::ElicitationRequested(req) => {
                 if let Some(fg_req) = self.route_background_elicitation(req) {
+                    let pending_record =
+                        crate::transcript::QuestionRecord::pending_from_request(&fg_req);
+                    self.transcript.attach_pending_question(pending_record);
                     let state = super::ElicitationState::new(fg_req);
                     self.elicitation = Some(state);
                     self.sync_wechat_state();

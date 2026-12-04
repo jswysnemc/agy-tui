@@ -64,8 +64,20 @@ pub fn format_relative_time(raw: &str) -> String {
     }
 }
 
-/// 紧凑版相对时间（专供右侧边栏窄列展示，宽度控制在 4~6 列：如 `刚刚`、`3分前`、`2时前`、`昨天`、`5天前`、`11-20`）。
+/// 紧凑版相对时间（专供右侧边栏窄列展示，默认中文风格）。
 pub fn format_compact_time(raw: &str) -> String {
+    format_compact_time_styled(raw, crate::ui::rows::ToolLabelStyle::Zh)
+}
+
+/// 按当前语义语言风格格式化极简相对时间（英文 `now`/`21m`/`2h`/`1d`/`11-20`，中文 `刚刚`/`21分`/`2时`/`昨天`/`5天`/`11-20`）。
+///
+/// 参数:
+/// - `raw`: 原始时间戳字符串
+/// - `style`: 工具与侧栏语言风格
+///
+/// 返回:
+/// - 占用 2~5 列的紧凑时间字符串，无法解析时返回空串
+pub fn format_compact_time_styled(raw: &str, style: crate::ui::rows::ToolLabelStyle) -> String {
     let Some(ts) = parse_timestamp_secs(raw) else {
         return String::new();
     };
@@ -74,25 +86,52 @@ pub fn format_compact_time(raw: &str) -> String {
         return String::new();
     };
     let diff = now.timestamp().saturating_sub(ts);
+    let is_en = style == crate::ui::rows::ToolLabelStyle::Semantic;
     if diff < 60 {
-        "刚刚".to_string()
+        if is_en { "now" } else { "刚刚" }.to_string()
     } else if diff < 3600 {
-        format!("{}分前", diff / 60)
+        let mins = diff / 60;
+        if is_en { format!("{mins}m") } else { format!("{mins}分") }
     } else if diff < 24 * 3600 && dt.date_naive() == now.date_naive() {
-        format!("{}时前", diff / 3600)
+        let hrs = diff / 3600;
+        if is_en { format!("{hrs}h") } else { format!("{hrs}时") }
     } else {
         let days = now.date_naive().signed_duration_since(dt.date_naive()).num_days();
         if days <= 0 {
-            format!("{}时前", (diff / 3600).max(1))
+            let hrs = (diff / 3600).max(1);
+            if is_en { format!("{hrs}h") } else { format!("{hrs}时") }
         } else if days == 1 {
-            "昨天".to_string()
+            if is_en { "1d" } else { "昨天" }.to_string()
         } else if days < 30 {
-            format!("{days}天前")
+            if is_en { format!("{days}d") } else { format!("{days}天") }
         } else if dt.year() == now.year() {
             dt.format("%m-%d").to_string()
         } else {
             dt.format("%y-%m").to_string()
         }
+    }
+}
+
+/// 紧凑 Token 数值格式：10k 以上取整省略小数位（如 `210k`、`1M`），用于底栏与侧边栏用量降噪。
+///
+/// 参数:
+/// - `n`: Token 数量
+///
+/// 返回:
+/// - 精简后的数值字符串
+pub fn format_compact_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        let m = n as f64 / 1_000_000.0;
+        let s = format!("{m:.1}");
+        format!("{}M", s.strip_suffix(".0").unwrap_or(&s))
+    } else if n >= 10_000 {
+        format!("{}k", (n + 500) / 1_000)
+    } else if n >= 1_000 {
+        let k = n as f64 / 1_000.0;
+        let s = format!("{k:.1}");
+        format!("{}k", s.strip_suffix(".0").unwrap_or(&s))
+    } else {
+        n.to_string()
     }
 }
 

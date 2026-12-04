@@ -1,4 +1,4 @@
-//! 主视图顶部黏性用户消息条与顶部右侧 `more` 消息跳转入口（独立导航着色，避免与正文消息混淆）。
+//! 主视图顶部黏性用户消息条、顶部右侧 `more` 消息跳转入口与侧边栏显隐切换按钮。
 
 use std::collections::HashMap;
 
@@ -16,25 +16,19 @@ use crate::transcript::{EntryKind, Transcript};
 use super::HoverTarget;
 use super::rows::ToolLabelStyle;
 
-/// 顶部黏性用户消息条与右侧 `more` 弹窗入口的鼠标命中热区。
+/// 顶部黏性用户消息条、右侧 `more` 弹窗入口与侧边栏开关按钮的鼠标命中热区。
 #[derive(Default, Debug, Clone)]
 pub struct StickyPromptHit {
-    /// 点击跳转至黏性用户消息的热区（不含右侧 `more` 按钮）
+    /// 点击跳转至黏性用户消息的热区（不含右侧 `more` 与侧栏开关按钮）
     pub area: Rect,
     pub entry_id: Option<u64>,
     /// 顶部右侧 `more` / `更多` 按钮热区（点击弹出全部用户消息跳转弹窗）
     pub more_area: Rect,
+    /// 顶部最右侧侧边栏显隐切换小按钮热区（`[◂]` 开启 / `[▸]` 收起）
+    pub sidebar_toggle_area: Rect,
 }
 
-/// 构造顶部右侧 `more` 导航徽标的视觉片段与占用列宽（使用 `picked` 专属导航色与胶囊/方括号形态，与正文消息严格区分）。
-///
-/// 参数:
-/// - `label`: 文本标签（如 `more (11) ▾` / `更多 (11) ▾`）
-/// - `hovered`: 当前是否处于悬停态
-/// - `on_sticky_bar`: 是否嵌入在黏性条上（不透明主题下使用更高一层底色区分胶囊）
-///
-/// 返回:
-/// - `(渲染片段列表, 总显示列宽)`
+/// 构造顶部右侧 `more` 导航徽标的视觉片段与占用列宽（使用 `picked` 专属导航色与胶囊/方括号形态）。
 fn build_more_badge_spans(
     label: String,
     hovered: bool,
@@ -74,15 +68,58 @@ fn build_more_badge_spans(
     (vec![Span::styled(padded, style)], total)
 }
 
-/// 解析当前视口上方最近一条已滚出的用户消息（直接按 `entry_start < scroll` 判定，避免回合分隔空行导致闪烁消失）。
+/// 构造顶部最右侧侧边栏开关小按钮片段（关闭态 `◂` 主色引导开启，开启态 `▸` 柔和收起，悬停反白）。
 ///
 /// 参数:
-/// - `transcript`: 当前会话记录
-/// - `entry_starts`: 各条目在正文渲染行中的起始行号映射
-/// - `scroll`: 当前视口顶部行偏移
+/// - `is_open`: 当前侧边栏是否处于开启状态
+/// - `hovered`: 当前是否悬停在该按钮上
+/// - `on_sticky_bar`: 是否位于顶部黏性条内部
 ///
 /// 返回:
-/// - 存在已滚出视口顶部的用户消息时返回 `Some((entry_id, 用户消息原文))`，否则返回 `None`
+/// - `(渲染片段列表, 固定 3 列宽度)`
+fn build_sidebar_toggle_spans(
+    is_open: bool,
+    hovered: bool,
+    on_sticky_bar: bool,
+) -> (Vec<Span<'static>>, usize) {
+    let p = theme::palette();
+    let transparent = p.surface == Color::Reset;
+    let sym = if is_open { "▸" } else { "◂" };
+    let fg_style = if is_open {
+        theme::dim()
+    } else {
+        theme::accent_bold()
+    };
+    if transparent {
+        if hovered {
+            return (
+                vec![Span::styled(format!("[{sym}]"), theme::picked_bar())],
+                3,
+            );
+        }
+        return (
+            vec![
+                Span::styled("[", theme::faint()),
+                Span::styled(sym, fg_style),
+                Span::styled("]", theme::faint()),
+            ],
+            3,
+        );
+    }
+    let style = if hovered {
+        theme::picked_bar()
+    } else {
+        let chip_bg = if on_sticky_bar {
+            p.row_focus_bg
+        } else {
+            p.surface
+        };
+        fg_style.bg(chip_bg)
+    };
+    (vec![Span::styled(format!(" {sym} "), style)], 3)
+}
+
+/// 解析当前视口上方最近一条已滚出的用户消息（直接按 `entry_start < scroll` 判定，避免回合分隔空行导致闪烁消失）。
 pub(super) fn resolve<'a>(
     transcript: &'a Transcript,
     entry_starts: &HashMap<u64, usize>,
@@ -108,7 +145,7 @@ pub(super) fn resolve<'a>(
     None
 }
 
-/// 【主视图】【顶部黏性用户条】在主栏顶部单行渲染滚出视口的上条用户消息，并在最右侧附带专属导航着色的 `↑ Jump` 与 `more` 胶囊入口。
+/// 【主视图】【顶部黏性用户条】在主栏顶部单行渲染滚出视口的上条用户消息，并在最右侧附带 `↑ Jump`、`more` 与侧栏开关按钮。
 ///
 /// 参数:
 /// - `frame`: 当前渲染帧
@@ -116,11 +153,12 @@ pub(super) fn resolve<'a>(
 /// - `entry_id`: 关联用户消息条目 ID
 /// - `raw_text`: 用户消息原始文本
 /// - `user_prompt_count`: 当前会话的用户消息总数
+/// - `sidebar_toggle`: 宽屏可切换侧边栏时传入 `Some(当前是否开启)`，窄屏不支持侧栏时传 `None`
 /// - `tool_labels`: 当前语义语言风格
 /// - `hover`: 当前鼠标悬停目标
 ///
 /// 返回:
-/// - 包含跳转热区与 `more` 按钮热区的 `StickyPromptHit`
+/// - 包含跳转热区、`more` 按钮热区与侧栏开关热区的 `StickyPromptHit`
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     frame: &mut Frame,
@@ -128,6 +166,7 @@ pub(super) fn draw(
     entry_id: u64,
     raw_text: &str,
     user_prompt_count: usize,
+    sidebar_toggle: Option<bool>,
     tool_labels: ToolLabelStyle,
     hover: &HoverTarget,
 ) -> StickyPromptHit {
@@ -150,6 +189,7 @@ pub(super) fn draw(
     let transparent = p.surface == Color::Reset;
     let is_prompt_hover = matches!(hover, HoverTarget::StickyUserPrompt(id) if *id == entry_id);
     let is_more_hover = matches!(hover, HoverTarget::TopMore);
+    let is_toggle_hover = matches!(hover, HoverTarget::SidebarToggle);
     let base_bg = if transparent {
         Style::new()
     } else {
@@ -170,19 +210,24 @@ pub(super) fn draw(
     } else {
         theme::dim().patch(base_bg)
     };
-    // 顶部右侧 `↑ Jump` 采用专属 `accent` 导航色，悬停反白为 `picked_bar`，与灰色消息正文严格区分
     let jump_style = if is_prompt_hover {
         theme::picked_bar()
     } else {
         theme::accent().patch(base_bg)
     };
 
-    // 2. 右侧布局：`↑ Jump  [more (N) ▾]`（窄屏自动省略 `↑ Jump` 与计数，确保 `more` 始终清晰可达）
+    // 2. 右侧控件组合：`↑ Jump [more (N) ▾] [◂]`，按宽度逐级退化优先保住侧栏开关与 `more`
     let total_w = usize::from(area.width);
-    let compact_more = total_w < 50;
+    let toggle_part = sidebar_toggle
+        .filter(|_| total_w >= 16)
+        .map(|is_open| build_sidebar_toggle_spans(is_open, is_toggle_hover, true));
+    let toggle_w = toggle_part.as_ref().map_or(0, |(_, w)| *w);
+
+    let compact_more = total_w < 54;
     let more_label = tool_labels.top_more_label(user_prompt_count, compact_more);
     let (more_spans, more_w) = build_more_badge_spans(more_label, is_more_hover, true);
-    let show_more = user_prompt_count > 0 && total_w >= more_w + 10;
+    let more_need = more_w + usize::from(toggle_w > 0);
+    let show_more = user_prompt_count > 0 && total_w >= toggle_w + more_need + 10;
 
     let jump_text = if transparent {
         tool_labels.sticky_jump_hint().to_string()
@@ -190,21 +235,21 @@ pub(super) fn draw(
         format!(" {} ", tool_labels.sticky_jump_hint())
     };
     let jump_w = jump_text.width();
-    let sep_w = 1usize;
-    let show_jump = if show_more {
-        total_w >= jump_w + sep_w + more_w + 18
-    } else {
-        total_w >= jump_w + 16
-    };
-
-    let right_content_w = if show_more && show_jump {
-        jump_w + sep_w + more_w
+    let right_tail_w = if show_more && toggle_w > 0 {
+        more_w + 1 + toggle_w
     } else if show_more {
         more_w
+    } else {
+        toggle_w
+    };
+    let show_jump = total_w >= jump_w + usize::from(right_tail_w > 0) + right_tail_w + 16;
+
+    let right_content_w = if show_jump && right_tail_w > 0 {
+        jump_w + 1 + right_tail_w
     } else if show_jump {
         jump_w
     } else {
-        0
+        right_tail_w
     };
     let right_reserved = if right_content_w > 0 {
         right_content_w + 2
@@ -225,61 +270,138 @@ pub(super) fn draw(
     }
     if show_jump {
         spans.push(Span::styled(jump_text, jump_style));
-        if show_more {
+        if right_tail_w > 0 {
             spans.push(Span::styled(" ", base_bg));
         }
     }
-    let more_area = if show_more {
+    if show_more {
         spans.extend(more_spans);
-        let mw = u16::try_from(more_w).unwrap_or(0).min(area.width);
-        Rect::new(area.right().saturating_sub(mw), area.y, mw, 1)
+        if toggle_w > 0 {
+            spans.push(Span::styled(" ", base_bg));
+        }
+    }
+    if let Some((toggle_spans, _)) = toggle_part {
+        spans.extend(toggle_spans);
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+
+    // 3. 精确切分三个不重叠热区：侧栏开关（最右） <- more 按钮 <- 黏性条跳转（左侧）
+    let mut cursor_right = area.right();
+    let sidebar_toggle_area = if toggle_w > 0 {
+        let tw = u16::try_from(toggle_w).unwrap_or(0).min(area.width);
+        cursor_right = cursor_right.saturating_sub(tw);
+        Rect::new(cursor_right, area.y, tw, 1)
     } else {
         Rect::default()
     };
-
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
-    let prompt_w = if more_area.width > 0 {
-        more_area.x.saturating_sub(area.x)
+    let more_area = if show_more {
+        if toggle_w > 0 {
+            cursor_right = cursor_right.saturating_sub(1);
+        }
+        let mw = u16::try_from(more_w).unwrap_or(0).min(cursor_right.saturating_sub(area.x));
+        cursor_right = cursor_right.saturating_sub(mw);
+        Rect::new(cursor_right, area.y, mw, 1)
     } else {
-        area.width
+        Rect::default()
     };
+    let prompt_w = cursor_right.saturating_sub(area.x);
     StickyPromptHit {
         area: Rect::new(area.x, area.y, prompt_w, 1),
         entry_id: Some(entry_id),
         more_area,
+        sidebar_toggle_area,
     }
 }
 
-/// 【主视图】【顶部右侧 more 入口】未展示黏性条时，在主栏顶部最右侧渲染独立专属导航着色的 `more` 胶囊按钮。
+/// 【主视图】【顶部右侧工具组】未展示黏性条时，在主栏顶部最右侧渲染独立 `more` 胶囊与侧边栏开关按钮。
 ///
 /// 参数:
 /// - `frame`: 当前渲染帧
 /// - `area`: 顶部行矩形（单行）
 /// - `user_prompt_count`: 当前会话用户消息总数
+/// - `sidebar_toggle`: 宽屏可切换侧边栏时传入 `Some(当前是否开启)`，否则 `None`
 /// - `tool_labels`: 当前语义语言风格
 /// - `hover`: 当前鼠标悬停目标
 ///
 /// 返回:
-/// - `more` 按钮点击热区；无用户消息或宽度不足时返回默认空 `Rect`
-pub(super) fn draw_top_more(
+/// - 包含 `more_area` 与 `sidebar_toggle_area` 的 `StickyPromptHit`
+pub(super) fn draw_top_controls(
     frame: &mut Frame,
     area: Rect,
     user_prompt_count: usize,
+    sidebar_toggle: Option<bool>,
     tool_labels: ToolLabelStyle,
     hover: &HoverTarget,
-) -> Rect {
-    if user_prompt_count == 0 || area.width < 10 || area.height == 0 {
-        return Rect::default();
+) -> StickyPromptHit {
+    if area.width < 6 || area.height == 0 {
+        return StickyPromptHit::default();
     }
-    let compact = area.width < 26;
-    let label = tool_labels.top_more_label(user_prompt_count, compact);
-    let is_hover = matches!(hover, HoverTarget::TopMore);
-    let (spans, total_w) = build_more_badge_spans(label, is_hover, false);
-    let hit_w = u16::try_from(total_w).unwrap_or(0).min(area.width);
-    if hit_w == 0 {
-        return Rect::default();
+    let total_w = usize::from(area.width);
+    let is_more_hover = matches!(hover, HoverTarget::TopMore);
+    let is_toggle_hover = matches!(hover, HoverTarget::SidebarToggle);
+
+    let toggle_part = sidebar_toggle.map(|is_open| build_sidebar_toggle_spans(is_open, is_toggle_hover, false));
+    let toggle_w = toggle_part.as_ref().map_or(0, |(_, w)| *w);
+
+    let compact = total_w < 30;
+    let more_part = if user_prompt_count > 0 {
+        let label = tool_labels.top_more_label(user_prompt_count, compact);
+        let (spans, w) = build_more_badge_spans(label, is_more_hover, false);
+        let need = w + toggle_w + usize::from(toggle_w > 0);
+        (need <= total_w).then_some((spans, w))
+    } else {
+        None
+    };
+
+    let mut spans = Vec::new();
+    let mut group_w = 0usize;
+    let more_w = more_part.as_ref().map_or(0, |(_, w)| *w);
+    if let Some((more_spans, w)) = more_part {
+        spans.extend(more_spans);
+        group_w += w;
+        if toggle_w > 0 {
+            spans.push(Span::raw(" "));
+            group_w += 1;
+        }
     }
-    let hit = Rect::new(area.right().saturating_sub(hit_w), area.y, hit_w, 1);
-    frame.render_widget(Paragraph::new(Line::from(spans)), hit);
-    hit
+    if let Some((toggle_spans, w)) = toggle_part
+        && group_w + w <= total_w
+    {
+        spans.extend(toggle_spans);
+        group_w += w;
+    }
+    if group_w == 0 {
+        return StickyPromptHit::default();
+    }
+
+    let gw = u16::try_from(group_w).unwrap_or(0).min(area.width);
+    let group_rect = Rect::new(area.right().saturating_sub(gw), area.y, gw, 1);
+    frame.render_widget(Paragraph::new(Line::from(spans)), group_rect);
+
+    let mut cursor_right = group_rect.right();
+    let sidebar_toggle_area = if toggle_w > 0 {
+        let tw = u16::try_from(toggle_w).unwrap_or(0).min(gw);
+        cursor_right = cursor_right.saturating_sub(tw);
+        Rect::new(cursor_right, area.y, tw, 1)
+    } else {
+        Rect::default()
+    };
+    let more_area = if more_w > 0 {
+        if toggle_w > 0 {
+            cursor_right = cursor_right.saturating_sub(1);
+        }
+        let mw = u16::try_from(more_w).unwrap_or(0).min(cursor_right.saturating_sub(group_rect.x));
+        cursor_right = cursor_right.saturating_sub(mw);
+        Rect::new(cursor_right, area.y, mw, 1)
+    } else {
+        Rect::default()
+    };
+
+    StickyPromptHit {
+        area: Rect::default(),
+        entry_id: None,
+        more_area,
+        sidebar_toggle_area,
+    }
 }

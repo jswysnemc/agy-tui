@@ -181,16 +181,7 @@ impl App {
                 true
             }
             "sidebar" => {
-                self.show_sidebar = !self.show_sidebar;
-                self.save_prefs();
-                self.toast(
-                    if self.show_sidebar {
-                        "已开启右侧边栏"
-                    } else {
-                        "已隐藏右侧边栏"
-                    },
-                    false,
-                );
+                self.toggle_sidebar();
                 true
             }
             "todo" => {
@@ -326,6 +317,20 @@ impl App {
         } else {
             self.toast("用法: /tools [zh|en|semantic|toggle]", true);
         }
+    }
+
+    /// 切换右侧边栏显隐并持久化到用户偏好（供 `/sidebar`、顶部开关按钮与快捷键共用）。
+    pub(super) fn toggle_sidebar(&mut self) {
+        self.show_sidebar = !self.show_sidebar;
+        self.save_prefs();
+        self.toast(
+            if self.show_sidebar {
+                "已开启右侧边栏"
+            } else {
+                "已隐藏右侧边栏"
+            },
+            false,
+        );
     }
 
     /// 切换工具描述风格、持久化用户偏好并提示生效。

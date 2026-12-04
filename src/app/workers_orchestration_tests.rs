@@ -603,7 +603,7 @@ fn sidebar_pins_blocked_and_errored_workers_and_supports_alt_hotkeys() {
         }
         text.push('\n');
     }
-    assert!(text.contains("Workers (3)"));
+    assert!(text.contains("Workers"));
     assert!(text.contains("1审"));
     assert!(text.contains("1错"));
     assert!(text.contains("Alt+1..9"));

@@ -37,7 +37,7 @@ pub(super) fn append_workers_section(
         return;
     }
 
-    // 1. 顶部常驻总览锚点（如 `Workers (4) · 2跑 · 1审 · 1错 · 1完`）
+    // 1. 顶部统一双列总览锚点（左 `Workers`，右对齐状态汇总徽标与总数）
     lines.push(Line::default());
     let waiting_cnt = workers
         .iter()
@@ -59,18 +59,18 @@ pub(super) fn append_workers_section(
         })
         .count();
 
-    let mut header_spans = vec![Span::styled(
-        format!("Workers ({})", workers.len()),
-        theme::side_title(),
-    )];
-    let mut header_used = format!("Workers ({})", workers.len()).width();
-    let max_header_w = usize::from(w);
+    let mut right_spans: Vec<Span<'static>> = Vec::new();
+    let mut right_used = 0usize;
+    let max_right = usize::from(w).saturating_sub(9);
     let mut push_badge = |text: String, style: Style| {
-        let need = 3 + text.width();
-        if header_used + need <= max_header_w {
-            header_spans.push(Span::styled(" · ", theme::faint()));
-            header_spans.push(Span::styled(text, style));
-            header_used += need;
+        let sep_w = if right_spans.is_empty() { 0 } else { 3 };
+        if right_used + sep_w + text.width() <= max_right {
+            if sep_w > 0 {
+                right_spans.push(Span::styled(" · ", theme::faint()));
+                right_used += sep_w;
+            }
+            right_used += text.width();
+            right_spans.push(Span::styled(text, style));
         }
     };
     if waiting_cnt > 0 {
@@ -91,7 +91,17 @@ pub(super) fn append_workers_section(
     if done_cnt > 0 && (running_cnt > 0 || waiting_cnt > 0 || error_cnt > 0) {
         push_badge(tool_labels.sidebar_badge_done(done_cnt), theme::dim());
     }
-    lines.push(Line::from(header_spans));
+    if right_spans.is_empty() {
+        right_spans.push(Span::styled(workers.len().to_string(), theme::dim()));
+    }
+    lines.push(super::sidebar::build_section_header(
+        "Workers",
+        theme::side_title(),
+        right_spans,
+        w,
+        false,
+        hover_bg,
+    ));
 
     let content_room = usize::from(w.saturating_sub(4));
     for (idx, item) in workers.iter().take(10).enumerate() {
@@ -187,7 +197,14 @@ pub(super) fn append_workers_section(
             }
         };
 
-        let title_style = if is_hover || is_cur {
+        let title_style = if is_hover {
+            let s = theme::text().add_modifier(Modifier::BOLD).patch(row_bg);
+            if hover_bg == Color::Reset {
+                s.add_modifier(Modifier::UNDERLINED)
+            } else {
+                s
+            }
+        } else if is_cur {
             theme::text().add_modifier(Modifier::BOLD).patch(row_bg)
         } else if item.status == SessionLiveStatus::WaitingInput && !item.closed {
             theme::warn().add_modifier(Modifier::BOLD).patch(row_bg)

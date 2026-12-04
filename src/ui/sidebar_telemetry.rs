@@ -1,6 +1,6 @@
 //! 侧边栏待办（Todos）、上下文进度条与紧凑用量遥测区块渲染。
 
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::linebreak;
@@ -9,9 +9,10 @@ use crate::todo::{self, TodoStatus};
 use crate::transcript::format_short;
 
 use super::HoverTarget;
-use super::sidebar::{SidebarData, pad_hover_line};
+use super::format::format_compact_tokens;
+use super::sidebar::{SidebarData, build_section_header, pad_hover_line};
 
-/// 追加侧边栏待办（Todos）区块：即使左侧停靠条收起为单行，右侧侧边栏仍始终保持多行步骤排版。
+/// 追加侧边栏待办（Todos）区块：保持多行步骤排版，标题恒定 `side_title` 并右对齐状态计数，图标统一对齐 0 列。
 ///
 /// 参数:
 /// - `lines`: 侧边栏行缓冲
@@ -31,7 +32,7 @@ pub(super) fn append_todos_section(
         return None;
     }
 
-    // 1. 构建标题与完成进度计数
+    // 1. 统一左标题 + 右对齐计数（完成态仅右侧计数染绿，避免整行标题抢夺视觉焦点）
     lines.push(Line::default());
     let todo_start = lines.len();
     let todo_hover = matches!(data.hover, HoverTarget::SidebarTodo);
@@ -43,31 +44,42 @@ pub(super) fn append_todos_section(
     let counts = todo::count_items(&data.transcript.latest_plan);
     let all_done = counts.all_done();
     let title_style = if todo_hover {
-        theme::accent_bold().patch(row_bg)
-    } else if all_done {
-        theme::good()
+        let s = theme::accent_bold().patch(row_bg);
+        if hover_bg == Color::Reset {
+            s.add_modifier(Modifier::UNDERLINED)
+        } else {
+            s
+        }
     } else {
         theme::side_title()
     };
-    let count_style = if all_done {
-        theme::good().patch(row_bg)
-    } else if counts.failed > 0 {
-        theme::error().patch(row_bg)
+    let (right_text, right_style) = if todo_hover {
+        (
+            data.tool_labels.sidebar_hover_action("jump").to_string(),
+            theme::accent().patch(row_bg),
+        )
     } else {
-        theme::accent().patch(row_bg)
+        let style = if all_done {
+            theme::good()
+        } else if counts.failed > 0 {
+            theme::error()
+        } else {
+            theme::accent()
+        };
+        (format!("{}/{}", counts.finished(), counts.total), style)
     };
-    let head_spans = vec![
-        Span::styled(data.tool_labels.plan_title(), title_style),
-        Span::styled(
-            format!(" ({}/{})", counts.finished(), counts.total),
-            count_style,
-        ),
-    ];
-    lines.push(pad_hover_line(head_spans, w, todo_hover, hover_bg));
+    lines.push(build_section_header(
+        data.tool_labels.plan_title(),
+        title_style,
+        vec![Span::styled(right_text, right_style)],
+        w,
+        todo_hover,
+        hover_bg,
+    ));
 
-    // 2. 侧边栏始终保持多行滑动窗口步骤展示，悬停时仅叠加底色以保留 Failed/Completed 原语义色
+    // 2. 多行滑动窗口步骤展示，图标对齐 0 列、文字对齐 2 列（与 Subagents/Sessions 共用唯一基准线）
     let (window, above, below) = todo::visible_window(&data.transcript.latest_plan, 6);
-    let text_room = w.saturating_sub(4).max(4);
+    let text_room = w.saturating_sub(2).max(4);
     if above > 0 {
         lines.push(pad_hover_line(
             vec![Span::styled(
@@ -83,10 +95,13 @@ pub(super) fn append_todos_section(
         let st = todo::parse_status(&item.status);
         let (sym, sym_style, text_style) =
             todo::status_visual(st, data.busy && st == TodoStatus::InProgress, data.tick);
-        let shown_text_style = text_style.patch(row_bg);
+        let shown_text_style = if all_done && !todo_hover {
+            theme::dim().patch(row_bg)
+        } else {
+            text_style.patch(row_bg)
+        };
         lines.push(pad_hover_line(
             vec![
-                Span::styled("  ", row_bg),
                 Span::styled(format!("{sym} "), sym_style.patch(row_bg)),
                 Span::styled(linebreak::clip(&item.content, text_room), shown_text_style),
             ],
@@ -110,7 +125,7 @@ pub(super) fn append_todos_section(
     Some((todo_start, lines.len()))
 }
 
-/// 追加侧边栏上下文窗口占用区块（含 75% 告警与 90% 危险阶梯染色，适配当前语义语言风格）。
+/// 追加侧边栏上下文窗口占用区块（保持默认 `427.6k / 1M · 40.8%` 与 `▰`/`▱` 进度条，悬停右侧提示详情入口）。
 ///
 /// 参数:
 /// - `lines`: 侧边栏行缓冲
@@ -133,21 +148,38 @@ pub(super) fn append_context_section(
     lines.push(Line::default());
     let ctx_start = lines.len();
     let ctx_hover = matches!(data.hover, HoverTarget::SidebarContext);
+    let row_bg = if ctx_hover {
+        Style::new().bg(hover_bg)
+    } else {
+        Style::new()
+    };
     let ctx_title_style = if ctx_hover {
-        theme::accent_bold().bg(hover_bg)
+        let s = theme::accent_bold().patch(row_bg);
+        if hover_bg == Color::Reset {
+            s.add_modifier(Modifier::UNDERLINED)
+        } else {
+            s
+        }
     } else {
         theme::side_title()
     };
     let ctx_meta_style = if ctx_hover {
-        theme::text().bg(hover_bg)
+        theme::text().patch(row_bg)
     } else {
         theme::dim()
     };
-    lines.push(pad_hover_line(
+    let right_spans = if ctx_hover {
         vec![Span::styled(
-            data.tool_labels.sidebar_context_title(),
-            ctx_title_style,
-        )],
+            data.tool_labels.sidebar_hover_action("status"),
+            theme::accent().patch(row_bg),
+        )]
+    } else {
+        Vec::new()
+    };
+    lines.push(build_section_header(
+        data.tool_labels.sidebar_context_title(),
+        ctx_title_style,
+        right_spans,
         w,
         ctx_hover,
         hover_bg,
@@ -170,11 +202,6 @@ pub(super) fn append_context_section(
     let raw_filled = ((used as f64 / win.max(1) as f64) * bar_w as f64).round() as usize;
     let filled = if used > 0 { raw_filled.max(1) } else { 0 }.min(bar_w);
     let empty = bar_w.saturating_sub(filled);
-    let bar_pad = if ctx_hover {
-        Style::new().bg(hover_bg)
-    } else {
-        Style::new()
-    };
     let bar_fill_style = if pct >= 90.0 {
         theme::error()
     } else if pct >= 75.0 {
@@ -184,9 +211,9 @@ pub(super) fn append_context_section(
     };
     lines.push(pad_hover_line(
         vec![
-            Span::styled("  ", bar_pad),
-            Span::styled("▰".repeat(filled), bar_fill_style.patch(bar_pad)),
-            Span::styled("▱".repeat(empty), theme::faint().patch(bar_pad)),
+            Span::styled("  ", row_bg),
+            Span::styled("▰".repeat(filled), bar_fill_style.patch(row_bg)),
+            Span::styled("▱".repeat(empty), theme::faint().patch(row_bg)),
         ],
         w,
         ctx_hover,
@@ -196,12 +223,17 @@ pub(super) fn append_context_section(
     Some((ctx_start, lines.len()))
 }
 
-/// 追加侧边栏底部的紧凑用量遥测区块（总计、缓存命中率及输入输出统计，适配语义语言风格）。
+/// 追加紧凑用量遥测区块（紧邻上下文成组展示：左标题 + 右对齐缓存命中率，次行左输入输出 + 右总计）。
 ///
 /// 参数:
 /// - `lines`: 侧边栏行缓冲
 /// - `data`: 侧边栏只读状态快照
-pub(super) fn append_usage_section(lines: &mut Vec<Line<'static>>, data: &SidebarData<'_>) {
+/// - `w`: 侧边栏内容净宽
+pub(super) fn append_usage_section(
+    lines: &mut Vec<Line<'static>>,
+    data: &SidebarData<'_>,
+    w: u16,
+) {
     let total_io = data.transcript.total_input + data.transcript.total_output;
     if total_io == 0 {
         return;
@@ -209,27 +241,41 @@ pub(super) fn append_usage_section(lines: &mut Vec<Line<'static>>, data: &Sideba
 
     lines.push(Line::default());
     let denom = data.transcript.total_input + data.transcript.total_cached_read;
-    let cache_suffix = if denom > 0 && data.transcript.total_cached_read > 0 {
+    let total_all = format_compact_tokens(total_io + data.transcript.total_cached_read);
+    let right_header = if denom > 0 && data.transcript.total_cached_read > 0 {
         let hit = (data.transcript.total_cached_read * 100) / denom;
-        format!(" · {}", data.tool_labels.cache_hit_label(hit, false))
+        let hit_style = if hit >= 50 { theme::good() } else { theme::dim() };
+        vec![Span::styled(
+            data.tool_labels.cache_hit_label(hit, false),
+            hit_style,
+        )]
     } else {
-        String::new()
+        vec![Span::styled(total_all.clone(), theme::dim())]
     };
-    lines.push(Line::from(vec![
-        Span::styled(data.tool_labels.sidebar_usage_title(), theme::side_title()),
-        Span::styled(
-            format!(
-                " · {}{cache_suffix}",
-                format_short(total_io + data.transcript.total_cached_read)
-            ),
-            theme::dim(),
-        ),
-    ]));
-    lines.push(Line::styled(
-        data.tool_labels.sidebar_usage_io(
-            &format_short(data.transcript.total_input),
-            &format_short(data.transcript.total_output),
-        ),
+    lines.push(build_section_header(
+        data.tool_labels.sidebar_usage_title(),
+        theme::side_title(),
+        right_header,
+        w,
+        false,
+        Color::Reset,
+    ));
+
+    let io_left = data.tool_labels.sidebar_usage_io(
+        &format_compact_tokens(data.transcript.total_input),
+        &format_compact_tokens(data.transcript.total_output),
+    );
+    let right_total = if denom > 0 && data.transcript.total_cached_read > 0 {
+        vec![Span::styled(total_all, theme::faint())]
+    } else {
+        Vec::new()
+    };
+    lines.push(build_section_header(
+        &io_left,
         theme::dim(),
+        right_total,
+        w,
+        false,
+        Color::Reset,
     ));
 }

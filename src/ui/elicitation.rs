@@ -9,57 +9,47 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::acp::ElicitationFieldKind;
 use crate::app::ElicitationState;
-use crate::linebreak;
 use crate::theme;
 
 use super::HoverTarget;
+use super::elicitation_layout::{build_body, compute_scroll_offset};
 use super::overlay_hits::{ElicitationHits, OverlayFooterAction, build_right_hint_line};
 
-/// 计算提问抽屉在当前主栏高度下应占用的合理行数。
+/// 计算提问抽屉在当前内容列宽与主栏高度下的合理外框高度（基于真实折行行数，最高可用约 75% 主栏高度）。
 ///
 /// 参数:
 /// - `state`: 活跃中的提问状态
+/// - `drawer_w`: 抽屉外框列宽（含左右边框）
 /// - `max_h`: 主栏最大可用高度
 ///
 /// 返回:
 /// - 抽屉边框总高度（含上下边框）
-pub fn drawer_height(state: &ElicitationState, max_h: u16) -> u16 {
-    let body_rows = if state.req.mode == "url" || state.req.fields.is_empty() {
-        4u16
-    } else {
-        let active = state.active_field.min(state.req.fields.len() - 1);
-        let field = &state.req.fields[active];
-        let mut rows = 2u16; // 问题标题 + 空行
-        if state.req.fields.len() > 1 {
-            rows += 1; // 多题页签条
-        }
-        if !field.description.is_empty() {
-            rows += 1;
-        }
-        rows += match &field.kind {
-            ElicitationFieldKind::SingleSelect(opts)
-            | ElicitationFieldKind::MultiSelect { options: opts, .. } => {
-                opts.len() as u16 + u16::from(field.other_key.is_some())
-            }
-            ElicitationFieldKind::Boolean { .. } => 2,
-            ElicitationFieldKind::Text { .. } | ElicitationFieldKind::Number { .. } => 2,
-        };
-        rows
-    };
-    (body_rows + 2)
-        .clamp(7, (max_h / 2).max(7))
-        .min(max_h.saturating_sub(3).max(5))
+pub fn drawer_height(state: &ElicitationState, drawer_w: u16, max_h: u16) -> u16 {
+    let inner_w = drawer_w.saturating_sub(2).max(6);
+    let built = build_body(state, inner_w);
+    let tab_rows = usize::from(state.req.fields.len() > 1);
+    let body_rows = built.lines.len().saturating_add(tab_rows).max(3);
+    let max_allowed = ((u32::from(max_h) * 3) / 4)
+        .max(7)
+        .min(u32::from(max_h.saturating_sub(4).max(5))) as u16;
+    let min_h = 7u16.min(max_allowed);
+    u16::try_from(body_rows)
+        .unwrap_or(u16::MAX)
+        .saturating_add(2)
+        .clamp(min_h, max_allowed)
 }
 
-/// 在输入框区域绘制 `elicitation/create` 交互式提问/表单抽屉，并返回各页签与选项的鼠标热区。
+/// 在输入框区域绘制 `elicitation/create` 交互式提问/表单抽屉，并返回各页签、选项与滚动边界热区。
 ///
 /// 参数:
 /// - `frame`: ratatui 渲染帧
 /// - `area`: 抽屉外框区域
 /// - `state`: 当前提问表单状态
+/// - `hover`: 全局悬停目标
+/// - `show_cursor`: 当前是否允许显示终端输入光标
 ///
 /// 返回:
-/// - 抽屉外框、多题页签、选项行及链接的鼠标热区
+/// - 抽屉外框、多题页签、选项行、链接与滚动状态的鼠标热区
 pub fn draw_elicitation_drawer(
     frame: &mut Frame,
     area: Rect,
@@ -82,7 +72,158 @@ pub fn draw_elicitation_drawer(
     };
 
     let bottom_y = area.bottom().saturating_sub(1);
-    let (hint_line, footer_actions) = if state.req.mode == "url" || field_count == 0 {
+    let (hint_line, footer_actions) = build_footer_hints(area, bottom_y, state, hover);
+    hits.footer_actions = footer_actions;
+
+    let inner = Rect::new(
+        area.x.saturating_add(1),
+        area.y.saturating_add(1),
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    );
+    if inner.width < 6 || inner.height == 0 {
+        let block = make_drawer_block(title, None, hint_line);
+        frame.render_widget(block, area);
+        return hits;
+    }
+
+    // 1. 构造固定在顶部的多题切换页签行（不随下方题干与选项滚出视野）
+    let (tab_line, raw_tabs) = if field_count > 1 && state.req.mode != "url" {
+        build_tabs_line(state, inner)
+    } else {
+        (None, Vec::new())
+    };
+    let has_tabs = tab_line.is_some();
+    let body_top_y = inner.y.saturating_add(u16::from(has_tabs));
+    let body_h = usize::from(inner.height.saturating_sub(u16::from(has_tabs)));
+
+    // 2. 按内容区可用列宽做零截断软折行；若内容超出高度则预留最右 1 列给细滚动条
+    let mut text_w = inner.width;
+    let mut built = build_body(state, text_w);
+    let has_scrollbar = body_h > 0 && built.lines.len() > body_h && inner.width >= 10;
+    if has_scrollbar {
+        text_w = inner.width.saturating_sub(1);
+        built = build_body(state, text_w);
+    }
+
+    // 3. 计算当前滚动偏移量（支持自动聚焦与手动滚轮/PageUp/PageDown 翻阅）
+    let active = if field_count > 0 {
+        state.active_field.min(field_count - 1)
+    } else {
+        0
+    };
+    let (manual_off, pinned) = state
+        .answers
+        .get(active)
+        .map_or((0, true), |a| (a.scroll_offset, a.scroll_pinned_to_cursor));
+    let (scroll_off, max_scroll) = compute_scroll_offset(
+        built.lines.len(),
+        body_h,
+        built.focus_start,
+        built.focus_end,
+        built.cursor_is_first_opt,
+        manual_off,
+        pinned,
+    );
+    hits.scroll_offset = scroll_off;
+    hits.max_scroll = max_scroll;
+
+    // 4. 绘制带溢出滚动提示的抽屉外框
+    let scroll_hint = build_scroll_hint(scroll_off, max_scroll);
+    let block = make_drawer_block(title, scroll_hint, hint_line);
+    frame.render_widget(block, area);
+
+    // 5. 登记多题页签、选项与 URL 链接的精确屏幕命中矩形（支持多行折行选项任意一行点击）
+    if has_tabs {
+        for (tx, tw, idx) in raw_tabs {
+            hits.tabs.push((Rect::new(tx, inner.y, tw, 1), idx));
+        }
+    }
+    let vis_end = scroll_off.saturating_add(body_h);
+    for span in &built.options {
+        let s = span.line_start.max(scroll_off);
+        let e = span.line_end.min(vis_end);
+        if s < e {
+            let sy = body_top_y.saturating_add((s - scroll_off) as u16);
+            let h = (e - s) as u16;
+            hits.options.push((
+                Rect::new(inner.x, sy, text_w, h),
+                span.opt_idx,
+                span.is_other,
+            ));
+        }
+    }
+    if let Some((us, ue)) = built.url_line_range {
+        let s = us.max(scroll_off);
+        let e = ue.min(vis_end);
+        if s < e {
+            let sy = body_top_y.saturating_add((s - scroll_off) as u16);
+            hits.url_row = Some(Rect::new(inner.x, sy, text_w, (e - s) as u16));
+        }
+    }
+
+    // 6. 渲染页签行、滚动窗口内的折行主体，以及溢出时的右侧细滚动条
+    let mut rendered: Vec<Line<'static>> = Vec::with_capacity(usize::from(inner.height));
+    if let Some(tline) = tab_line {
+        rendered.push(tline);
+    }
+    rendered.extend(built.lines.into_iter().skip(scroll_off).take(body_h));
+    let text_area = Rect::new(inner.x, inner.y, text_w, inner.height);
+    frame.render_widget(Paragraph::new(rendered), text_area);
+
+    if has_scrollbar && max_scroll > 0 && body_h >= 2 {
+        let bar_area = Rect::new(inner.right().saturating_sub(1), body_top_y, 1, body_h as u16);
+        draw_mini_scrollbar(frame, bar_area, body_h + max_scroll, body_h, scroll_off);
+    }
+
+    // 7. 编辑态终端光标映射至实际视口坐标
+    if show_cursor
+        && let Some((rel_col, line_idx)) = built.cursor_pos
+        && line_idx >= scroll_off
+        && line_idx < vis_end
+    {
+        let cx = inner
+            .x
+            .saturating_add(rel_col)
+            .min(inner.x.saturating_add(text_w).saturating_sub(1));
+        let cy = body_top_y.saturating_add((line_idx - scroll_off) as u16);
+        if cy >= body_top_y && cy < inner.bottom() {
+            frame.set_cursor_position((cx, cy));
+        }
+    }
+    let _ = p;
+    hits
+}
+
+/// 构造提问抽屉外框 Block（含顶部左侧标题、顶部右侧可选滚动提示与底部快捷键提示）。
+fn make_drawer_block(
+    title: String,
+    scroll_hint: Option<String>,
+    hint_line: Line<'static>,
+) -> Block<'static> {
+    let p = theme::palette();
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::accent())
+        .title_top(Line::styled(title, theme::accent_bold()))
+        .title_bottom(hint_line)
+        .style(Style::new().bg(p.panel_bg).fg(p.text));
+    if let Some(sh) = scroll_hint {
+        block = block.title_top(Line::styled(sh, theme::dim()).right_aligned());
+    }
+    block
+}
+
+/// 构造抽屉底部快捷键提示行与对应可点击动作热区。
+fn build_footer_hints(
+    area: Rect,
+    bottom_y: u16,
+    state: &ElicitationState,
+    hover: &HoverTarget,
+) -> (Line<'static>, Vec<(Rect, OverlayFooterAction)>) {
+    let field_count = state.req.fields.len();
+    if state.req.mode == "url" || field_count == 0 {
         let mut segs: Vec<(&str, Option<OverlayFooterAction>)> =
             vec![("Enter 确认", Some(OverlayFooterAction::Confirm))];
         if state.req.url.is_some() {
@@ -91,409 +232,119 @@ pub fn draw_elicitation_drawer(
         }
         segs.push((" · ", None));
         segs.push(("Esc 取消", Some(OverlayFooterAction::Close)));
-        build_right_hint_line(area, bottom_y, &segs, hover)
-    } else {
-        let active = state.active_field.min(field_count - 1);
-        let field = &state.req.fields[active];
-        let is_editing = state.answers[active].editing_text;
-        let prefix = match (&field.kind, is_editing, field_count > 1) {
-            (ElicitationFieldKind::Text { .. } | ElicitationFieldKind::Number { .. }, _, true) => {
-                "输入回答 · Tab 切题 · "
-            }
-            (ElicitationFieldKind::Text { .. } | ElicitationFieldKind::Number { .. }, _, false) => {
-                "输入回答 · "
-            }
-            (_, true, _) => "输入自定义内容 · ",
-            (ElicitationFieldKind::MultiSelect { .. }, false, _) => "点击/Space 勾选 · ",
-            (_, false, true) => "点击/↑↓ 选择 · ←→ 切题 · ",
-            (_, false, false) => "点击/↑↓ 选择 · ",
-        };
-        build_right_hint_line(
-            area,
-            bottom_y,
-            &[
-                (prefix, None),
-                ("Enter 提交", Some(OverlayFooterAction::Confirm)),
-                (" · ", None),
-                ("Esc 取消", Some(OverlayFooterAction::Close)),
-            ],
-            hover,
-        )
-    };
-    hits.footer_actions = footer_actions;
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(theme::accent())
-        .title_top(Line::styled(title, theme::accent_bold()))
-        .title_bottom(hint_line)
-        .style(Style::new().bg(p.panel_bg).fg(p.text));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    if inner.width < 6 || inner.height == 0 {
-        return hits;
+        return build_right_hint_line(area, bottom_y, &segs, hover);
     }
-
-    if state.req.mode == "url" || field_count == 0 {
-        let mut lines = vec![Line::styled(
-            linebreak::clip(&state.req.message, inner.width),
-            theme::text(),
-        )];
-        if let Some(url) = &state.req.url {
-            lines.push(Line::default());
-            let url_y = inner.y.saturating_add(lines.len() as u16);
-            if url_y < inner.bottom() {
-                hits.url_row = Some(Rect::new(inner.x, url_y, inner.width, 1));
-            }
-            lines.push(Line::styled(
-                linebreak::clip(url, inner.width),
-                theme::md_url(),
-            ));
-        }
-        frame.render_widget(Paragraph::new(lines), inner);
-        return hits;
-    }
-
     let active = state.active_field.min(field_count - 1);
     let field = &state.req.fields[active];
-    let ans = &state.answers[active];
-    let max_w = usize::from(inner.width);
-    let mut tab_line: Option<Line<'static>> = None;
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let mut cursor_pos: Option<(u16, u16)> = None;
-    let mut focus_line: usize = 0;
-    let mut raw_tabs: Vec<(u16, u16, usize)> = Vec::new();
-    let mut raw_options: Vec<(usize, usize, bool)> = Vec::new();
-
-    // 1. 多题导航页签固定在首行（不随选项滚动出视野，保证随时可点击切换）
-    if field_count > 1 {
-        let mut tab_spans: Vec<Span<'static>> = Vec::new();
-        let mut tab_x = inner.x;
-        for i in 0..field_count {
-            let done = state.is_field_answered(i);
-            let mark = if done { "✓" } else { "·" };
-            let label = format!(" {mark} 问题{} ", i + 1);
-            let label_w = u16::try_from(label.width()).unwrap_or(0);
-            if tab_x < inner.right() && label_w > 0 {
-                let w = label_w.min(inner.right().saturating_sub(tab_x));
-                raw_tabs.push((tab_x, w, i));
-            }
-            tab_x = tab_x.saturating_add(label_w).saturating_add(1);
-            // 激活页签使用次级强调态，避免与下方当前聚焦选项形成双 picked_bar 主焦点竞争
-            let style = if i == active {
-                if p.surface == ratatui::style::Color::Reset {
-                    theme::accent_bold().add_modifier(ratatui::style::Modifier::UNDERLINED)
-                } else {
-                    theme::accent_bold()
-                        .bg(p.surface)
-                        .add_modifier(ratatui::style::Modifier::UNDERLINED)
-                }
-            } else if done {
-                theme::good()
-            } else {
-                theme::dim()
-            };
-            tab_spans.push(Span::styled(label, style));
-            tab_spans.push(Span::raw(" "));
+    let is_editing = state.answers[active].editing_text;
+    let prefix = match (&field.kind, is_editing, field_count > 1) {
+        (ElicitationFieldKind::Text { .. } | ElicitationFieldKind::Number { .. }, _, true) => {
+            "输入回答 · Tab 切题 · "
         }
-        tab_line = Some(Line::from(tab_spans));
-    }
-
-    let body_top_y = if tab_line.is_some() {
-        inner.y.saturating_add(1)
-    } else {
-        inner.y
+        (ElicitationFieldKind::Text { .. } | ElicitationFieldKind::Number { .. }, _, false) => {
+            "输入回答 · "
+        }
+        (_, true, _) => "输入自定义内容 · ",
+        (ElicitationFieldKind::MultiSelect { .. }, false, _) => "点击/Space 勾选 · ",
+        (_, false, true) => "点击/↑↓ 选择 · ←→ 切题 · ",
+        (_, false, false) => "点击/↑↓ 选择 · ",
     };
-
-    // 2. 问题标题与补充描述
-    let req_mark = if field.required { "* " } else { "" };
-    lines.push(Line::from(vec![
-        Span::styled(req_mark, theme::warn()),
-        Span::styled(
-            linebreak::clip(&field.title, inner.width.saturating_sub(2)),
-            theme::accent_bold(),
-        ),
-    ]));
-    if !field.description.is_empty() {
-        lines.push(Line::styled(
-            linebreak::clip(&field.description, inner.width),
-            theme::dim(),
-        ));
-    }
-
-    // 3. 选项 / 文本输入区（精确记录当前激活光标所在行 focus_line）
-    match &field.kind {
-        ElicitationFieldKind::SingleSelect(opts) => {
-            for (idx, opt) in opts.iter().enumerate() {
-                let row_idx = lines.len();
-                raw_options.push((row_idx, idx, false));
-                let is_cur = !ans.editing_text && ans.cursor_opt == idx;
-                if is_cur {
-                    focus_line = row_idx;
-                }
-                let is_picked = ans.selected_idx == Some(idx);
-                let mark = if is_picked { "●" } else { "○" };
-                let num = idx + 1;
-                let head = format!(" {mark} [{num}] {}", opt.label);
-                if is_cur {
-                    let full = if opt.description.is_empty() {
-                        head
-                    } else {
-                        format!("{head} — {}", opt.description)
-                    };
-                    let clipped = linebreak::clip(&full, inner.width);
-                    let pad = max_w.saturating_sub(clipped.width());
-                    lines.push(Line::styled(
-                        format!("{clipped}{}", " ".repeat(pad)),
-                        theme::picked_bar(),
-                    ));
-                } else {
-                    let st = if is_picked { theme::good() } else { theme::text() };
-                    let head_clipped = linebreak::clip(&head, inner.width);
-                    let rem = usize::from(inner.width).saturating_sub(head_clipped.width());
-                    if !opt.description.is_empty() && rem >= 6 {
-                        let desc_clipped =
-                            linebreak::clip(&format!(" — {}", opt.description), rem as u16);
-                        lines.push(Line::from(vec![
-                            Span::styled(head_clipped, st),
-                            Span::styled(desc_clipped, theme::dim()),
-                        ]));
-                    } else {
-                        lines.push(Line::styled(head_clipped, st));
-                    }
-                }
-            }
-            if field.other_key.is_some() {
-                let row_idx = lines.len();
-                raw_options.push((row_idx, opts.len(), true));
-                let is_cur = ans.editing_text || ans.cursor_opt == opts.len();
-                if is_cur {
-                    focus_line = row_idx;
-                }
-                let row_y = body_top_y + row_idx as u16;
-                cursor_pos = push_write_in_line(
-                    &mut lines,
-                    &ans.text,
-                    is_cur,
-                    ans.editing_text,
-                    inner.x,
-                    row_y,
-                    inner.width,
-                );
-            }
-        }
-        ElicitationFieldKind::MultiSelect { options, .. } => {
-            for (idx, opt) in options.iter().enumerate() {
-                let row_idx = lines.len();
-                raw_options.push((row_idx, idx, false));
-                let is_cur = !ans.editing_text && ans.cursor_opt == idx;
-                if is_cur {
-                    focus_line = row_idx;
-                }
-                let is_on = ans.checked.get(idx).copied().unwrap_or(false);
-                let mark = if is_on { "[x]" } else { "[ ]" };
-                let num = idx + 1;
-                let head = format!(" {mark} [{num}] {}", opt.label);
-                if is_cur {
-                    let full = if opt.description.is_empty() {
-                        head
-                    } else {
-                        format!("{head} — {}", opt.description)
-                    };
-                    let clipped = linebreak::clip(&full, inner.width);
-                    let pad = max_w.saturating_sub(clipped.width());
-                    lines.push(Line::styled(
-                        format!("{clipped}{}", " ".repeat(pad)),
-                        theme::picked_bar(),
-                    ));
-                } else {
-                    let st = if is_on { theme::good() } else { theme::text() };
-                    let head_clipped = linebreak::clip(&head, inner.width);
-                    let rem = usize::from(inner.width).saturating_sub(head_clipped.width());
-                    if !opt.description.is_empty() && rem >= 6 {
-                        let desc_clipped =
-                            linebreak::clip(&format!(" — {}", opt.description), rem as u16);
-                        lines.push(Line::from(vec![
-                            Span::styled(head_clipped, st),
-                            Span::styled(desc_clipped, theme::dim()),
-                        ]));
-                    } else {
-                        lines.push(Line::styled(head_clipped, st));
-                    }
-                }
-            }
-            if field.other_key.is_some() {
-                let row_idx = lines.len();
-                raw_options.push((row_idx, options.len(), true));
-                let is_cur = ans.editing_text || ans.cursor_opt == options.len();
-                if is_cur {
-                    focus_line = row_idx;
-                }
-                let row_y = body_top_y + row_idx as u16;
-                cursor_pos = push_write_in_line(
-                    &mut lines,
-                    &ans.text,
-                    is_cur,
-                    ans.editing_text,
-                    inner.x,
-                    row_y,
-                    inner.width,
-                );
-            }
-        }
-        ElicitationFieldKind::Boolean { .. } => {
-            for (idx, text) in [" [1] 是 (Yes)", " [2] 否 (No)"].iter().enumerate() {
-                let row_idx = lines.len();
-                raw_options.push((row_idx, idx, false));
-                let is_cur = ans.cursor_opt == idx;
-                if is_cur {
-                    focus_line = row_idx;
-                }
-                let is_picked = (idx == 0) == ans.bool_val;
-                let mark = if is_picked { "●" } else { "○" };
-                let label = linebreak::clip(&format!(" {mark}{text}"), inner.width);
-                if is_cur {
-                    let pad = max_w.saturating_sub(label.width());
-                    lines.push(Line::styled(
-                        format!("{label}{}", " ".repeat(pad)),
-                        theme::picked_bar(),
-                    ));
-                } else {
-                    lines.push(Line::styled(
-                        label,
-                        if is_picked { theme::good() } else { theme::text() },
-                    ));
-                }
-            }
-        }
-        ElicitationFieldKind::Text { .. } | ElicitationFieldKind::Number { .. } => {
-            lines.push(Line::default());
-            let row_idx = lines.len();
-            focus_line = row_idx;
-            let row_y = body_top_y + row_idx as u16;
-            cursor_pos = push_text_input_line(&mut lines, &ans.text, inner.x, row_y, inner.width);
-        }
-    }
-
-    // 4. 固定顶部页签行，并围绕激活选项 focus_line 滚动下方可视窗口
-    let body_h = usize::from(inner.height.saturating_sub(u16::from(tab_line.is_some())));
-    let scroll_off = if body_h > 0 && lines.len() > body_h {
-        let max_off = lines.len().saturating_sub(body_h);
-        let centered = focus_line.saturating_sub(body_h / 2);
-        centered.min(max_off)
-    } else {
-        0
-    };
-    if tab_line.is_some() && inner.height > 0 {
-        for (tx, tw, idx) in raw_tabs {
-            hits.tabs.push((Rect::new(tx, inner.y, tw, 1), idx));
-        }
-    }
-    for (line_idx, opt_idx, is_other) in raw_options {
-        if line_idx >= scroll_off && line_idx < scroll_off + body_h {
-            let sy = body_top_y + (line_idx - scroll_off) as u16;
-            hits.options
-                .push((Rect::new(inner.x, sy, inner.width, 1), opt_idx, is_other));
-        }
-    }
-    let mut rendered: Vec<Line<'static>> = Vec::with_capacity(usize::from(inner.height));
-    if let Some(tline) = tab_line {
-        rendered.push(tline);
-    }
-    rendered.extend(lines.into_iter().skip(scroll_off).take(body_h));
-    frame.render_widget(Paragraph::new(rendered), inner);
-
-    if show_cursor
-        && let Some((cx, cy)) = cursor_pos
-        && cy >= body_top_y.saturating_add(scroll_off as u16)
-    {
-        let adj_y = cy - scroll_off as u16;
-        if adj_y >= body_top_y && adj_y < inner.bottom() {
-            frame.set_cursor_position((cx.min(inner.right().saturating_sub(1)), adj_y));
-        }
-    }
-    hits
+    build_right_hint_line(
+        area,
+        bottom_y,
+        &[
+            (prefix, None),
+            ("Enter 提交", Some(OverlayFooterAction::Confirm)),
+            (" · ", None),
+            ("Esc 取消", Some(OverlayFooterAction::Close)),
+        ],
+        hover,
+    )
 }
 
-fn push_write_in_line(
-    lines: &mut Vec<Line<'static>>,
-    text: &str,
-    highlighted: bool,
-    editing: bool,
-    base_x: u16,
-    row_y: u16,
-    width: u16,
-) -> Option<(u16, u16)> {
-    let prefix = " 自定义: ";
-    let prefix_w = prefix.width();
-    let room = usize::from(width).saturating_sub(prefix_w + 1).max(4);
-    let shown = tail_slice(text, room);
-    let display = if shown.is_empty() && !editing {
-        "(按 i 或回车输入自定义回复)".to_string()
-    } else {
-        shown.clone()
-    };
+/// 构造多题提问顶部的固定切换页签行与对应水平热区。
+fn build_tabs_line(
+    state: &ElicitationState,
+    inner: Rect,
+) -> (Option<Line<'static>>, Vec<(u16, u16, usize)>) {
+    let p = theme::palette();
+    let field_count = state.req.fields.len();
+    let active = state.active_field.min(field_count.saturating_sub(1));
+    let mut tab_spans: Vec<Span<'static>> = Vec::new();
+    let mut raw_tabs: Vec<(u16, u16, usize)> = Vec::new();
+    let mut tab_x = inner.x;
+    for i in 0..field_count {
+        let done = state.is_field_answered(i);
+        let mark = if done { "✓" } else { "·" };
+        let label = format!(" {mark} 问题{} ", i + 1);
+        let label_w = u16::try_from(label.width()).unwrap_or(0);
+        if tab_x < inner.right() && label_w > 0 {
+            let w = label_w.min(inner.right().saturating_sub(tab_x));
+            raw_tabs.push((tab_x, w, i));
+        }
+        tab_x = tab_x.saturating_add(label_w).saturating_add(1);
+        let style = if i == active {
+            if p.surface == ratatui::style::Color::Reset {
+                theme::accent_bold().add_modifier(ratatui::style::Modifier::UNDERLINED)
+            } else {
+                theme::accent_bold()
+                    .bg(p.surface)
+                    .add_modifier(ratatui::style::Modifier::UNDERLINED)
+            }
+        } else if done {
+            theme::good()
+        } else {
+            theme::dim()
+        };
+        tab_spans.push(Span::styled(label, style));
+        tab_spans.push(Span::raw(" "));
+    }
+    (Some(Line::from(tab_spans)), raw_tabs)
+}
 
-    if highlighted && !editing {
-        let full = format!("{prefix}{display}");
-        let clipped = linebreak::clip(&full, width);
-        let pad = usize::from(width).saturating_sub(clipped.width());
-        lines.push(Line::styled(
-            format!("{clipped}{}", " ".repeat(pad)),
-            theme::picked_bar(),
-        ));
+/// 生成抽屉内容溢出时的顶部右侧滚动状态提示（无溢出返回 `None`）。
+fn build_scroll_hint(scroll_off: usize, max_scroll: usize) -> Option<String> {
+    if max_scroll == 0 {
         return None;
     }
-
-    lines.push(Line::from(vec![
-        Span::styled(prefix, if editing { theme::accent_bold() } else { theme::dim() }),
-        Span::styled(
-            display,
-            if shown.is_empty() && !editing {
-                theme::faint()
-            } else {
-                theme::text()
-            },
-        ),
-    ]));
-    editing.then_some((base_x + prefix_w as u16 + shown.width() as u16, row_y))
-}
-
-fn push_text_input_line(
-    lines: &mut Vec<Line<'static>>,
-    text: &str,
-    base_x: u16,
-    row_y: u16,
-    width: u16,
-) -> Option<(u16, u16)> {
-    let prefix = " ❯ ";
-    let prefix_w = prefix.width();
-    let room = usize::from(width).saturating_sub(prefix_w + 1).max(4);
-    let shown = tail_slice(text, room);
-    lines.push(Line::from(vec![
-        Span::styled(prefix, theme::accent_bold()),
-        Span::styled(shown.clone(), theme::text()),
-    ]));
-    Some((base_x + prefix_w as u16 + shown.width() as u16, row_y))
-}
-
-fn tail_slice(s: &str, max_w: usize) -> String {
-    if s.width() <= max_w {
-        return s.to_string();
+    let below = max_scroll.saturating_sub(scroll_off);
+    match (scroll_off > 0, below > 0) {
+        (true, true) => Some(format!(" ↑{scroll_off} · ↓{below} · 滚轮/PgUp/PgDn ")),
+        (false, true) => Some(format!(" ↓还有 {below} 行 · 滚轮/PgDn ")),
+        (true, false) => Some(format!(" ↑上方 {scroll_off} 行 · 滚轮/PgUp ")),
+        (false, false) => None,
     }
-    let mut kept = Vec::new();
-    let mut used = 0usize;
-    for ch in s.chars().rev() {
-        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + w > max_w {
-            break;
+}
+
+/// 在提问抽屉最右列绘制 1 列细滚动条，明确呈现当前阅读进度。
+fn draw_mini_scrollbar(
+    frame: &mut Frame,
+    area: Rect,
+    total_rows: usize,
+    visible_rows: usize,
+    scroll: usize,
+) {
+    let h = usize::from(area.height);
+    if h == 0 || total_rows <= visible_rows {
+        return;
+    }
+    let max_scroll = total_rows.saturating_sub(visible_rows);
+    let thumb_h = ((visible_rows * h) / total_rows).clamp(1, h);
+    let track = h.saturating_sub(thumb_h);
+    let thumb_top = if max_scroll == 0 {
+        0
+    } else {
+        (scroll.min(max_scroll) * track + max_scroll / 2) / max_scroll
+    };
+    let buf = frame.buffer_mut();
+    for dy in 0..h {
+        let cell = &mut buf[(area.x, area.y + dy as u16)];
+        if dy >= thumb_top && dy < thumb_top + thumb_h {
+            cell.set_symbol("┃").set_style(theme::accent());
+        } else {
+            cell.set_symbol("│").set_style(theme::faint());
         }
-        used += w;
-        kept.push(ch);
     }
-    kept.into_iter().rev().collect()
 }
 
 #[cfg(test)]
@@ -658,5 +509,115 @@ mod tests {
             crossterm::event::KeyModifiers::NONE,
         ));
         assert!(app.elicitation.is_none());
+    }
+
+    #[test]
+    fn elicitation_drawer_wraps_long_question_and_options_without_clipping_and_scrolls_overflow() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        theme::init(ThemePreset::MiyuLavender, true);
+        let mut app = App::new(None, "/tmp/agy-tui".into(), None, true, false);
+        app.connecting = false;
+        app.transcript.push_user("请确认发布细则".into(), Vec::new());
+
+        let req = ElicitationRequest {
+            rpc_id: serde_json::json!(99),
+            session_id: "sess-wrap".into(),
+            elicitation_id: "el-wrap".into(),
+            mode: "form".into(),
+            message: "The agent has 1 question.".into(),
+            url: None,
+            fields: vec![ElicitationField {
+                key: "q0".into(),
+                title: "这是一段超过单行宽度的详细提问标题，用于确认是否需要在不截断任何字符的前提下完整折行展示末尾标识_TITLE_END".into(),
+                description: "补充背景第一行说明\n补充背景第二行完整内容_DESC_END".into(),
+                required: true,
+                kind: ElicitationFieldKind::SingleSelect(vec![
+                    ElicitationOption {
+                        value: "opt1".into(),
+                        label: "方案一：保持现有模块拆分并补充完整说明".into(),
+                        description: "附带超长选项细则说明，确保即使超过终端单行宽度也完整折行展示_OPT1_END".into(),
+                    },
+                    ElicitationOption {
+                        value: "opt2".into(),
+                        label: "方案二：启用全量折行与自适应抽屉高度_OPT2_END".into(),
+                        description: "第二选项补充说明文字，用于验证多行选项任意一行均可点击选中_OPT2_DESC".into(),
+                    },
+                    ElicitationOption {
+                        value: "opt3".into(),
+                        label: "方案三：保留原有行为_OPT3_END".into(),
+                        description: String::new(),
+                    },
+                ]),
+                other_key: None,
+                other_title: String::new(),
+            }],
+        };
+        app.handle_acp_event(AcpEvent::ElicitationRequested(req));
+
+        // 1. 常规高度下抽屉按真实折行行数自动增高，问题标题、两行说明与全部长选项说明完整可见且无滚动折叠
+        let mut term = Terminal::new(TestBackend::new(80, 36)).unwrap();
+        term.draw(|f| app.render(f)).unwrap();
+        let full_view = buffer_to_text(term.backend().buffer(), 80, 36);
+        for marker in [
+            "TITLE_END",
+            "DESC_END",
+            "OPT1_END",
+            "OPT2_END",
+            "OPT2_DESC",
+            "OPT3_END",
+        ] {
+            assert!(
+                full_view.contains(marker),
+                "elicitation drawer must wrap without clipping {marker}:\n{full_view}"
+            );
+        }
+        assert_eq!(app.last_hits.overlay.elicitation.max_scroll, 0);
+        let opt2_rect = app.last_hits.overlay.elicitation.options[1].0;
+        assert!(
+            opt2_rect.height >= 2,
+            "wrapped option with description should span multiple clickable rows: {opt2_rect:?}"
+        );
+
+        // 2. 极矮终端下抽屉溢出时明确展示顶部滚动提示并支持滚轮与 PageUp 完整翻阅
+        let mut short_term = Terminal::new(TestBackend::new(70, 14)).unwrap();
+        short_term.draw(|f| app.render(f)).unwrap();
+        assert!(
+            app.last_hits.overlay.elicitation.max_scroll > 0,
+            "short terminal should trigger scrollable viewport"
+        );
+        let short_view = buffer_to_text(short_term.backend().buffer(), 70, 14);
+        assert!(
+            short_view.contains("还有"),
+            "overflowing drawer must display explicit scroll hint:\n{short_view}"
+        );
+        let area = app.last_hits.overlay.elicitation.area;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: area.x + 2,
+            row: area.y + 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        short_term.draw(|f| app.render(f)).unwrap();
+        assert!(app.last_hits.overlay.elicitation.scroll_offset > 0);
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        short_term.draw(|f| app.render(f)).unwrap();
+        assert_eq!(app.last_hits.overlay.elicitation.scroll_offset, 0);
+
+        // 3. 在常规高度下点击第 2 项折行后的第 2 行，应直接命中并提交第 2 项
+        term.draw(|f| app.render(f)).unwrap();
+        let opt2 = app.last_hits.overlay.elicitation.options[1].0;
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.handle_mouse(MouseEvent {
+                kind,
+                column: opt2.x + 2,
+                row: opt2.y + 1,
+                modifiers: KeyModifiers::NONE,
+            });
+        }
+        assert!(app.elicitation.is_none(), "clicking wrapped row of option 2 should submit");
     }
 }

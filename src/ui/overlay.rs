@@ -11,8 +11,7 @@ use crate::linebreak;
 use crate::theme;
 use crate::transcript::short_id;
 pub use super::format::{
-    format_compact_time, format_relative_time, parse_timestamp_secs, same_directory,
-    shorten_path_left,
+    format_relative_time, parse_timestamp_secs, same_directory, shorten_path_left,
 };
 pub use super::overlay_drawers::{draw_completion_menu, draw_permission_drawer};
 use super::HoverTarget;

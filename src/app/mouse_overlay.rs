@@ -305,11 +305,19 @@ impl App {
         let redraw = match mouse.kind {
             MouseEventKind::ScrollUp => {
                 self.hover = HoverTarget::None;
-                self.step_elicitation_cursor(false)
+                if hits.max_scroll > 0 {
+                    self.scroll_elicitation_viewport(false, hits.scroll_offset, hits.max_scroll)
+                } else {
+                    self.step_elicitation_cursor(false)
+                }
             }
             MouseEventKind::ScrollDown => {
                 self.hover = HoverTarget::None;
-                self.step_elicitation_cursor(true)
+                if hits.max_scroll > 0 {
+                    self.scroll_elicitation_viewport(true, hits.scroll_offset, hits.max_scroll)
+                } else {
+                    self.step_elicitation_cursor(true)
+                }
             }
             MouseEventKind::Moved | MouseEventKind::Down(MouseButton::Left) => {
                 let next_hover = footer_hit.map_or(HoverTarget::None, HoverTarget::OverlayAction);
@@ -395,6 +403,43 @@ impl App {
             _ => false,
         };
         Some(redraw)
+    }
+
+    /// 当提问抽屉内容超出高度时，用滚轮平滑滚动内容区视口以查看完整问题与选项说明。
+    ///
+    /// 参数:
+    /// - `down`: 是否向下滚动
+    /// - `rendered_offset`: 上一帧实际渲染的滚动偏移量
+    /// - `max_scroll`: 上一帧最大可滚动行数
+    ///
+    /// 返回:
+    /// - 偏移量发生变化时返回 `true`
+    fn scroll_elicitation_viewport(
+        &mut self,
+        down: bool,
+        rendered_offset: usize,
+        max_scroll: usize,
+    ) -> bool {
+        let Some(state) = &mut self.elicitation else {
+            return false;
+        };
+        let Some(ans) = state.answers.get_mut(state.active_field) else {
+            return false;
+        };
+        let cur = if ans.scroll_pinned_to_cursor {
+            rendered_offset
+        } else {
+            ans.scroll_offset
+        };
+        let next = if down {
+            cur.saturating_add(2).min(max_scroll)
+        } else {
+            cur.saturating_sub(2)
+        };
+        let changed = next != cur || ans.scroll_pinned_to_cursor;
+        ans.scroll_offset = next;
+        ans.scroll_pinned_to_cursor = false;
+        changed
     }
 
     /// 滚轮上下移动当前提问字段的选项焦点。

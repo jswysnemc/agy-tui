@@ -48,6 +48,26 @@ pub(super) fn build_tool(
     out: &mut Vec<RenderRow>,
     inline_images: &mut Vec<BodyImageBlock>,
 ) {
+    // 0. 向用户提问类工具（ask_question / elicitation）走专用完整问答细则卡片渲染，默认展开且不截断
+    if crate::transcript::is_question_tool(name, kind) {
+        super::question::build_question_tool(
+            entry_id,
+            transcript,
+            name,
+            title,
+            kind,
+            status,
+            raw_input,
+            output,
+            expanded,
+            width,
+            tick,
+            tool_labels,
+            out,
+        );
+        return;
+    }
+
     let (icon, icon_style) = match status {
         "completed" => ("✓", theme::good()),
         "failed" | "error" | "cancelled" => ("✕", theme::error()),

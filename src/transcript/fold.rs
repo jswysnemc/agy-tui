@@ -16,6 +16,7 @@ pub enum ThoughtDisplay {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FoldSection {
+    UserText,
     Thought,
     ToolCommand,
     ToolPath,
@@ -32,7 +33,7 @@ impl FoldSection {
     pub fn reveal_step(self) -> usize {
         match self {
             Self::ToolReadPreview | Self::ToolDiff(_) => 40,
-            Self::Thought | Self::ToolOutput | Self::ToolCommand => 20,
+            Self::UserText | Self::Thought | Self::ToolOutput | Self::ToolCommand => 20,
             Self::ToolPath => 10,
         }
     }

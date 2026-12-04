@@ -620,7 +620,7 @@ mod tests {
         let zh = screen_text(&term);
         assert!(zh.contains("思考中"), "expected zh thought/pulse:\n{zh}");
         assert!(zh.contains("待办 · 1/2"), "expected zh timeline todos card:\n{zh}");
-        assert!(zh.contains("待办 (1/2)"), "expected zh sidebar todos:\n{zh}");
+        assert!(zh.lines().any(|l| l.contains("待办") && l.trim_end().ends_with("1/2")), "expected zh sidebar todos:\n{zh}");
 
         // 2. 切换 /tools en 后，思考块、底部流光动效、时间线待办卡与侧边栏同步切换为英文 Todos
         app.submit_text("/tools en".into());
@@ -629,7 +629,7 @@ mod tests {
         assert!(en.contains("Thinking"), "expected en Thinking thought & pulse:\n{en}");
         assert!(!en.contains("思考中"), "unexpected zh 思考中 in en mode:\n{en}");
         assert!(en.contains("Todos · 1/2"), "expected en timeline todos card:\n{en}");
-        assert!(en.contains("Todos (1/2)"), "expected en sidebar todos:\n{en}");
+        assert!(en.lines().any(|l| l.contains("Todos") && l.trim_end().ends_with("1/2")), "expected en sidebar todos:\n{en}");
         assert!(!en.contains("待办"), "unexpected zh 待办 in en mode:\n{en}");
 
         // 2.5 手动展开底栏 Todos（Ctrl+T / /todos expand）后应显示底部 Todos 条与英文切换提示

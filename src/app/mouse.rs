@@ -176,7 +176,10 @@ impl App {
         {
             return HoverTarget::HomeSession(sid.clone());
         }
-        // 1. 顶部右侧 `more` 弹窗入口、顶部黏性用户条、正文右侧滚动条、底部停靠任务条、「回到底部」按钮与底栏芯片
+        // 1. 顶部右侧侧栏开关、`more` 弹窗入口、顶部黏性用户条、正文右侧滚动条、底部停靠任务条、「回到底部」按钮与底栏芯片
+        if rect_contains(self.last_hits.sticky_prompt.sidebar_toggle_area, col, row) {
+            return HoverTarget::SidebarToggle;
+        }
         if rect_contains(self.last_hits.sticky_prompt.more_area, col, row) {
             return HoverTarget::TopMore;
         }
@@ -391,6 +394,11 @@ impl App {
             .cloned()
         {
             self.load_session(sid);
+            return;
+        }
+        // 0.34 顶部最右侧侧边栏开关按钮点击切换侧边栏显隐
+        if rect_contains(self.last_hits.sticky_prompt.sidebar_toggle_area, col, row) {
+            self.toggle_sidebar();
             return;
         }
         // 0.35 顶部右侧 `more` 按钮点击打开用户消息跳转弹窗

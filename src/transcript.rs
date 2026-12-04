@@ -10,9 +10,14 @@ use crate::acp::{PlanItem, ToolDiff, ToolImage, TurnUsage};
 
 mod fold;
 mod format;
+mod question;
 mod tool_merge;
 pub use fold::{FoldReveal, FoldSection, ThoughtDisplay};
 pub use format::{format_duration, format_short, short_id};
+pub use question::{
+    QuestionAnswer, QuestionRecord, QuestionRecordItem, is_generic_elicitation_message,
+    is_question_tool,
+};
 use format::{format_latency, format_token_speed, generated_tokens};
 
 /// 工具条目的合并状态快照（供子代理追踪器读取完整入参、输出与状态）。
@@ -98,6 +103,7 @@ pub struct Transcript {
     fold_reveals: HashMap<(u64, FoldSection), FoldReveal>,
     full_file_reads: HashSet<u64>,
     expanded_read_groups: HashSet<u64>,
+    pub(crate) question_records: HashMap<u64, QuestionRecord>,
     next_id: u64,
 }
 
@@ -122,6 +128,7 @@ impl Transcript {
             fold_reveals: HashMap::new(),
             full_file_reads: HashSet::new(),
             expanded_read_groups: HashSet::new(),
+            question_records: HashMap::new(),
             next_id: 1,
         }
     }
@@ -142,6 +149,7 @@ impl Transcript {
         self.fold_reveals.clear();
         self.full_file_reads.clear();
         self.expanded_read_groups.clear();
+        self.question_records.clear();
     }
 
     /// 标记新回合开始，重置首字延迟与流式输出块计数。
@@ -475,6 +483,12 @@ impl Transcript {
                         *image_collapsed = !expand;
                         matched = true;
                     }
+                    EntryKind::User { .. } => {
+                        matched = true;
+                        if expand {
+                            self.reveal_fold(id, FoldSection::UserText, true);
+                        }
+                    }
                     _ => {}
                 }
                 break;
@@ -484,39 +498,6 @@ impl Transcript {
             self.reset_entry_reveals(id);
         }
         matched
-    }
-
-    /// 根据 ACP `call_id` 读取已合并的工具条目快照。
-    ///
-    /// 参数:
-    /// - `call_id`: ACP 工具调用唯一标识
-    ///
-    /// 返回:
-    /// - 找到匹配工具条目时返回 `Some(ToolSnapshot)`
-    pub fn tool_snapshot(&self, call_id: &str) -> Option<ToolSnapshot<'_>> {
-        for e in self.entries.iter().rev() {
-            if let EntryKind::Tool {
-                call_id: cid,
-                name,
-                title,
-                status,
-                raw_input,
-                output,
-                ..
-            } = &e.kind
-                && cid == call_id
-            {
-                return Some(ToolSnapshot {
-                    entry_id: e.id,
-                    name,
-                    title,
-                    status,
-                    raw_input: raw_input.as_ref(),
-                    output,
-                });
-            }
-        }
-        None
     }
 
     /// 提取当前回合的最后一条非空助手正文（用于回合结束后向微信推送最终答复）。
@@ -642,39 +623,6 @@ impl Transcript {
                 *cur = expanded;
             }
         }
-    }
-
-    /// 切换指定工具条目的默认小图展开/收起状态（不影响整条工具详情展开）。
-    ///
-    /// 参数:
-    /// - `entry_id`: 工具条目 ID
-    ///
-    /// 返回:
-    /// - 找到对应工具条目时返回 `true`
-    pub fn toggle_tool_images_collapsed(&mut self, entry_id: u64) -> bool {
-        for e in &mut self.entries {
-            if e.id == entry_id {
-                if let EntryKind::Tool { image_collapsed, .. } = &mut e.kind {
-                    *image_collapsed = !*image_collapsed;
-                    return true;
-                }
-                break;
-            }
-        }
-        false
-    }
-
-    /// 读取指定工具条目中第 `image_index` 张显式图片附件（供无本地路径图片落盘后用 `xdg-open` 打开）。
-    pub fn tool_image_item(&self, entry_id: u64, image_index: usize) -> Option<&ToolImage> {
-        self.entries.iter().find_map(|e| {
-            if e.id == entry_id
-                && let EntryKind::Tool { images, .. } = &e.kind
-            {
-                images.get(image_index)
-            } else {
-                None
-            }
-        })
     }
 
     /// 判断以 `group_id` 为首条的连续读取探索组是否已展开为逐条 `读取 ...` 明细。

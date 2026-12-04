@@ -310,11 +310,13 @@ fn subagent_summary_survives_sparse_updates_and_narrow_layout() {
     assert!(app.last_hits.sidebar.bg_rows.is_empty());
     let (row, entry) = app.last_hits.sidebar.subagent_rows[0];
     let col = app.last_hits.sidebar.area.x + 2;
+    let side_subagent_row = app
+        .last_hits
+        .screen_snapshot
+        .slice_row_text(row, col, 140);
     assert!(
-        app.last_hits
-            .screen_snapshot
-            .slice_row_text(row, col, 140)
-            .contains("已启动 · 资料检索")
+        side_subagent_row.contains("资料检索") && !side_subagent_row.contains("已启动 · "),
+        "sidebar subagent row should show clean role label without redundant state prefix: {side_subagent_row:?}"
     );
     mouse(&mut app, MouseEventKind::Moved, col, row);
     assert_eq!(app.hover, HoverTarget::SidebarSubagent(entry));
@@ -421,20 +423,27 @@ fn agy_update_steps_renders_in_timeline_sidebar_and_narrow_todo_bar() {
         "timeline plan entry should default to single-line collapsed summary"
     );
 
-    // 3. 默认单行模式（todos_compact = true）：底部停靠单行待办条，侧边栏同步显示单行「待办 (2/3)」
+    // 3. 默认单行模式（todos_compact = true）：底部停靠单行待办条，侧边栏同步显示双列对齐的「待办  2/3」
     wide_term.draw(|f| app.render(f)).unwrap();
     let wide_text: String = (0..42)
         .map(|row| app.last_hits.screen_snapshot.slice_row_text(row, 0, 140))
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(wide_text.contains("待办 (2/3)"), "missing sidebar todo section:\n{wide_text}");
+    let todo_rect = app.last_hits.sidebar.todo_area;
+    assert!(todo_rect.width > 0 && todo_rect.height >= 3);
+    let side_todo_hdr = app
+        .last_hits
+        .screen_snapshot
+        .slice_row_text(todo_rect.y, todo_rect.x, todo_rect.right());
+    assert!(
+        side_todo_hdr.contains("待办") && side_todo_hdr.contains("2/3"),
+        "missing sidebar todo header: {side_todo_hdr:?}\n{wide_text}"
+    );
     assert!(
         wide_text.contains("待办 2/3") && wide_text.contains("Ctrl+T 展开"),
         "wide screen should dock single-line todo bar by default:\n{wide_text}"
     );
     assert!(wide_text.contains("补充单元测试"), "missing active step in view:\n{wide_text}");
-    let todo_rect = app.last_hits.sidebar.todo_area;
-    assert!(todo_rect.width > 0 && todo_rect.height >= 3);
     assert!(mouse(&mut app, MouseEventKind::Moved, todo_rect.x + 1, todo_rect.y));
     assert_eq!(app.hover, HoverTarget::SidebarTodo);
 

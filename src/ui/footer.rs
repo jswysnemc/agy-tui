@@ -14,6 +14,7 @@ use crate::paths;
 use crate::theme;
 
 use super::footer_hits::{FooterChip, FooterHits};
+use super::format::format_compact_tokens;
 use super::{HoverTarget, ViewState, overlay};
 
 /// Git 分支名在底栏中的最大显示列宽（超出时尾部省略，避免挤占路径与用量）。
@@ -223,33 +224,7 @@ fn build_left_spans(
     (left_spans, used)
 }
 
-/// 底栏专用紧凑 Token 数值格式：10k 以上省略小数位（如 `210k`、`1M`），最大限度节省底栏列宽。
-fn format_compact_tokens(n: u64) -> String {
-    if n >= 1_000_000 {
-        let m = n as f64 / 1_000_000.0;
-        let s = format!("{m:.1}");
-        format!("{}M", s.strip_suffix(".0").unwrap_or(&s))
-    } else if n >= 10_000 {
-        format!("{}k", (n + 500) / 1_000)
-    } else if n >= 1_000 {
-        let k = n as f64 / 1_000.0;
-        let s = format!("{k:.1}");
-        format!("{}k", s.strip_suffix(".0").unwrap_or(&s))
-    } else {
-        n.to_string()
-    }
-}
-
-/// 底栏专用紧凑百分比格式：10% 及以上取整（如 `21%`），10% 以下保留 1 位小数（如 `2.5%`）。
-fn format_compact_pct(pct: f64) -> String {
-    if pct >= 10.0 || pct <= 0.0 {
-        format!("{pct:.0}%")
-    } else {
-        format!("{pct:.1}%")
-    }
-}
-
-/// 分层组装右侧紧凑上下文与缓存命中率片段（不展示累计缓存数量，仅保留上下文占比与缓存百分比，窄屏逐级降级）。
+/// 分层组装右侧紧凑上下文与缓存命中率片段：统一格式 `414k/1M(39.5%,Σ95%)`，窄屏逐级降级保上下文占比。
 fn build_usage_spans(
     view: &ViewState<'_>,
     hovered: bool,
@@ -267,20 +242,25 @@ fn build_usage_spans(
     let ctx_part = if view.transcript.context_window > 0 && view.transcript.context_used > 0 {
         let pct =
             (view.transcript.context_used as f64 / view.transcript.context_window as f64) * 100.0;
-        let pct_style = if pct >= 85.0 {
-            theme::error().add_modifier(Modifier::BOLD)
+        let base_ctx_style = if pct >= 85.0 {
+            theme::error()
         } else if pct >= 60.0 {
-            theme::warn().add_modifier(Modifier::BOLD)
+            theme::warn()
         } else {
             theme::thought()
+        };
+        let pct_style = if pct >= 60.0 {
+            base_ctx_style.add_modifier(Modifier::BOLD)
+        } else {
+            base_ctx_style
         };
         let ratio = format!(
             "{}/{}",
             format_compact_tokens(view.transcript.context_used),
             format_compact_tokens(view.transcript.context_window),
         );
-        let pct_text = format_compact_pct(pct);
-        Some((ratio, pct_text, pct_style))
+        let pct_text = format!("{pct:.1}%");
+        Some((ratio, pct_text, base_ctx_style, pct_style))
     } else {
         None
     };
@@ -293,34 +273,45 @@ fn build_usage_spans(
         } else {
             theme::dim()
         };
-        let hit_text = view.tool_labels.cache_hit_label(hit_pct, true);
-        Some((hit_text, hit_style))
+        Some((format!("Σ{hit_pct}%"), hit_style))
     } else {
         None
     };
 
-    // 3 级紧凑退化：`210k/1M 21% 缓93%` -> `21% 缓93%` -> `21%`（始终保留上下文占比与缓存百分比核心信息）
+    // 3 级紧凑退化：`414k/1M(39.5%,Σ95%)` -> `39.5%,Σ95%` -> `39.5%`
     let build = |include_ratio: bool, include_cache: bool| {
         let mut spans: Vec<Span<'static>> = Vec::new();
         let mut width = 0usize;
-        if let Some((ratio, pct_text, pct_style)) = &ctx_part {
+        let push = |spans: &mut Vec<Span<'static>>, width: &mut usize, text: String, style: Style| {
+            *width += text.width();
+            spans.push(Span::styled(text, style_with_hover(style)));
+        };
+
+        if let Some((ratio, pct_text, ratio_style, pct_style)) = &ctx_part {
             if include_ratio {
-                width += ratio.width() + 1;
-                spans.push(Span::styled(ratio.clone(), style_with_hover(theme::dim())));
-                spans.push(Span::styled(" ", style_with_hover(theme::faint())));
+                push(&mut spans, &mut width, ratio.clone(), *ratio_style);
+                push(&mut spans, &mut width, "(".to_string(), theme::faint());
+                push(&mut spans, &mut width, pct_text.clone(), *pct_style);
+                if include_cache
+                    && let Some((hit_text, hit_style)) = &cache_part
+                {
+                    push(&mut spans, &mut width, ",".to_string(), theme::faint());
+                    push(&mut spans, &mut width, hit_text.clone(), *hit_style);
+                }
+                push(&mut spans, &mut width, ")".to_string(), theme::faint());
+            } else {
+                push(&mut spans, &mut width, pct_text.clone(), *pct_style);
+                if include_cache
+                    && let Some((hit_text, hit_style)) = &cache_part
+                {
+                    push(&mut spans, &mut width, ",".to_string(), theme::faint());
+                    push(&mut spans, &mut width, hit_text.clone(), *hit_style);
+                }
             }
-            width += pct_text.width();
-            spans.push(Span::styled(pct_text.clone(), style_with_hover(*pct_style)));
-        }
-        if include_cache
+        } else if include_cache
             && let Some((hit_text, hit_style)) = &cache_part
         {
-            if !spans.is_empty() {
-                spans.push(Span::styled(" ", style_with_hover(theme::faint())));
-                width += 1;
-            }
-            width += hit_text.width();
-            spans.push(Span::styled(hit_text.clone(), style_with_hover(*hit_style)));
+            push(&mut spans, &mut width, hit_text.clone(), *hit_style);
         }
         (spans, width)
     };
@@ -355,11 +346,11 @@ mod tests {
         std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
 
         let mut app = App::new(None, dir.to_string_lossy().into_owned(), None, false, true);
-        app.transcript.context_used = 210_200;
+        app.transcript.context_used = 414_000;
         app.transcript.context_window = 1_000_000;
-        app.transcript.total_input = 240_000;
+        app.transcript.total_input = 190_000;
         app.transcript.total_output = 60_000;
-        app.transcript.total_cached_read = 3_700_000;
+        app.transcript.total_cached_read = 3_610_000;
 
         let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
         term.draw(|f| app.render(f)).unwrap();
@@ -374,9 +365,11 @@ mod tests {
             x += u16::try_from(sym.width()).unwrap_or(1).max(1);
         }
 
-        // 1. 验证右侧采用紧凑上下文 + 缓存百分比格式，且不再输出累计缓存数量 `Σ4M`
-        assert!(row_text.contains("210k/1M 21% 缓93%"), "expected compact usage: {row_text:?}");
-        assert!(!row_text.contains("Σ"), "footer must omit cached total token count: {row_text:?}");
+        // 1. 验证右侧统一采用 `414k/1M(41.4%,Σ95%)` 格式，不展示累计缓存数量
+        assert!(
+            row_text.contains("414k/1M(41.4%,Σ95%)"),
+            "expected unified compact usage: {row_text:?}"
+        );
         assert!(row_text.contains("(main)"), "missing git branch: {row_text:?}");
 
         // 2. 验证各段采用不同的语义前景色
@@ -384,12 +377,12 @@ mod tests {
             let byte_idx = row_text.find(needle).expect("needle in footer");
             row_text[..byte_idx].width() as u16
         };
-        let ratio_col = find_col("210k/1M");
-        let pct_col = find_col("21%");
-        let cache_col = find_col("缓93%");
+        let ratio_col = find_col("414k/1M");
+        let pct_col = find_col("41.4%");
+        let cache_col = find_col("Σ95%");
         let branch_col = find_col("main");
 
-        assert_eq!(buf[(ratio_col, footer_y)].fg, p.dim);
+        assert_eq!(buf[(ratio_col, footer_y)].fg, p.thought);
         assert_eq!(buf[(pct_col, footer_y)].fg, p.thought);
         assert_eq!(buf[(cache_col, footer_y)].fg, p.good);
         assert_eq!(buf[(branch_col, footer_y)].fg, p.picked);
@@ -401,7 +394,7 @@ mod tests {
         assert!(hit.right() <= find_col("(main)"));
         assert!(app.last_hits.footer.model.width > 0, "footer model chip should be clickable");
 
-        // 4. 英文语义风格下缓存百分比显示 `C93%`
+        // 4. 英文语义风格下同样统一保持 `414k/1M(41.4%,Σ95%)`
         app.tool_labels = ToolLabelStyle::Semantic;
         term.draw(|f| app.render(f)).unwrap();
         let en_buf = term.backend().buffer();
@@ -412,7 +405,10 @@ mod tests {
             en_row.push_str(sym);
             ex += u16::try_from(sym.width()).unwrap_or(1).max(1);
         }
-        assert!(en_row.contains("210k/1M 21% C93%"), "expected en compact usage: {en_row:?}");
+        assert!(
+            en_row.contains("414k/1M(41.4%,Σ95%)"),
+            "expected unified en compact usage: {en_row:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

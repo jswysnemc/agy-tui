@@ -450,3 +450,73 @@ fn sticky_top_user_prompt_appears_when_scrolled_past_and_jumps_on_click() {
         );
     }
 }
+
+/// 验证用户消息文字部分最多默认展示 8 行，超出后支持步进展开、全部展开与收起回 8 行。
+#[test]
+fn user_message_folds_after_8_visual_lines_and_toggles_expand_collapse() {
+    let (mut app, mut term) = make_app(100, 46);
+
+    // 1. 不超过 8 行的短用户消息不生成折叠条
+    let short_msg: String = (1..=8)
+        .map(|i| format!("短消息第 {i:02} 行"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.transcript.push_user(short_msg, Vec::new());
+    let short_id = app.transcript.entries.last().unwrap().id;
+    term.draw(|f| app.render(f)).unwrap();
+    assert!(
+        find_button(&app, short_id, |_| true).is_none(),
+        "<=8-line user prompt must not show fold/collapse buttons"
+    );
+
+    // 2. 32 行长用户消息默认仅展示前 8 行并附带「剩余 24 行 · +20 行 · 展开全部」
+    let long_msg: String = (1..=32)
+        .map(|i| format!("长消息第 {i:02} 行内容"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.transcript.entries.clear();
+    app.transcript.push_user(long_msg, Vec::new());
+    let long_id = app.transcript.entries.last().unwrap().id;
+    term.draw(|f| app.render(f)).unwrap();
+
+    let view = |a: &App| -> String {
+        (0..46)
+            .map(|r| a.last_hits.screen_snapshot.slice_row_text(r, 0, 100))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let folded = view(&app);
+    assert!(folded.contains("长消息第 08 行内容"), "line 8 should be visible:\n{folded}");
+    assert!(!folded.contains("长消息第 09 行内容"), "line 9 must be folded by default:\n{folded}");
+    assert!(folded.contains("剩余 24 行"), "fold bar must report 24 remaining lines:\n{folded}");
+
+    // 3. 点击 +20 行按钮后展示至第 28 行并同步出现「收起」按钮
+    let step_btn = find_button(&app, long_id, |a| {
+        matches!(a, InlineAction::RevealStep { section: FoldSection::UserText, step: 20 })
+    })
+    .expect("RevealStep(+20) button must exist on folded user message");
+    click(&mut app, step_btn.0, step_btn.1);
+    term.draw(|f| app.render(f)).unwrap();
+    let stepped = view(&app);
+    assert!(stepped.contains("长消息第 28 行内容"), "line 28 should be visible after +20:\n{stepped}");
+    assert!(!stepped.contains("长消息第 29 行内容"), "line 29 should still be folded:\n{stepped}");
+
+    // 4. 点击「展开全部」展示全部 32 行并仅保留「收起」按钮
+    let all_btn = find_button(&app, long_id, |a| {
+        matches!(a, InlineAction::RevealAll { section: FoldSection::UserText })
+    })
+    .expect("RevealAll button must exist");
+    click(&mut app, all_btn.0, all_btn.1);
+    term.draw(|f| app.render(f)).unwrap();
+    let expanded = view(&app);
+    assert!(expanded.contains("长消息第 32 行内容"), "all 32 lines should be visible:\n{expanded}");
+
+    // 5. 点击「收起」按钮折回默认 8 行状态
+    let collapse_btn = find_button(&app, long_id, |a| matches!(a, InlineAction::CollapseEntry))
+        .expect("CollapseEntry button must exist when user message is expanded");
+    click(&mut app, collapse_btn.0, collapse_btn.1);
+    term.draw(|f| app.render(f)).unwrap();
+    let refolded = view(&app);
+    assert!(refolded.contains("长消息第 08 行内容") && !refolded.contains("长消息第 09 行内容"));
+    assert!(refolded.contains("剩余 24 行"));
+}

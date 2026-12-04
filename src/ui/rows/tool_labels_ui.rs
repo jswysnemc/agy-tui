@@ -203,18 +203,6 @@ impl ToolLabelStyle {
         }
     }
 
-    /// 返回侧边栏顶部模式元信息行（如 `  模式 默认` / `  Mode Default`）。
-    pub fn sidebar_mode_meta(self, mode_label: &str, tier: Option<&str>) -> String {
-        let mut s = match self {
-            Self::Zh => format!("  模式 {mode_label}"),
-            Self::Semantic => format!("  Mode {mode_label}"),
-        };
-        if let Some(t) = tier {
-            s.push_str(&format!(" · {t}"));
-        }
-        s
-    }
-
     /// 返回侧边栏 Worker 顶部协议与父会话元信息行。
     pub fn sidebar_worker_meta(self, acp: &str, parent_short: &str, closed: bool) -> String {
         match self {
@@ -235,14 +223,6 @@ impl ToolLabelStyle {
         }
     }
 
-    /// 返回侧边栏「工作区」区块标题。
-    pub const fn sidebar_workspace_title(self) -> &'static str {
-        match self {
-            Self::Zh => "工作区",
-            Self::Semantic => "Workspace",
-        }
-    }
-
     /// 返回侧边栏「上下文」区块标题。
     pub const fn sidebar_context_title(self) -> &'static str {
         match self {
@@ -259,11 +239,30 @@ impl ToolLabelStyle {
         }
     }
 
-    /// 返回侧边栏用量输入/输出统计行（如 `  输入 12k · 输出 3k` / `  In 12k · Out 3k`）。
+    /// 返回侧边栏「子代理」区块标题（英文采用复数 `Subagents`）。
+    pub const fn sidebar_subagents_title(self) -> &'static str {
+        match self {
+            Self::Zh => "子代理",
+            Self::Semantic => "Subagents",
+        }
+    }
+
+    /// 返回侧边栏可点击标题悬停时的轻量动作提示（透明模式下强化可交互感知）。
+    pub fn sidebar_hover_action(self, kind: &str) -> &'static str {
+        match (self, kind) {
+            (Self::Zh, "status") => "详情 ▸",
+            (Self::Semantic, "status") => "Status ▸",
+            (Self::Zh, "jump") => "定位 ▸",
+            (Self::Semantic, "jump") => "Jump ▸",
+            _ => "",
+        }
+    }
+
+    /// 返回侧边栏用量输入/输出统计行（无前导缩进，适配统一 0 列对齐网格）。
     pub fn sidebar_usage_io(self, input: &str, output: &str) -> String {
         match self {
-            Self::Zh => format!("  输入 {input} · 输出 {output}"),
-            Self::Semantic => format!("  In {input} · Out {output}"),
+            Self::Zh => format!("输入 {input} · 输出 {output}"),
+            Self::Semantic => format!("In {input} · Out {output}"),
         }
     }
 
