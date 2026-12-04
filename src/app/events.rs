@@ -57,7 +57,8 @@ impl App {
                 self.async_turn_last_event = None;
                 self.async_turn_saw_usage = false;
                 self.transcript.session_id = Some(session_id.clone());
-                if !config_options.is_empty() {
+                let has_new_config = !config_options.is_empty();
+                if has_new_config {
                     self.config_options = config_options;
                 }
                 if !modes.is_empty() {
@@ -76,6 +77,9 @@ impl App {
                     self.subagents.on_session_loaded(Some(&session_id));
                     self.toast(format!("已恢复会话 #{}", short_id(&session_id)), false);
                     self.auto_follow = true;
+                }
+                if has_new_config {
+                    self.apply_preferred_thought_level_if_needed();
                 }
                 if let Some(client) = &self.client {
                     client.send(AcpCommand::ListSessions { cwd: None });
@@ -166,6 +170,7 @@ impl App {
                     {
                         self.current_mode = m.current_value.clone();
                     }
+                    self.apply_preferred_thought_level_if_needed();
                 }
                 self.sync_wechat_state();
                 self.on_wechat_config_updated();

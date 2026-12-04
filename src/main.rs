@@ -187,6 +187,7 @@ async fn main() -> Result<()> {
         .and_then(ToolLabelStyle::parse)
         .unwrap_or(prefs.tool_labels);
     app.apply_display_prefs(prefs.thought_compact, prefs.todos_compact);
+    app.preferred_thought_level = prefs.thought_level.clone();
     if local_agy && let Some(root) = paths::agy_brain_dir() { app.subagents.enable_local(root); }
 
     // 2. 按配置异步启动微信接入守护（不阻塞终端初始化与首帧渲染）

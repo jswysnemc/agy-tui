@@ -12,7 +12,6 @@ use crate::app::QueuedMode;
 use crate::linebreak;
 use crate::paths;
 use crate::theme;
-use crate::transcript::format_short;
 
 use super::footer_hits::{FooterChip, FooterHits};
 use super::{HoverTarget, ViewState, overlay};
@@ -38,7 +37,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, view: &ViewState<'_>, show_cwd
 
     // 1. 先预留右侧核心上下文预警的最小预算，再裁剪绘制左侧可点击芯片，防止模型名过长挤没上下文告警
     let has_ctx = view.transcript.context_window > 0 && view.transcript.context_used > 0;
-    let min_right_reserve = if has_ctx && area.width >= 36 { 12usize } else { 0 };
+    let min_right_reserve = if has_ctx && area.width >= 32 { 8usize } else { 0 };
     let left_budget = usize::from(area.width).saturating_sub(min_right_reserve);
     let (left_spans, left_w) = build_left_spans(area, view, left_budget, &mut hits);
     frame.render_widget(Paragraph::new(Line::from(left_spans)), area);
@@ -224,7 +223,33 @@ fn build_left_spans(
     (left_spans, used)
 }
 
-/// 分层组装右侧上下文占用与累计 Token/缓存命中片段：宽余时全量清晰展示，窄屏逐级降级永不丢弃上下文预警。
+/// 底栏专用紧凑 Token 数值格式：10k 以上省略小数位（如 `210k`、`1M`），最大限度节省底栏列宽。
+fn format_compact_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        let m = n as f64 / 1_000_000.0;
+        let s = format!("{m:.1}");
+        format!("{}M", s.strip_suffix(".0").unwrap_or(&s))
+    } else if n >= 10_000 {
+        format!("{}k", (n + 500) / 1_000)
+    } else if n >= 1_000 {
+        let k = n as f64 / 1_000.0;
+        let s = format!("{k:.1}");
+        format!("{}k", s.strip_suffix(".0").unwrap_or(&s))
+    } else {
+        n.to_string()
+    }
+}
+
+/// 底栏专用紧凑百分比格式：10% 及以上取整（如 `21%`），10% 以下保留 1 位小数（如 `2.5%`）。
+fn format_compact_pct(pct: f64) -> String {
+    if pct >= 10.0 || pct <= 0.0 {
+        format!("{pct:.0}%")
+    } else {
+        format!("{pct:.1}%")
+    }
+}
+
+/// 分层组装右侧紧凑上下文与缓存命中率片段（不展示累计缓存数量，仅保留上下文占比与缓存百分比，窄屏逐级降级）。
 fn build_usage_spans(
     view: &ViewState<'_>,
     hovered: bool,
@@ -242,82 +267,66 @@ fn build_usage_spans(
     let ctx_part = if view.transcript.context_window > 0 && view.transcript.context_used > 0 {
         let pct =
             (view.transcript.context_used as f64 / view.transcript.context_window as f64) * 100.0;
-        let ctx_style = if pct >= 85.0 {
-            theme::error()
+        let pct_style = if pct >= 85.0 {
+            theme::error().add_modifier(Modifier::BOLD)
         } else if pct >= 60.0 {
-            theme::warn()
+            theme::warn().add_modifier(Modifier::BOLD)
         } else {
             theme::thought()
         };
-        let full = format!(
-            "{}/{}({:.1}%)",
-            format_short(view.transcript.context_used),
-            format_short(view.transcript.context_window),
-            pct
+        let ratio = format!(
+            "{}/{}",
+            format_compact_tokens(view.transcript.context_used),
+            format_compact_tokens(view.transcript.context_window),
         );
-        let short = format!("Ctx {:.0}%", pct);
-        Some((full, short, ctx_style))
+        let pct_text = format_compact_pct(pct);
+        Some((ratio, pct_text, pct_style))
     } else {
         None
     };
 
-    let total = view.transcript.total_input
-        + view.transcript.total_output
-        + view.transcript.total_cached_read;
     let denom = view.transcript.total_input + view.transcript.total_cached_read;
-    let cache_part = if total > 0 && denom > 0 && view.transcript.total_cached_read > 0 {
+    let cache_part = if denom > 0 && view.transcript.total_cached_read > 0 {
         let hit_pct = (view.transcript.total_cached_read * 100) / denom;
         let hit_style = if hit_pct >= 50 {
             theme::good()
         } else {
             theme::dim()
         };
-        Some((hit_pct, hit_style))
+        let hit_text = view.tool_labels.cache_hit_label(hit_pct, true);
+        Some((hit_text, hit_style))
     } else {
         None
     };
 
-    // 按宽度从完整可读 -> 紧凑缓存 -> 仅上下文全写 -> 极简 Ctx% 逐级退化
-    let build = |use_readable_cache: bool, include_total: bool, use_short_ctx: bool| {
+    // 3 级紧凑退化：`210k/1M 21% 缓93%` -> `21% 缓93%` -> `21%`（始终保留上下文占比与缓存百分比核心信息）
+    let build = |include_ratio: bool, include_cache: bool| {
         let mut spans: Vec<Span<'static>> = Vec::new();
         let mut width = 0usize;
-        if let Some((full_ctx, short_ctx, ctx_style)) = &ctx_part {
-            let txt = if use_short_ctx { short_ctx } else { full_ctx };
-            width += txt.width();
-            spans.push(Span::styled(txt.clone(), style_with_hover(*ctx_style)));
+        if let Some((ratio, pct_text, pct_style)) = &ctx_part {
+            if include_ratio {
+                width += ratio.width() + 1;
+                spans.push(Span::styled(ratio.clone(), style_with_hover(theme::dim())));
+                spans.push(Span::styled(" ", style_with_hover(theme::faint())));
+            }
+            width += pct_text.width();
+            spans.push(Span::styled(pct_text.clone(), style_with_hover(*pct_style)));
         }
-        if include_total && total > 0 {
+        if include_cache
+            && let Some((hit_text, hit_style)) = &cache_part
+        {
             if !spans.is_empty() {
-                spans.push(Span::styled(" · ", style_with_hover(theme::faint())));
-                width += 3;
+                spans.push(Span::styled(" ", style_with_hover(theme::faint())));
+                width += 1;
             }
-            let sum_text = format!("Σ{}", format_short(total));
-            width += sum_text.width();
-            spans.push(Span::styled(sum_text, style_with_hover(theme::accent())));
-            if let Some((hit_pct, hit_style)) = cache_part {
-                if use_readable_cache {
-                    spans.push(Span::styled(" · ", style_with_hover(theme::faint())));
-                    width += 3;
-                    let lbl = view.tool_labels.cache_hit_label(hit_pct, false);
-                    width += lbl.width();
-                    spans.push(Span::styled(lbl, style_with_hover(hit_style)));
-                } else {
-                    let lbl = format!("({})", view.tool_labels.cache_hit_label(hit_pct, true));
-                    width += lbl.width();
-                    spans.push(Span::styled(lbl, style_with_hover(hit_style)));
-                }
-            }
+            width += hit_text.width();
+            spans.push(Span::styled(hit_text.clone(), style_with_hover(*hit_style)));
         }
         (spans, width)
     };
 
-    for (readable_cache, inc_total, short_ctx) in [
-        (true, true, false),
-        (false, true, false),
-        (false, false, false),
-        (false, false, true),
-    ] {
-        let (spans, w) = build(readable_cache, inc_total, short_ctx);
+    for (inc_ratio, inc_cache) in [(true, true), (false, true), (false, false)] {
+        let (spans, w) = build(inc_ratio, inc_cache);
         if w > 0 && w <= avail {
             return (spans, w);
         }
@@ -333,6 +342,7 @@ mod tests {
 
     use crate::app::App;
     use crate::theme::{self, ThemePreset};
+    use crate::ui::rows::ToolLabelStyle;
 
     #[test]
     fn footer_colors_usage_cache_cwd_and_branch_distinctly_and_aligns_usage_hitbox() {
@@ -364,33 +374,45 @@ mod tests {
             x += u16::try_from(sym.width()).unwrap_or(1).max(1);
         }
 
-        // 1. 验证右侧包含上下文、累计用量、可读缓存命中率、工作目录与 Git 分支
-        assert!(row_text.contains("210.2k/1M(21.0%)"), "missing context usage: {row_text:?}");
-        assert!(row_text.contains("Σ4M"), "missing total tokens: {row_text:?}");
-        assert!(row_text.contains("缓存 93%"), "missing cache hit rate: {row_text:?}");
+        // 1. 验证右侧采用紧凑上下文 + 缓存百分比格式，且不再输出累计缓存数量 `Σ4M`
+        assert!(row_text.contains("210k/1M 21% 缓93%"), "expected compact usage: {row_text:?}");
+        assert!(!row_text.contains("Σ"), "footer must omit cached total token count: {row_text:?}");
         assert!(row_text.contains("(main)"), "missing git branch: {row_text:?}");
 
-        // 2. 验证四段采用不同的语义前景色
+        // 2. 验证各段采用不同的语义前景色
         let find_col = |needle: &str| -> u16 {
             let byte_idx = row_text.find(needle).expect("needle in footer");
             row_text[..byte_idx].width() as u16
         };
-        let ctx_col = find_col("210.2k");
-        let sum_col = find_col("Σ4M");
-        let cache_col = find_col("缓存 93%");
+        let ratio_col = find_col("210k/1M");
+        let pct_col = find_col("21%");
+        let cache_col = find_col("缓93%");
         let branch_col = find_col("main");
 
-        assert_eq!(buf[(ctx_col, footer_y)].fg, p.thought);
-        assert_eq!(buf[(sum_col, footer_y)].fg, p.accent);
+        assert_eq!(buf[(ratio_col, footer_y)].fg, p.dim);
+        assert_eq!(buf[(pct_col, footer_y)].fg, p.thought);
         assert_eq!(buf[(cache_col, footer_y)].fg, p.good);
         assert_eq!(buf[(branch_col, footer_y)].fg, p.picked);
 
-        // 3. 验证 usage_cell 热区严格覆盖用量段，不偏移到路径/分支上
+        // 3. 验证 usage_cell 热区严格覆盖紧凑用量段，不偏移到路径/分支上
         let hit = app.last_hits.footer.usage_cell;
         assert_eq!(hit.y, footer_y);
-        assert_eq!(hit.x, ctx_col);
+        assert_eq!(hit.x, ratio_col);
         assert!(hit.right() <= find_col("(main)"));
         assert!(app.last_hits.footer.model.width > 0, "footer model chip should be clickable");
+
+        // 4. 英文语义风格下缓存百分比显示 `C93%`
+        app.tool_labels = ToolLabelStyle::Semantic;
+        term.draw(|f| app.render(f)).unwrap();
+        let en_buf = term.backend().buffer();
+        let mut en_row = String::new();
+        let mut ex = 0u16;
+        while ex < 120 {
+            let sym = en_buf[(ex, footer_y)].symbol();
+            en_row.push_str(sym);
+            ex += u16::try_from(sym.width()).unwrap_or(1).max(1);
+        }
+        assert!(en_row.contains("210k/1M 21% C93%"), "expected en compact usage: {en_row:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

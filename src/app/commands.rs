@@ -492,15 +492,113 @@ impl App {
         }
     }
 
+    /// 下发 ACP 配置项变更；当在主后端修改思考等级（`thought_level` / `reasoning_effort`）时同步持久化到本地偏好。
+    ///
+    /// 参数:
+    /// - `config_id`: 目标配置 ID 或类别（如 `"model"`、`"thought_level"`、`"mode"`）
+    /// - `value`: 目标配置值
     pub(super) fn set_config_option(&mut self, config_id: &str, value: &str) {
+        let is_thought = config_id == "thought_level"
+            || config_id == "reasoning_effort"
+            || self.config_options.iter().any(|c| {
+                (c.id == config_id || c.category == config_id)
+                    && (c.id == "thought_level"
+                        || c.category == "thought_level"
+                        || c.id == "reasoning_effort")
+            });
+        // 1. 解析后端实际配置 ID（兼容 `thought_level` 与 Codex 的 `reasoning_effort`）
+        let resolved_id = self
+            .config_options
+            .iter()
+            .find(|c| {
+                c.id == config_id
+                    || c.category == config_id
+                    || (config_id == "thought_level" && c.id == "reasoning_effort")
+            })
+            .map(|c| c.id.clone())
+            .unwrap_or_else(|| config_id.to_string());
+        // 2. 主后端修改思考等级时写入本地持久化偏好，避免重启/新会话重复选择
+        if is_thought && self.active_backend_id == 0 && !value.trim().is_empty() {
+            self.preferred_thought_level = Some(value.to_string());
+            self.last_auto_applied_thought = self.current_session_model_key();
+            self.save_prefs();
+        }
         let Some(sid) = self.transcript.session_id.clone() else {
             return;
         };
         if let Some(client) = self.active_client() {
             client.send(AcpCommand::SetConfigOption {
                 session_id: sid,
-                config_id: config_id.to_string(),
+                config_id: resolved_id,
                 value: value.to_string(),
+            });
+        }
+    }
+
+    /// 返回当前主会话与当前模型的组合标识，用于去重自动恢复思考等级的请求。
+    fn current_session_model_key(&self) -> Option<(String, String)> {
+        let sid = self.transcript.session_id.clone()?;
+        let model = self
+            .config_options
+            .iter()
+            .find(|c| c.id == "model" || c.category == "model")
+            .map(|c| c.current_value.clone())
+            .unwrap_or_else(|| self.fallback_model_name.clone());
+        Some((sid, model))
+    }
+
+    /// 在主后端会话就绪或模型切换回推配置后，自动应用用户持久化的思考等级偏好（同一会话+模型仅尝试一次）。
+    pub(super) fn apply_preferred_thought_level_if_needed(&mut self) {
+        if self.active_backend_id != 0 {
+            return;
+        }
+        let Some(pref) = self
+            .preferred_thought_level
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let Some(key) = self.current_session_model_key() else {
+            return;
+        };
+        if self.last_auto_applied_thought.as_ref() == Some(&key) {
+            return;
+        }
+        let Some(opt) = self.config_options.iter().find(|c| {
+            c.id == "thought_level"
+                || c.category == "thought_level"
+                || c.id == "reasoning_effort"
+        }) else {
+            return;
+        };
+        // 1. 优先精确匹配 value，其次忽略大小写匹配 value/name，确保跨模型兼容
+        let matched = opt
+            .options
+            .iter()
+            .find(|o| o.value == pref)
+            .or_else(|| {
+                opt.options
+                    .iter()
+                    .find(|o| o.value.eq_ignore_ascii_case(pref) || o.name.eq_ignore_ascii_case(pref))
+            })
+            .map(|o| o.value.clone());
+        let Some(target_value) = matched else {
+            self.last_auto_applied_thought = Some(key);
+            return;
+        };
+        let config_id = opt.id.clone();
+        let already_set = opt.current_value == target_value;
+        self.last_auto_applied_thought = Some(key.clone());
+        if already_set {
+            return;
+        }
+        if let Some(client) = &self.client {
+            client.send(AcpCommand::SetConfigOption {
+                session_id: key.0,
+                config_id,
+                value: target_value,
             });
         }
     }

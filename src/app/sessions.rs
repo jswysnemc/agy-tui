@@ -245,6 +245,7 @@ impl App {
         self.active_backend_id = 0;
         self.active_worker = None;
         self.pending_resume = pending_resume;
+        self.last_auto_applied_thought = None;
         self.transcript = Transcript::new();
         self.transcript.default_thought_display = if self.thought_compact {
             crate::transcript::ThoughtDisplay::Collapsed

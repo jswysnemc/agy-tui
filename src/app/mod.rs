@@ -74,6 +74,9 @@ pub struct UserPrefs {
     /// 是否将待办清单（Todos）默认收起为单行（默认 `true`）
     #[serde(default = "default_true")]
     pub todos_compact: bool,
+    /// 持久化的模型思考等级偏好（如 `low` / `medium` / `high` / `xhigh`，新建/恢复会话及切换模型后自动恢复）
+    #[serde(default)]
+    pub thought_level: Option<String>,
     #[serde(default)]
     pub wechat_enabled: bool,
 }
@@ -96,6 +99,7 @@ impl Default for UserPrefs {
             tool_labels: ToolLabelStyle::default(),
             thought_compact: false,
             todos_compact: true,
+            thought_level: None,
             wechat_enabled: false,
         }
     }
@@ -201,6 +205,10 @@ pub struct App {
     pub thought_compact: bool,
     /// 待办 Todos 默认是否收起为单行（持久化偏好，默认 `true`）
     pub todos_compact: bool,
+    /// 持久化的模型思考等级偏好（重启/新建/恢复会话及切换模型后自动同步至后端）
+    pub preferred_thought_level: Option<String>,
+    /// 已自动尝试同步思考等级的 `(session_id, model_value)` 键，防止同一会话+模型循环下发
+    pub last_auto_applied_thought: Option<(String, String)>,
     pub busy: bool,
     pub queued_mode: QueuedMode,
     pub queued_messages: VecDeque<QueuedMessage>,
@@ -283,6 +291,8 @@ impl App {
             todo_bar_expanded: false,
             thought_compact: false,
             todos_compact: true,
+            preferred_thought_level: None,
+            last_auto_applied_thought: None,
             busy: false,
             queued_mode: QueuedMode::default(),
             queued_messages: VecDeque::new(),
@@ -648,6 +658,7 @@ impl App {
             tool_labels: self.tool_labels,
             thought_compact: self.thought_compact,
             todos_compact: self.todos_compact,
+            thought_level: self.preferred_thought_level.clone(),
             wechat_enabled: self.wechat.persisted_enabled,
         };
         prefs.save();

@@ -139,21 +139,20 @@ impl ToolLabelStyle {
         }
     }
 
-    /// 返回底栏缓存命中率展示文案（宽余时清晰可读，窄屏可紧凑回退）。
+    /// 返回底栏与侧边栏缓存命中率展示文案（侧边栏清晰可读，底栏采用极简紧凑写法）。
     ///
     /// 参数:
     /// - `pct`: 缓存命中百分比
-    /// - `compact`: 是否启用窄屏紧凑写法
+    /// - `compact`: 是否启用底栏紧凑写法
     ///
     /// 返回:
-    /// - 如 `缓存 93%` / `Cache 93%` 或紧凑 `C93%`
+    /// - 如 `缓存 93%` / `Cache 93%` 或紧凑 `缓93%` / `C93%`
     pub fn cache_hit_label(self, pct: u64, compact: bool) -> String {
-        if compact {
-            return format!("C{pct}%");
-        }
-        match self {
-            Self::Zh => format!("缓存 {pct}%"),
-            Self::Semantic => format!("Cache {pct}%"),
+        match (self, compact) {
+            (Self::Zh, false) => format!("缓存 {pct}%"),
+            (Self::Zh, true) => format!("缓{pct}%"),
+            (Self::Semantic, false) => format!("Cache {pct}%"),
+            (Self::Semantic, true) => format!("C{pct}%"),
         }
     }
 
