@@ -72,7 +72,10 @@ pub fn is_question_tool(name: &str, kind: &str) -> bool {
 /// - 属于空白或模板占位文案时返回 `true`
 pub fn is_generic_elicitation_message(msg: &str) -> bool {
     let trimmed = msg.trim();
-    if trimmed.is_empty() || trimmed == "代理需要您的回复以继续" {
+    if trimmed.is_empty()
+        || trimmed == crate::i18n::catalog(crate::i18n::Locale::Zh).elicitation.default_message
+        || trimmed == crate::i18n::catalog(crate::i18n::Locale::En).elicitation.default_message
+    {
         return true;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -132,7 +135,7 @@ impl QuestionRecord {
         if !self.message.trim().is_empty() {
             return self.message.trim().to_string();
         }
-        "等待确认".to_string()
+        crate::i18n::m().elicitation.awaiting_confirm.clone()
     }
 
     /// 当会话由历史恢复（内存中无实时作答记录）时，从工具入参 `rawInput` 与输出 `output` 解析结构化问答细则。
@@ -229,7 +232,10 @@ fn field_option_labels(kind: &ElicitationFieldKind) -> Vec<String> {
                 }
             })
             .collect(),
-        ElicitationFieldKind::Boolean { .. } => vec!["是 (Yes)".into(), "否 (No)".into()],
+        ElicitationFieldKind::Boolean { .. } => {
+            let el = &crate::i18n::m().elicitation;
+            vec![el.bool_yes.clone(), el.bool_no.clone()]
+        }
         ElicitationFieldKind::Text { .. } | ElicitationFieldKind::Number { .. } => Vec::new(),
     }
 }
@@ -395,39 +401,45 @@ fn value_to_question_answer(val: &Value, other_text: Option<&str>) -> Option<Que
             if t.is_empty() {
                 other_text.map(|c| QuestionAnswer::Text(c.to_string()))
             } else if let Some(custom) = other_text {
+                let tag = crate::i18n::fmt(
+                    &crate::i18n::m().elicitation.custom_answer_fmt,
+                    &[("custom", custom)],
+                );
                 if t.eq_ignore_ascii_case("other") {
-                    Some(QuestionAnswer::Selected(vec![format!("自定义: {custom}")]))
+                    Some(QuestionAnswer::Selected(vec![tag]))
                 } else {
-                    Some(QuestionAnswer::Selected(vec![
-                        t.to_string(),
-                        format!("自定义: {custom}"),
-                    ]))
+                    Some(QuestionAnswer::Selected(vec![t.to_string(), tag]))
                 }
             } else {
                 Some(QuestionAnswer::Selected(vec![t.to_string()]))
             }
         }
         Value::Array(arr) => {
+            let custom_tag = other_text.map(|custom| {
+                crate::i18n::fmt(
+                    &crate::i18n::m().elicitation.custom_answer_fmt,
+                    &[("custom", custom)],
+                )
+            });
             let mut picks: Vec<String> = arr
                 .iter()
                 .filter_map(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|s| {
-                    if let Some(custom) = other_text
+                    if let Some(tag) = &custom_tag
                         && s.eq_ignore_ascii_case("other")
                     {
-                        format!("自定义: {custom}")
+                        tag.clone()
                     } else {
                         s.to_string()
                     }
                 })
                 .collect();
-            if let Some(custom) = other_text {
-                let custom_tag = format!("自定义: {custom}");
-                if !picks.iter().any(|p| p == &custom_tag) {
-                    picks.push(custom_tag);
-                }
+            if let Some(tag) = custom_tag
+                && !picks.iter().any(|p| p == &tag)
+            {
+                picks.push(tag);
             }
             (!picks.is_empty()).then_some(QuestionAnswer::Selected(picks))
         }
@@ -436,9 +448,19 @@ fn value_to_question_answer(val: &Value, other_text: Option<&str>) -> Option<Que
 }
 
 fn is_vague_question_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed == crate::i18n::catalog(crate::i18n::Locale::Zh).elicitation.awaiting_confirm
+        || trimmed.eq_ignore_ascii_case(
+            &crate::i18n::catalog(crate::i18n::Locale::En)
+                .elicitation
+                .awaiting_confirm,
+        )
+    {
+        return true;
+    }
     matches!(
-        title.trim().to_ascii_lowercase().as_str(),
-        "" | "ask_question" | "askuserquestion" | "ask_user_question" | "ask user question" | "等待确认"
+        trimmed.to_ascii_lowercase().as_str(),
+        "" | "ask_question" | "askuserquestion" | "ask_user_question" | "ask user question"
     )
 }
 

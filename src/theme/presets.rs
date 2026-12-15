@@ -76,32 +76,34 @@ impl ThemePreset {
         }
     }
 
-    /// 返回面向界面展示的中文说明标签。
+    /// 返回面向界面展示的说明标签。
     pub fn label(self) -> &'static str {
+        let pr = &crate::i18n::m().theme.presets;
         match self {
-            Self::MiyuLavender => "Miyu Lavender (莫兰迪紫蓝·默认)",
-            Self::MiyuNight => "Miyu Night (Tokyo Night 深色)",
-            Self::CatppuccinMocha => "Catppuccin Mocha (柔绒暖紫黑)",
-            Self::RosePine => "Rosé Pine (月光玫瑰松)",
-            Self::KanagawaWave => "Kanagawa Wave (浮世绘墨浪)",
-            Self::Nord => "Nord (北欧极夜蓝灰)",
-            Self::EverforestDark => "Everforest Dark (森雾暖暗绿)",
-            Self::GruvboxDark => "Gruvbox Dark (复古胶片暖棕)",
-            Self::Dracula => "Dracula (霓虹魅紫)",
-            Self::MiyuForest => "Miyu Forest (MD3 鼠尾草暗色)",
-            Self::CatppuccinLatte => "Catppuccin Latte (拿铁柔白)",
-            Self::MiyuDay => "Miyu Day (冷调清浅)",
-            Self::MiyuPaper => "Miyu Paper (暖调纸质浅色)",
-            Self::Terminal => "Terminal (透明跟随终端)",
+            Self::MiyuLavender => pr.miyu_lavender.as_str(),
+            Self::MiyuNight => pr.miyu_night.as_str(),
+            Self::CatppuccinMocha => pr.catppuccin_mocha.as_str(),
+            Self::RosePine => pr.rose_pine.as_str(),
+            Self::KanagawaWave => pr.kanagawa_wave.as_str(),
+            Self::Nord => pr.nord.as_str(),
+            Self::EverforestDark => pr.everforest_dark.as_str(),
+            Self::GruvboxDark => pr.gruvbox_dark.as_str(),
+            Self::Dracula => pr.dracula.as_str(),
+            Self::MiyuForest => pr.miyu_forest.as_str(),
+            Self::CatppuccinLatte => pr.catppuccin_latte.as_str(),
+            Self::MiyuDay => pr.miyu_day.as_str(),
+            Self::MiyuPaper => pr.miyu_paper.as_str(),
+            Self::Terminal => pr.terminal.as_str(),
         }
     }
 
     /// 返回该内置主题的简短分类标记。
     pub fn category_tag(self) -> &'static str {
+        let th = &crate::i18n::m().theme;
         match self {
-            Self::Terminal => "透明",
-            Self::CatppuccinLatte | Self::MiyuDay | Self::MiyuPaper => "浅色",
-            _ => "深色",
+            Self::Terminal => th.cat_transparent.as_str(),
+            Self::CatppuccinLatte | Self::MiyuDay | Self::MiyuPaper => th.cat_light.as_str(),
+            _ => th.cat_dark.as_str(),
         }
     }
 

@@ -130,7 +130,7 @@ impl App {
                     self.workers.max_depth,
                 );
                 let _ = reply.send(WorkerRpcResponse::Ok {
-                    message: "本机 ACP Worker 能力快照".into(),
+                    message: crate::i18n::m().worker.cap_snapshot.clone(),
                     worker: None,
                     workers: Vec::new(),
                     reply: None,
@@ -147,10 +147,12 @@ impl App {
             }
             WorkerRpcRequest::List => {
                 let workers = self.collect_worker_summaries(false);
+                let wk = &crate::i18n::m().worker;
                 let msg = if workers.is_empty() {
-                    "当前暂无 Worker 会话".into()
+                    wk.list_empty.clone()
                 } else {
-                    format!("共 {} 个 Worker 会话", workers.len())
+                    let count_s = workers.len().to_string();
+                    crate::i18n::fmt(&wk.list_count, &[("count", &count_s)])
                 };
                 let _ = reply.send(WorkerRpcResponse::Ok {
                     message: msg,
@@ -179,12 +181,18 @@ impl App {
                                 capabilities: None,
                             },
                             None => WorkerRpcResponse::Err {
-                                message: format!("未找到 Worker: {target}"),
+                                message: crate::i18n::fmt(
+                                    &crate::i18n::m().worker.not_found,
+                                    &[("target", &target)],
+                                ),
                             },
                         }
                     }
                     None => WorkerRpcResponse::Err {
-                        message: format!("未找到 Worker: {target}"),
+                        message: crate::i18n::fmt(
+                            &crate::i18n::m().worker.not_found,
+                            &[("target", &target)],
+                        ),
                     },
                 };
                 let _ = reply.send(resp);
@@ -205,24 +213,21 @@ impl App {
         params: SpawnWorkerParams,
         reply: tokio::sync::oneshot::Sender<WorkerRpcResponse>,
     ) {
+        let wk = &crate::i18n::m().worker;
         // 1. 校验嵌套深度与并发存活 Worker 上限
         let next_depth = params.caller_depth.saturating_add(1);
         if next_depth > self.workers.max_depth {
+            let max_s = self.workers.max_depth.to_string();
             let _ = reply.send(WorkerRpcResponse::Err {
-                message: format!(
-                    "超过 Worker 最大嵌套派生深度限制（max_depth={}）",
-                    self.workers.max_depth
-                ),
+                message: crate::i18n::fmt(&wk.max_depth, &[("max", &max_s)]),
             });
             return;
         }
         let alive_count = self.count_alive_workers();
         if alive_count >= self.workers.max_workers {
+            let max_s = self.workers.max_workers.to_string();
             let _ = reply.send(WorkerRpcResponse::Err {
-                message: format!(
-                    "存活 Worker 数量已达上限（max_workers={}），请先 close 已完成的 Worker",
-                    self.workers.max_workers
-                ),
+                message: crate::i18n::fmt(&wk.max_workers, &[("max", &max_s)]),
             });
             return;
         }
@@ -303,8 +308,12 @@ impl App {
                     (Some(handle), wt_cwd)
                 }
                 Err(err) => {
+                    let err_s = format!("{err:#}");
                     let _ = reply.send(WorkerRpcResponse::Err {
-                        message: format!("初始化隔离 Worktree 失败: {err:#}"),
+                        message: crate::i18n::fmt(
+                            &crate::i18n::m().worker.worktree_init_err,
+                            &[("err", &err_s)],
+                        ),
                     });
                     return;
                 }
@@ -326,8 +335,12 @@ impl App {
                 if let Some(handle) = worktree_handle {
                     remove_worktree(&handle);
                 }
+                let err_s = err.to_string();
                 let _ = reply.send(WorkerRpcResponse::Err {
-                    message: format!("启动 Worker ACP 后端失败: {err}"),
+                    message: crate::i18n::fmt(
+                        &crate::i18n::m().worker.backend_start_err,
+                        &[("err", &err_s)],
+                    ),
                 });
                 return;
             }
@@ -348,7 +361,7 @@ impl App {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
-            .unwrap_or_else(|| "连接中…".into());
+            .unwrap_or_else(|| crate::i18n::m().app.connecting.clone());
         let meta = WorkerMeta {
             worker_id: worker_id.clone(),
             name: worker_name.clone(),
@@ -434,7 +447,14 @@ impl App {
                 detail: None,
             },
         );
-        self.toast(format!("已创建 Worker：{worker_name} ({worker_id})"), false);
+        let wk = &crate::i18n::m().worker;
+        self.toast(
+            crate::i18n::fmt(
+                &wk.spawned_toast,
+                &[("name", &worker_name), ("id", &worker_id)],
+            ),
+            false,
+        );
 
         if params.wait {
             self.workers
@@ -445,7 +465,10 @@ impl App {
         } else {
             let summary = self.worker_summary_for_key(&slot_key, false).map(Box::new);
             let _ = reply.send(WorkerRpcResponse::Ok {
-                message: format!("已创建 Worker {worker_id} ({worker_name})"),
+                message: crate::i18n::fmt(
+                    &wk.spawned_reply,
+                    &[("id", &worker_id), ("name", &worker_name)],
+                ),
                 worker: summary,
                 workers: Vec::new(),
                 reply: None,
@@ -462,9 +485,10 @@ impl App {
         wait: bool,
         reply: tokio::sync::oneshot::Sender<WorkerRpcResponse>,
     ) {
+        let wk = &crate::i18n::m().worker;
         let Some(slot_key) = self.find_worker_slot_key(target) else {
             let _ = reply.send(WorkerRpcResponse::Err {
-                message: format!("未找到 Worker: {target}"),
+                message: crate::i18n::fmt(&wk.not_found, &[("target", target)]),
             });
             return;
         };
@@ -476,7 +500,7 @@ impl App {
         if self.active_slot_key().as_deref() == Some(slot_key.as_str()) {
             if self.active_worker.as_ref().is_some_and(|w| w.closed) {
                 let _ = reply.send(WorkerRpcResponse::Err {
-                    message: format!("Worker {worker_id} 已关闭，无法继续发送指令"),
+                    message: crate::i18n::fmt(&wk.worker_closed, &[("id", &worker_id)]),
                 });
                 return;
             }
@@ -513,7 +537,7 @@ impl App {
             // 2. 目标 Worker 在后台槽位中：重置本轮计时并压入队列，就绪空闲时立即派发
             if slot.worker.as_ref().is_some_and(|w| w.closed) {
                 let _ = reply.send(WorkerRpcResponse::Err {
-                    message: format!("Worker {worker_id} 已关闭，无法继续发送指令"),
+                    message: crate::i18n::fmt(&wk.worker_closed, &[("id", &worker_id)]),
                 });
                 return;
             }
@@ -535,7 +559,7 @@ impl App {
             self.dispatch_background_queued_prompts();
         } else {
             let _ = reply.send(WorkerRpcResponse::Err {
-                message: format!("未找到 Worker: {target}"),
+                message: crate::i18n::fmt(&crate::i18n::m().worker.not_found, &[("target", target)]),
             });
             return;
         }
@@ -549,7 +573,10 @@ impl App {
         } else {
             let summary = self.worker_summary_for_key(&slot_key, false).map(Box::new);
             let _ = reply.send(WorkerRpcResponse::Ok {
-                message: format!("已向 Worker {worker_id} 投递指令"),
+                message: crate::i18n::fmt(
+                    &crate::i18n::m().worker.sent_reply,
+                    &[("id", &worker_id)],
+                ),
                 worker: summary,
                 workers: Vec::new(),
                 reply: None,

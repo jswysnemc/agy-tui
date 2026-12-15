@@ -343,7 +343,7 @@ fn normalize_question_title(raw: &str, name: &str, raw_input: Option<&Value>) ->
     if !raw.is_empty() {
         raw.to_string()
     } else {
-        "等待确认".to_string()
+        crate::i18n::m().elicitation.awaiting_confirm.clone()
     }
 }
 

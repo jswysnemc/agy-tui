@@ -27,17 +27,18 @@ pub enum SessionLiveStatus {
 }
 
 impl SessionLiveStatus {
-    /// 返回用于 `/resume` 选择器与状态提示的简洁中文标签。
+    /// 返回用于 `/resume` 选择器与状态提示的简洁标签。
     ///
     /// 返回:
     /// - 对应状态的简短标签文本
-    pub const fn badge_label(self) -> &'static str {
+    pub fn badge_label(self) -> &'static str {
+        let ss = &crate::i18n::m().session_status;
         match self {
-            Self::WaitingInput => "待输入",
-            Self::Running => "运行中",
-            Self::ActiveIdle { unread_done: true } => "已完成",
-            Self::ActiveIdle { unread_done: false } => "已激活",
-            Self::Inactive => "未激活",
+            Self::WaitingInput => ss.waiting.as_str(),
+            Self::Running => ss.running.as_str(),
+            Self::ActiveIdle { unread_done: true } => ss.done.as_str(),
+            Self::ActiveIdle { unread_done: false } => ss.active.as_str(),
+            Self::Inactive => ss.inactive.as_str(),
         }
     }
 

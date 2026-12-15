@@ -64,11 +64,14 @@ pub fn draw_elicitation_drawer(
     let p = theme::palette();
     frame.render_widget(Clear, area);
 
+    let el = &crate::i18n::m().elicitation;
     let field_count = state.req.fields.len();
     let title = if field_count > 1 {
-        format!(" ◇ 代理提问 ({}/{}) ", state.active_field + 1, field_count)
+        let cur_s = (state.active_field + 1).to_string();
+        let tot_s = field_count.to_string();
+        crate::i18n::fmt(&el.title_multi, &[("current", &cur_s), ("total", &tot_s)])
     } else {
-        " ◇ 代理提问 ".to_string()
+        el.title_single.clone()
     };
 
     let bottom_y = area.bottom().saturating_sub(1);
@@ -222,16 +225,17 @@ fn build_footer_hints(
     state: &ElicitationState,
     hover: &HoverTarget,
 ) -> (Line<'static>, Vec<(Rect, OverlayFooterAction)>) {
+    let el = &crate::i18n::m().elicitation;
     let field_count = state.req.fields.len();
     if state.req.mode == "url" || field_count == 0 {
         let mut segs: Vec<(&str, Option<OverlayFooterAction>)> =
-            vec![("Enter 确认", Some(OverlayFooterAction::Confirm))];
+            vec![(crate::i18n::m().overlay.hint_confirm.as_str(), Some(OverlayFooterAction::Confirm))];
         if state.req.url.is_some() {
             segs.push((" · ", None));
-            segs.push(("O 打开链接", Some(OverlayFooterAction::OpenUrl)));
+            segs.push((el.btn_open_link.as_str(), Some(OverlayFooterAction::OpenUrl)));
         }
         segs.push((" · ", None));
-        segs.push(("Esc 取消", Some(OverlayFooterAction::Close)));
+        segs.push((el.btn_cancel.as_str(), Some(OverlayFooterAction::Close)));
         return build_right_hint_line(area, bottom_y, &segs, hover);
     }
     let active = state.active_field.min(field_count - 1);
@@ -239,24 +243,24 @@ fn build_footer_hints(
     let is_editing = state.answers[active].editing_text;
     let prefix = match (&field.kind, is_editing, field_count > 1) {
         (ElicitationFieldKind::Text { .. } | ElicitationFieldKind::Number { .. }, _, true) => {
-            "输入回答 · Tab 切题 · "
+            el.hint_text_multi.as_str()
         }
         (ElicitationFieldKind::Text { .. } | ElicitationFieldKind::Number { .. }, _, false) => {
-            "输入回答 · "
+            el.hint_text_single.as_str()
         }
-        (_, true, _) => "输入自定义内容 · ",
-        (ElicitationFieldKind::MultiSelect { .. }, false, _) => "点击/Space 勾选 · ",
-        (_, false, true) => "点击/↑↓ 选择 · ←→ 切题 · ",
-        (_, false, false) => "点击/↑↓ 选择 · ",
+        (_, true, _) => el.hint_custom.as_str(),
+        (ElicitationFieldKind::MultiSelect { .. }, false, _) => el.hint_multi.as_str(),
+        (_, false, true) => el.hint_single_multi.as_str(),
+        (_, false, false) => el.hint_single.as_str(),
     };
     build_right_hint_line(
         area,
         bottom_y,
         &[
             (prefix, None),
-            ("Enter 提交", Some(OverlayFooterAction::Confirm)),
+            (el.btn_submit.as_str(), Some(OverlayFooterAction::Confirm)),
             (" · ", None),
-            ("Esc 取消", Some(OverlayFooterAction::Close)),
+            (el.btn_cancel.as_str(), Some(OverlayFooterAction::Close)),
         ],
         hover,
     )
@@ -276,7 +280,11 @@ fn build_tabs_line(
     for i in 0..field_count {
         let done = state.is_field_answered(i);
         let mark = if done { "✓" } else { "·" };
-        let label = format!(" {mark} 问题{} ", i + 1);
+        let num_s = (i + 1).to_string();
+        let label = crate::i18n::fmt(
+            &crate::i18n::m().elicitation.tab_question,
+            &[("mark", mark), ("num", &num_s)],
+        );
         let label_w = u16::try_from(label.width()).unwrap_or(0);
         if tab_x < inner.right() && label_w > 0 {
             let w = label_w.min(inner.right().saturating_sub(tab_x));
@@ -307,11 +315,17 @@ fn build_scroll_hint(scroll_off: usize, max_scroll: usize) -> Option<String> {
     if max_scroll == 0 {
         return None;
     }
+    let el = &crate::i18n::m().elicitation;
     let below = max_scroll.saturating_sub(scroll_off);
+    let above_s = scroll_off.to_string();
+    let below_s = below.to_string();
     match (scroll_off > 0, below > 0) {
-        (true, true) => Some(format!(" ↑{scroll_off} · ↓{below} · 滚轮/PgUp/PgDn ")),
-        (false, true) => Some(format!(" ↓还有 {below} 行 · 滚轮/PgDn ")),
-        (true, false) => Some(format!(" ↑上方 {scroll_off} 行 · 滚轮/PgUp ")),
+        (true, true) => Some(crate::i18n::fmt(
+            &el.scroll_both,
+            &[("above", &above_s), ("below", &below_s)],
+        )),
+        (false, true) => Some(crate::i18n::fmt(&el.scroll_below, &[("below", &below_s)])),
+        (true, false) => Some(crate::i18n::fmt(&el.scroll_above, &[("above", &above_s)])),
         (false, false) => None,
     }
 }

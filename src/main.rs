@@ -10,6 +10,7 @@ mod clipboard_unix;
 mod completion;
 mod diff;
 mod editor;
+mod i18n;
 mod input;
 mod keyboard;
 mod linebreak;
@@ -34,7 +35,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use crossterm::cursor;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
@@ -97,6 +98,10 @@ struct Cli {
     #[arg(long)]
     no_sidebar: bool,
 
+    /// 界面语言（zh 默认中文 / en 英文）
+    #[arg(long)]
+    lang: Option<String>,
+
     /// 工具调用描述风格（zh 中文标签 / en 语义英文，如 Ran / Read / Edited / Explored）
     #[arg(long = "tool-labels")]
     tool_labels: Option<String>,
@@ -114,9 +119,55 @@ struct Cli {
     demo: bool,
 }
 
+fn peek_cli_lang_arg() -> Option<i18n::Locale> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--lang" {
+            if let Some(val) = args.next() {
+                return i18n::Locale::parse(&val);
+            }
+        } else if let Some(val) = arg.strip_prefix("--lang=") {
+            return i18n::Locale::parse(val);
+        }
+    }
+    None
+}
+
+fn localized_cli_command() -> clap::Command {
+    let c = &i18n::m().cli;
+    Cli::command()
+        .about(c.about.as_str())
+        .mut_subcommand("wechat", |sub| sub.about(c.sub_wechat.as_str()))
+        .mut_subcommand("worker", |sub| sub.about(c.sub_worker.as_str()))
+        .mut_args(|arg| match arg.get_id().as_str() {
+            "cmd" => arg.help(c.arg_cmd.as_str()),
+            "cwd" => arg.help(c.arg_cwd.as_str()),
+            "resume" => arg.help(c.arg_resume.as_str()),
+            "theme" => arg.help(c.arg_theme.as_str()),
+            "transparent" => arg.help(c.arg_transparent.as_str()),
+            "no_sidebar" => arg.help(c.arg_no_sidebar.as_str()),
+            "lang" => arg.help(c.arg_lang.as_str()),
+            "tool_labels" => arg.help(c.arg_tool_labels.as_str()),
+            "wechat" => arg.help(c.arg_wechat.as_str()),
+            "no_wechat" => arg.help(c.arg_no_wechat.as_str()),
+            "demo" => arg.help(c.arg_demo.as_str()),
+            _ => arg,
+        })
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let prefs = UserPrefs::load();
+    let cli_lang = peek_cli_lang_arg();
+    let active_locale = cli_lang.unwrap_or(prefs.lang);
+    i18n::init(active_locale);
+
+    let matches = localized_cli_command().get_matches();
+    let cli = Cli::from_arg_matches(&matches)?;
+    if let Some(loc) = cli.lang.as_deref().and_then(i18n::Locale::parse) {
+        i18n::init(loc);
+    }
+
     // 1. 若指定了子命令（wechat / worker），执行一次性 CLI 操作后直接退出，不进入 TUI 备用屏
     if let Some(cmd) = cli.command {
         return match cmd {
@@ -124,7 +175,6 @@ async fn main() -> Result<()> {
             RootCommand::Worker(worker_args) => worker::cli::run_cli(worker_args).await,
         };
     }
-    let prefs = UserPrefs::load();
 
     let requested_theme = cli.theme.as_deref().unwrap_or(&prefs.theme);
     let paint_bg = if cli.transparent { false } else { prefs.paint_bg };
@@ -185,7 +235,13 @@ async fn main() -> Result<()> {
         .tool_labels
         .as_deref()
         .and_then(ToolLabelStyle::parse)
-        .unwrap_or(prefs.tool_labels);
+        .unwrap_or_else(|| {
+            if let Some(loc) = cli_lang {
+                loc.default_tool_labels()
+            } else {
+                prefs.tool_labels
+            }
+        });
     app.apply_display_prefs(prefs.thought_compact, prefs.todos_compact);
     app.preferred_thought_level = prefs.thought_level.clone();
     if local_agy && let Some(root) = paths::agy_brain_dir() { app.subagents.enable_local(root); }

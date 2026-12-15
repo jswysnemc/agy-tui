@@ -108,9 +108,15 @@ impl App {
                 if let Some(sel) = self.selection.take() {
                     let text = self.last_hits.extract_selection(sel);
                     if !text.is_empty() {
-                        let count = text.chars().count();
+                        let count = text.chars().count().to_string();
                         clipboard::copy_text(&text);
-                        self.toast(format!("已复制选中内容 ({count} 字符)"), false);
+                        self.toast(
+                            crate::i18n::fmt(
+                                &crate::i18n::m().keyboard.copied_selection,
+                                &[("count", &count)],
+                            ),
+                            false,
+                        );
                         return;
                     }
                 }
@@ -119,7 +125,10 @@ impl App {
                 } else if !self.editor.is_empty() || !self.pending_images.is_empty() {
                     self.editor.clear();
                     self.pending_images.clear();
-                    self.toast("已清空输入框（再按一次 Ctrl+C 退出）", false);
+                    self.toast(
+                        crate::i18n::m().keyboard.cleared_input_confirm.as_str(),
+                        false,
+                    );
                     self.last_ctrl_c = Some(Instant::now());
                 } else if self
                     .last_ctrl_c
@@ -128,7 +137,7 @@ impl App {
                     self.should_quit = true;
                 } else {
                     self.last_ctrl_c = Some(Instant::now());
-                    self.toast("再按一次 Ctrl+C 退出", false);
+                    self.toast(crate::i18n::m().keyboard.ctrl_c_again.as_str(), false);
                 }
                 return;
             }
@@ -144,27 +153,19 @@ impl App {
             }
             (KeyCode::Char('b'), KeyModifiers::CONTROL) => {
                 self.windows_paste.reset();
-                self.show_sidebar = !self.show_sidebar;
-                self.save_prefs();
-                self.toast(
-                    if self.show_sidebar {
-                        "已开启右侧边栏"
-                    } else {
-                        "已隐藏右侧边栏"
-                    },
-                    false,
-                );
+                self.toggle_sidebar();
                 return;
             }
             (KeyCode::Char('o'), KeyModifiers::CONTROL) => {
                 self.windows_paste.reset();
                 self.all_expanded = !self.all_expanded;
                 self.transcript.toggle_all_details(self.all_expanded);
+                let kb = &crate::i18n::m().keyboard;
                 self.toast(
                     if self.all_expanded {
-                        "已展开全部思考与工具详情"
+                        kb.details_expanded.as_str()
                     } else {
-                        "已折叠全部思考与工具详情"
+                        kb.details_collapsed.as_str()
                     },
                     false,
                 );
@@ -178,7 +179,10 @@ impl App {
                 if !expanded.trim().is_empty() || !self.pending_images.is_empty() {
                     self.submit_message(expanded, true);
                 } else if !self.send_queued_head_immediately() {
-                    self.toast("输入框与待发队列均为空", false);
+                    self.toast(
+                        crate::i18n::m().keyboard.input_and_queue_empty.as_str(),
+                        false,
+                    );
                 }
                 return;
             }
@@ -417,11 +421,15 @@ impl App {
                     .collect();
                 self.editor.replace_from_external(edited.clone(), &markers);
                 self.prune_pending_images();
+                let kb = &crate::i18n::m().keyboard;
                 if edited == prev {
-                    self.toast("外部编辑器未修改内容", false);
+                    self.toast(kb.ext_editor_unchanged.as_str(), false);
                 } else {
-                    let chars = edited.chars().count();
-                    self.toast(format!("已从外部编辑器替换输入 ({chars} 字符)"), false);
+                    let chars = edited.chars().count().to_string();
+                    self.toast(
+                        crate::i18n::fmt(&kb.ext_editor_replaced, &[("chars", &chars)]),
+                        false,
+                    );
                 }
             }
             Err(err) => {
@@ -461,8 +469,13 @@ impl App {
             return;
         }
         if let Some((_marker, lines, chars)) = self.editor.insert_pasted_text(&text) {
+            let lines_s = lines.to_string();
+            let chars_s = chars.to_string();
             self.toast(
-                format!("已粘贴为原子文本块 ({lines} 行 / {chars} 字，退格一键删除)"),
+                crate::i18n::fmt(
+                    &crate::i18n::m().input.toast_pasted_block,
+                    &[("lines", &lines_s), ("chars", &chars_s)],
+                ),
                 false,
             );
         }
@@ -473,7 +486,7 @@ impl App {
             ClipboardContent::Images(imgs) => self.attach_images(imgs),
             ClipboardContent::Text(s) => self.insert_pasted_text(s),
             ClipboardContent::Empty => {
-                self.toast("剪贴板中没有图片或文字", true);
+                self.toast(crate::i18n::m().input.toast_clipboard_empty.as_str(), true);
             }
         }
     }
@@ -488,18 +501,25 @@ impl App {
         if imgs.is_empty() {
             return;
         }
+        let inp = &crate::i18n::m().input;
         let mut labels = Vec::new();
         let mut total_kb = 0usize;
         for img in imgs {
             self.image_seq += 1;
-            let label = format!("[图片 {}]", self.image_seq);
+            let seq_s = self.image_seq.to_string();
+            let label = crate::i18n::fmt(&inp.image_chip_fmt, &[("seq", &seq_s)]);
             total_kb += img.byte_len.div_ceil(1024);
             self.editor.insert_image_atom(label.clone());
             labels.push(label.clone());
             self.pending_images.push(PendingImage { label, image: img });
         }
+        let joined = labels.join(" ");
+        let kb_s = total_kb.to_string();
         self.toast(
-            format!("已附加 {} ({total_kb} KB，退格一键删除)", labels.join(" ")),
+            crate::i18n::fmt(
+                &inp.toast_attached_images,
+                &[("labels", &joined), ("kb", &kb_s)],
+            ),
             false,
         );
     }

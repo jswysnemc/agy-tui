@@ -235,10 +235,20 @@ impl InputEditor {
         }
 
         self.paste_seq += 1;
+        let inp = &crate::i18n::m().input;
+        let seq_s = self.paste_seq.to_string();
+        let lines_s = lines.to_string();
+        let chars_s = chars.to_string();
         let marker = if lines > 1 {
-            format!("[粘贴文本 {} · {}行/{}字]", self.paste_seq, lines, chars)
+            crate::i18n::fmt(
+                &inp.atom_pasted_multiline,
+                &[("seq", &seq_s), ("lines", &lines_s), ("chars", &chars_s)],
+            )
         } else {
-            format!("[粘贴文本 {} · {}字]", self.paste_seq, chars)
+            crate::i18n::fmt(
+                &inp.atom_pasted_singleline,
+                &[("seq", &seq_s), ("chars", &chars_s)],
+            )
         };
         self.insert_atom(AtomicToken {
             marker: marker.clone(),

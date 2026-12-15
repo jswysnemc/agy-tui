@@ -34,29 +34,32 @@ pub fn parse_timestamp_secs(raw: &str) -> Option<i64> {
 
 /// 将会话更新时间格式化为人类友好的相对/短时间（如 `刚刚`、`5分钟前`、`今天 14:20`、`昨天 09:15`、`11-20`）。
 pub fn format_relative_time(raw: &str) -> String {
+    let tm = &crate::i18n::m().time;
     let Some(ts) = parse_timestamp_secs(raw) else {
         let trimmed = raw.trim();
         return if trimmed.is_empty() {
-            "未知时间".to_string()
+            tm.unknown.clone()
         } else {
             linebreak::clip(trimmed, 16)
         };
     };
     let now = Local::now();
     let Some(dt) = Local.timestamp_opt(ts, 0).single() else {
-        return "未知时间".to_string();
+        return tm.unknown.clone();
     };
     let diff = now.timestamp().saturating_sub(ts);
     if diff < 60 {
-        "刚刚".to_string()
+        tm.just_now.clone()
     } else if diff < 3600 {
-        format!("{}分钟前", diff / 60)
+        let n = (diff / 60).to_string();
+        crate::i18n::fmt(&tm.mins_ago, &[("n", &n)])
     } else if diff < 6 * 3600 {
-        format!("{}小时前", diff / 3600)
+        let n = (diff / 3600).to_string();
+        crate::i18n::fmt(&tm.hours_ago, &[("n", &n)])
     } else if dt.date_naive() == now.date_naive() {
-        dt.format("今天 %H:%M").to_string()
+        dt.format(&tm.today_fmt).to_string()
     } else if now.date_naive().signed_duration_since(dt.date_naive()).num_days() == 1 {
-        dt.format("昨天 %H:%M").to_string()
+        dt.format(&tm.yesterday_fmt).to_string()
     } else if dt.year() == now.year() {
         dt.format("%m-%d %H:%M").to_string()
     } else {
@@ -64,9 +67,9 @@ pub fn format_relative_time(raw: &str) -> String {
     }
 }
 
-/// 紧凑版相对时间（专供右侧边栏窄列展示，默认中文风格）。
+/// 紧凑版相对时间（专供右侧边栏窄列展示，跟随当前界面语言）。
 pub fn format_compact_time(raw: &str) -> String {
-    format_compact_time_styled(raw, crate::ui::rows::ToolLabelStyle::Zh)
+    format_compact_time_styled(raw, crate::i18n::current().default_tool_labels())
 }
 
 /// 按当前语义语言风格格式化极简相对时间（英文 `now`/`21m`/`2h`/`1d`/`11-20`，中文 `刚刚`/`21分`/`2时`/`昨天`/`5天`/`11-20`）。
@@ -86,24 +89,29 @@ pub fn format_compact_time_styled(raw: &str, style: crate::ui::rows::ToolLabelSt
         return String::new();
     };
     let diff = now.timestamp().saturating_sub(ts);
-    let is_en = style == crate::ui::rows::ToolLabelStyle::Semantic;
+    let loc = match style {
+        crate::ui::rows::ToolLabelStyle::Zh => crate::i18n::Locale::Zh,
+        crate::ui::rows::ToolLabelStyle::Semantic => crate::i18n::Locale::En,
+    };
+    let tm = &crate::i18n::catalog(loc).time;
     if diff < 60 {
-        if is_en { "now" } else { "刚刚" }.to_string()
+        tm.compact_now.clone()
     } else if diff < 3600 {
-        let mins = diff / 60;
-        if is_en { format!("{mins}m") } else { format!("{mins}分") }
+        let mins = (diff / 60).to_string();
+        crate::i18n::fmt(&tm.compact_mins, &[("n", &mins)])
     } else if diff < 24 * 3600 && dt.date_naive() == now.date_naive() {
-        let hrs = diff / 3600;
-        if is_en { format!("{hrs}h") } else { format!("{hrs}时") }
+        let hrs = (diff / 3600).to_string();
+        crate::i18n::fmt(&tm.compact_hours, &[("n", &hrs)])
     } else {
         let days = now.date_naive().signed_duration_since(dt.date_naive()).num_days();
         if days <= 0 {
-            let hrs = (diff / 3600).max(1);
-            if is_en { format!("{hrs}h") } else { format!("{hrs}时") }
+            let hrs = (diff / 3600).max(1).to_string();
+            crate::i18n::fmt(&tm.compact_hours, &[("n", &hrs)])
         } else if days == 1 {
-            if is_en { "1d" } else { "昨天" }.to_string()
+            tm.compact_yesterday.clone()
         } else if days < 30 {
-            if is_en { format!("{days}d") } else { format!("{days}天") }
+            let d = days.to_string();
+            crate::i18n::fmt(&tm.compact_days, &[("n", &d)])
         } else if dt.year() == now.year() {
             dt.format("%m-%d").to_string()
         } else {

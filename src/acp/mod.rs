@@ -91,14 +91,16 @@ impl AcpClient {
             });
         }
 
-        let mut child = command
-            .spawn()
-            .with_context(|| format!("无法启动 ACP 后端进程：{program} {}", args.join(" ")))?;
+        let args_s = args.join(" ");
+        let ac = &crate::i18n::m().acp;
+        let mut child = command.spawn().with_context(|| {
+            crate::i18n::fmt(&ac.spawn_err, &[("program", &program), ("args", &args_s)])
+        })?;
         let child_pid = child.id();
 
-        let stdin = child.stdin.take().context("无法获取 ACP stdin")?;
-        let stdout = child.stdout.take().context("无法获取 ACP stdout")?;
-        let stderr = child.stderr.take().context("无法获取 ACP stderr")?;
+        let stdin = child.stdin.take().context(ac.stdin_err.clone())?;
+        let stdout = child.stdout.take().context(ac.stdout_err.clone())?;
+        let stderr = child.stderr.take().context(ac.stderr_err.clone())?;
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<AcpCommand>();
 
@@ -150,7 +152,9 @@ impl AcpClient {
                 }
             });
             if send_json(&mut writer, &init_req).await.is_err() {
-                let _ = event_tx.send(AcpEvent::Disconnected("ACP 管道写入失败".into()));
+                let _ = event_tx.send(AcpEvent::Disconnected(
+                    crate::i18n::m().acp.pipe_write_err.clone(),
+                ));
                 return;
             }
 
@@ -339,16 +343,21 @@ impl AcpClient {
                             }
                             Ok(None) => {
                                 let tail = stderr_buf.lock().await.join(" | ");
+                                let ac = &crate::i18n::m().acp;
                                 let reason = if tail.is_empty() {
-                                    "ACP 后端进程已退出".to_string()
+                                    ac.exited.clone()
                                 } else {
-                                    format!("ACP 后端进程已退出: {tail}")
+                                    crate::i18n::fmt(&ac.exited_tail, &[("tail", &tail)])
                                 };
                                 let _ = event_tx.send(AcpEvent::Disconnected(reason));
                                 break;
                             }
                             Err(err) => {
-                                let _ = event_tx.send(AcpEvent::Disconnected(format!("读取 ACP 输出失败: {err}")));
+                                let msg = crate::i18n::fmt(
+                                    &crate::i18n::m().acp.read_err,
+                                    &[("err", &err.to_string())],
+                                );
+                                let _ = event_tx.send(AcpEvent::Disconnected(msg));
                                 break;
                             }
                         }
@@ -459,7 +468,7 @@ async fn handle_incoming(
             if let Some(err) = msg.get("error") {
                 let message = err["message"]
                     .as_str()
-                    .unwrap_or("未知 RPC 错误")
+                    .unwrap_or(&crate::i18n::m().acp.unknown_rpc_err)
                     .to_string();
                 match kind {
                     PendingKind::Prompt { prompt_id } => {
@@ -682,7 +691,7 @@ async fn handle_server_request(
                 is_mcp_meta,
             );
             let title = if norm.title.trim().is_empty() || norm.title == "tool" {
-                "工具权限确认".to_string()
+                crate::i18n::m().acp.permission_title.clone()
             } else {
                 norm.title
             };

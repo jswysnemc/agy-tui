@@ -211,8 +211,10 @@ pub fn try_load_pasted_image_paths(raw: &str) -> Option<Vec<LoadedImage>> {
 
 /// 从磁盘加载图片文件（支持 png/jpg/jpeg/webp/gif，bmp 自动转 png）。
 pub fn load_image_file(path: &Path) -> Result<LoadedImage, String> {
+    let cb = &crate::i18n::m().clipboard;
     if !path.is_file() {
-        return Err(format!("文件不存在：{}", path.display()));
+        let p_s = path.display().to_string();
+        return Err(crate::i18n::fmt(&cb.file_not_found, &[("path", &p_s)]));
     }
     let ext = path
         .extension()
@@ -220,9 +222,10 @@ pub fn load_image_file(path: &Path) -> Result<LoadedImage, String> {
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    let raw = std::fs::read(path).map_err(|e| format!("读取图片失败：{e}"))?;
+    let raw = std::fs::read(path)
+        .map_err(|e| crate::i18n::fmt(&cb.read_failed, &[("err", &e.to_string())]))?;
     if raw.len() > 20 * 1024 * 1024 {
-        return Err("图片超过 20MB 限制".into());
+        return Err(cb.image_too_large.clone());
     }
 
     let (mime_type, bytes) = match ext.as_str() {
@@ -234,7 +237,7 @@ pub fn load_image_file(path: &Path) -> Result<LoadedImage, String> {
             let converted = bmp_to_png(&raw)?;
             ("image/png".to_string(), converted)
         }
-        _ => return Err(format!("不支持的图片格式：.{ext}")),
+        _ => return Err(crate::i18n::fmt(&cb.unsupported_format, &[("ext", &ext)])),
     };
 
     let byte_len = bytes.len();
@@ -313,8 +316,9 @@ fn hex_val(b: u8) -> Option<u8> {
 /// - 编码后的 `LoadedImage`
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn from_image_bytes(mime: &str, raw: &[u8]) -> Result<LoadedImage, String> {
+    let cb = &crate::i18n::m().clipboard;
     if raw.len() > 20 * 1024 * 1024 {
-        return Err("剪贴板图片超过 20MB 限制".into());
+        return Err(cb.clip_too_large.clone());
     }
     let lower = mime.trim().to_ascii_lowercase();
     let (final_mime, ext, owned): (&str, &str, Option<Vec<u8>>) = match lower.as_str() {
@@ -323,7 +327,7 @@ pub(crate) fn from_image_bytes(mime: &str, raw: &[u8]) -> Result<LoadedImage, St
         "image/webp" => ("image/webp", "webp", None),
         "image/gif" => ("image/gif", "gif", None),
         "image/bmp" => ("image/png", "png", Some(bmp_to_png(raw)?)),
-        _ => return Err(format!("不支持的剪贴板图片类型：{mime}")),
+        _ => return Err(crate::i18n::fmt(&cb.unsupported_mime, &[("mime", mime)])),
     };
     let bytes = owned.as_deref().unwrap_or(raw);
     let saved = save_clip_image(bytes, ext);
@@ -390,13 +394,14 @@ fn prune_clip_cache(dir: &Path, max_keep: usize) {
 
 /// 将 24-bit / 32-bit 无压缩（BI_RGB / BI_BITFIELDS）BMP 字节转为标准 PNG。
 pub fn bmp_to_png(bmp: &[u8]) -> Result<Vec<u8>, String> {
+    let cb = &crate::i18n::m().clipboard;
     if bmp.len() < 54 || &bmp[0..2] != b"BM" {
-        return Err("不是有效的 BMP 数据".into());
+        return Err(cb.invalid_bmp.clone());
     }
     let pixel_offset = u32::from_le_bytes([bmp[10], bmp[11], bmp[12], bmp[13]]) as usize;
     let dib_size = u32::from_le_bytes([bmp[14], bmp[15], bmp[16], bmp[17]]) as usize;
     if dib_size < 40 || bmp.len() < 14 + dib_size {
-        return Err("不支持的 DIB 头".into());
+        return Err(cb.unsupported_dib.clone());
     }
     let width_i32 = i32::from_le_bytes([bmp[18], bmp[19], bmp[20], bmp[21]]);
     let height_i32 = i32::from_le_bytes([bmp[22], bmp[23], bmp[24], bmp[25]]);
@@ -404,27 +409,32 @@ pub fn bmp_to_png(bmp: &[u8]) -> Result<Vec<u8>, String> {
     let compression = u32::from_le_bytes([bmp[30], bmp[31], bmp[32], bmp[33]]);
 
     if width_i32 <= 0 || height_i32 == 0 {
-        return Err("BMP 尺寸无效".into());
+        return Err(cb.invalid_bmp_size.clone());
     }
     let width = width_i32 as u32;
     let top_down = height_i32 < 0;
     let height = height_i32.unsigned_abs();
     if width > 16384 || height > 16384 {
-        return Err("BMP 尺寸过大".into());
+        return Err(cb.bmp_too_large.clone());
     }
 
     // BI_RGB (0) 或 BI_BITFIELDS (3) 常见于 Windows 剪贴板 24/32-bit 截图
     if (bit_count != 24 && bit_count != 32) || (compression != 0 && compression != 3) {
-        return Err(format!("非常规 BMP 格式: {bit_count}bpp comp={compression}"));
+        let bpp_s = bit_count.to_string();
+        let comp_s = compression.to_string();
+        return Err(crate::i18n::fmt(
+            &cb.unusual_bmp,
+            &[("bpp", &bpp_s), ("comp", &comp_s)],
+        ));
     }
 
     let bytes_per_pixel = (bit_count / 8) as usize;
     let row_stride = (width as usize * bytes_per_pixel).div_ceil(4) * 4;
     let needed = pixel_offset
         .checked_add(row_stride.saturating_mul(height as usize))
-        .ok_or_else(|| "BMP 大小溢出".to_string())?;
+        .ok_or_else(|| cb.bmp_overflow.clone())?;
     if bmp.len() < needed {
-        return Err("BMP 像素数据不完整".into());
+        return Err(cb.bmp_incomplete.clone());
     }
 
     // 32bpp 截图在部分 Windows 应用里 alpha 全为 0，若检测全 0 则视作不透明 255
@@ -467,10 +477,10 @@ pub fn bmp_to_png(bmp: &[u8]) -> Result<Vec<u8>, String> {
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder
             .write_header()
-            .map_err(|e| format!("PNG 编码失败：{e}"))?;
+            .map_err(|e| crate::i18n::fmt(&cb.png_header_err, &[("err", &e.to_string())]))?;
         writer
             .write_image_data(&rgba)
-            .map_err(|e| format!("PNG 写入失败：{e}"))?;
+            .map_err(|e| crate::i18n::fmt(&cb.png_write_err, &[("err", &e.to_string())]))?;
     }
     Ok(out)
 }

@@ -38,10 +38,11 @@ pub struct WorkerRolePreset {
 /// 返回:
 /// - 包含 `researcher`、`coder`、`reviewer`、`qa` 的预设集合
 pub fn builtin_role_presets() -> Vec<WorkerRolePreset> {
+    let w = &crate::i18n::m().worker;
     vec![
         WorkerRolePreset {
             name: "researcher".into(),
-            description: "只读代码库与文档调研，自动放行读取类工具，不改写工作区".into(),
+            description: w.role_researcher_desc.clone(),
             acp: None,
             model: None,
             effort: Some("medium".into()),
@@ -50,13 +51,11 @@ pub fn builtin_role_presets() -> Vec<WorkerRolePreset> {
             timeout_secs: Some(300),
             oneshot: true,
             worktree: false,
-            system_prompt: Some(
-                "你担任只读调研 Worker（researcher）。仅做检索与分析，禁止修改代码文件；输出请保持结构化（结论、关键文件与行号、风险点）。".into(),
-            ),
+            system_prompt: Some(w.role_researcher_prompt.clone()),
         },
         WorkerRolePreset {
             name: "coder".into(),
-            description: "在隔离 Git Worktree 中实施代码修改与本地测试，避免与其他 Worker 脏写冲突".into(),
+            description: w.role_coder_desc.clone(),
             acp: None,
             model: None,
             effort: Some("high".into()),
@@ -65,13 +64,11 @@ pub fn builtin_role_presets() -> Vec<WorkerRolePreset> {
             timeout_secs: Some(600),
             oneshot: false,
             worktree: true,
-            system_prompt: Some(
-                "你担任实现 Worker（coder）。请在当前隔离工作区内聚焦指定改动并运行最小必要验证，结束时汇报变更文件、测试结果与遗留风险。".into(),
-            ),
+            system_prompt: Some(w.role_coder_prompt.clone()),
         },
         WorkerRolePreset {
             name: "reviewer".into(),
-            description: "独立只读代码审查，聚焦正确性、回归风险与边界条件".into(),
+            description: w.role_reviewer_desc.clone(),
             acp: None,
             model: None,
             effort: Some("high".into()),
@@ -80,13 +77,11 @@ pub fn builtin_role_presets() -> Vec<WorkerRolePreset> {
             timeout_secs: Some(300),
             oneshot: true,
             worktree: false,
-            system_prompt: Some(
-                "你担任独立代码审查 Worker（reviewer）。严禁直接修改代码，仅按严重级别（高/中/低）列出具体缺陷、文件行号与最小修复建议。".into(),
-            ),
+            system_prompt: Some(w.role_reviewer_prompt.clone()),
         },
         WorkerRolePreset {
             name: "qa".into(),
-            description: "边界验证、异常回归检查与安全审校".into(),
+            description: w.role_qa_desc.clone(),
             acp: None,
             model: None,
             effort: Some("medium".into()),
@@ -95,9 +90,7 @@ pub fn builtin_role_presets() -> Vec<WorkerRolePreset> {
             timeout_secs: Some(300),
             oneshot: true,
             worktree: false,
-            system_prompt: Some(
-                "你担任质量与安全审校 Worker（qa）。聚焦竞态条件、权限越界、资源泄漏与错误处理缺失，给出可复现的验证建议。".into(),
-            ),
+            system_prompt: Some(w.role_qa_prompt.clone()),
         },
     ]
 }
@@ -164,9 +157,10 @@ pub fn resolve_role_preset(
         return Ok(found.clone());
     }
     let names: Vec<&str> = presets.iter().map(|p| p.name.as_str()).collect();
-    Err(format!(
-        "未找到 Worker 角色模板 '{needle}'，可用角色: {}",
-        names.join(", ")
+    let joined = names.join(", ");
+    Err(crate::i18n::fmt(
+        &crate::i18n::m().worker.role_not_found,
+        &[("needle", needle), ("names", &joined)],
     ))
 }
 

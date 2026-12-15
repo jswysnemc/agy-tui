@@ -21,11 +21,12 @@ impl ToolLabelStyle {
     /// 返回用于在选择器与提示中展示的完整名称。
     ///
     /// 返回:
-    /// - 当前风格的中文展示名称与标识
-    pub const fn label(self) -> &'static str {
+    /// - 当前风格的展示名称与标识
+    pub fn label(self) -> &'static str {
+        let ui = &crate::i18n::m().tool_labels_ui;
         match self {
-            Self::Zh => "中文标签 (zh)",
-            Self::Semantic => "语义英文 (en)",
+            Self::Zh => ui.style_zh_label.as_str(),
+            Self::Semantic => ui.style_en_label.as_str(),
         }
     }
 

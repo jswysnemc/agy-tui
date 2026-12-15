@@ -66,14 +66,15 @@ pub fn create_worktree_in_root(
     worker_id: &str,
     worker_name: &str,
 ) -> Result<WorktreeHandle> {
+    let w = &crate::i18n::m().worker;
     // 1. 解析源仓库根目录与基准 HEAD 提交
     let repo_root = PathBuf::from(
         run_git(requested_cwd, &["rev-parse", "--show-toplevel"])
-            .context("启用 --worktree 需要工作目录位于 Git 仓库内")?
+            .context(w.wt_need_git_repo.clone())?
             .trim(),
     );
     let base_head = run_git(&repo_root, &["rev-parse", "HEAD"])
-        .context("无法解析当前仓库 HEAD（请确保仓库已有至少一次提交）")?
+        .context(w.wt_need_head.clone())?
         .trim()
         .to_string();
 
@@ -88,8 +89,10 @@ pub fn create_worktree_in_root(
         .join(&repo_hash)
         .join(format!("{worker_id}-{slug}-{stamp}"));
     if let Some(parent) = wt_dir.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("创建 worktree 父目录失败: {}", parent.display()))?;
+        std::fs::create_dir_all(parent).with_context(|| {
+            let p_s = parent.display().to_string();
+            crate::i18n::fmt(&w.wt_mkdir_err, &[("path", &p_s)])
+        })?;
     }
 
     // 3. 调用 git worktree add 创建独立分支工作树
@@ -98,7 +101,7 @@ pub fn create_worktree_in_root(
         &repo_root,
         &["worktree", "add", "-b", &branch, &wt_str, &base_head],
     )
-    .with_context(|| format!("创建隔离 worktree 失败: {wt_str}"))?;
+    .with_context(|| crate::i18n::fmt(&w.wt_create_err, &[("path", &wt_str)]))?;
 
     Ok(WorktreeHandle {
         source_repo: repo_root,
@@ -181,7 +184,7 @@ pub fn merge_worktree(handle: &WorktreeHandle, worker_name: &str, squash: bool) 
                 &msg,
             ],
         )
-        .context("提交隔离 worktree 变更快照失败")?;
+        .context(crate::i18n::m().worker.wt_snapshot_err.clone())?;
     }
 
     // 2. 检查相对 base_head 是否有实际提交可合入
@@ -193,8 +196,12 @@ pub fn merge_worktree(handle: &WorktreeHandle, worker_name: &str, squash: bool) 
             &format!("{}..HEAD", handle.base_head),
         ],
     )?;
+    let w = &crate::i18n::m().worker;
     if rev_count.trim() == "0" {
-        return Ok(format!("分支 {} 相对基准提交无变更，无需合并", handle.branch));
+        return Ok(crate::i18n::fmt(
+            &w.wt_no_changes,
+            &[("branch", &handle.branch)],
+        ));
     }
 
     // 3. 在源仓库执行合并或 squash 合并（遇冲突立即报错并提示处理）
@@ -210,32 +217,27 @@ pub fn merge_worktree(handle: &WorktreeHandle, worker_name: &str, squash: bool) 
         ]
     };
     let output = run_git(&handle.source_repo, &args).with_context(|| {
-        format!(
-            "合并分支 {} 到源仓库 {} 失败（可能存在冲突，请在源仓库检查 `git status`）",
-            handle.branch,
-            handle.source_repo.display()
+        let repo_s = handle.source_repo.display().to_string();
+        crate::i18n::fmt(
+            &w.wt_merge_conflict,
+            &[("branch", &handle.branch), ("repo", &repo_s)],
         )
     })?;
     let summary = output.trim();
+    let sum_note = if summary.is_empty() {
+        String::new()
+    } else {
+        format!("\n{summary}")
+    };
     if squash {
-        Ok(format!(
-            "已将分支 {} 的变更 squash 暂存到源仓库（请检查 diff 后提交）{}",
-            handle.branch,
-            if summary.is_empty() {
-                String::new()
-            } else {
-                format!("\n{summary}")
-            }
+        Ok(crate::i18n::fmt(
+            &w.wt_squashed,
+            &[("branch", &handle.branch), ("summary", &sum_note)],
         ))
     } else {
-        Ok(format!(
-            "已将分支 {} 合并到源仓库{}",
-            handle.branch,
-            if summary.is_empty() {
-                String::new()
-            } else {
-                format!("\n{summary}")
-            }
+        Ok(crate::i18n::fmt(
+            &w.wt_merged,
+            &[("branch", &handle.branch), ("summary", &sum_note)],
         ))
     }
 }
@@ -252,16 +254,24 @@ pub fn remove_worktree(handle: &WorktreeHandle) {
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> Result<String> {
+    let args_s = args.join(" ");
     let output = Command::new("git")
         .args(args)
         .current_dir(cwd)
         .output()
-        .with_context(|| format!("执行 git {} 失败", args.join(" ")))?;
+        .with_context(|| crate::i18n::fmt(&crate::i18n::m().worker.wt_git_exec_err, &[("args", &args_s)]))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
-        bail!("git {} 退出码 {:?}: {detail}", args.join(" "), output.status.code());
+        let code_s = format!("{:?}", output.status.code());
+        bail!(
+            "{}",
+            crate::i18n::fmt(
+                &crate::i18n::m().worker.wt_git_exit_err,
+                &[("args", &args_s), ("code", &code_s), ("detail", &detail)],
+            )
+        );
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }

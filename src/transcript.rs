@@ -377,7 +377,11 @@ impl Transcript {
         if let Some(latency) = ttft
             && latency >= Duration::from_millis(1)
         {
-            parts.push(format!("首字 {}", format_latency(latency)));
+            let lat_s = format_latency(latency);
+            parts.push(crate::i18n::fmt(
+                &crate::i18n::m().ui_misc.ttft_prefix,
+                &[("latency", &lat_s)],
+            ));
         }
         // 2. Token 生成速度：多流式块扣除首字等待时间，单块回退总耗时，避免分母过小失真
         if let Some(u) = usage {
@@ -413,7 +417,7 @@ impl Transcript {
             parts.push(ctx);
         }
         if stop_reason == "cancelled" {
-            parts.push("已中断".into());
+            parts.push(crate::i18n::m().ui_misc.turn_cancelled.clone());
         }
         let meta = format!("▣ {}", parts.join(" · "));
 

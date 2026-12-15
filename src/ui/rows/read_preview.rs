@@ -161,7 +161,11 @@ fn parse_read_output_only(output: &str, path: &str, raw_input: Option<&Value>) -
         if val["truncated"].as_bool() == Some(true)
             && let Some(next) = val["next"].as_u64()
         {
-            notices.push(format!("后续内容起始行：{next}"));
+            let next_s = next.to_string();
+            notices.push(crate::i18n::fmt(
+                &crate::i18n::m().ui_misc.read_next_line,
+                &[("next", &next_s)],
+            ));
         }
         if !lines.is_empty() {
             return Some(ReadPreview {
@@ -278,7 +282,7 @@ pub(super) fn build_read_preview(
             return Some(ReadPreview {
                 path: path.to_string(),
                 lines: Vec::new(),
-                notices: vec!["(空文件)".to_string()],
+                notices: vec![crate::i18n::m().ui_misc.read_empty_file.clone()],
                 can_view_full_file: false,
             });
         }
@@ -315,7 +319,7 @@ pub(super) fn build_read_preview(
         return Some(ReadPreview {
             path: path.to_string(),
             lines: Vec::new(),
-            notices: vec!["(空文件)".to_string()],
+            notices: vec![crate::i18n::m().ui_misc.read_empty_file.clone()],
             can_view_full_file: false,
         });
     }

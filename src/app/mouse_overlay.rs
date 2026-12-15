@@ -359,7 +359,10 @@ impl App {
                                 .and_then(|s| s.req.url.clone())
                             {
                                 clipboard::open_target(&url);
-                                self.toast("已在浏览器打开确认链接", false);
+                                self.toast(
+                                    crate::i18n::m().elicitation.opened_link.as_str(),
+                                    false,
+                                );
                             }
                         }
                         OverlayFooterAction::Close => {
@@ -395,7 +398,7 @@ impl App {
                         .and_then(|s| s.req.url.clone())
                 {
                     clipboard::open_target(&url);
-                    self.toast("已在浏览器打开确认链接", false);
+                    self.toast(crate::i18n::m().elicitation.opened_link.as_str(), false);
                     return Some(true);
                 }
                 false

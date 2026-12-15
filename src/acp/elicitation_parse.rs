@@ -44,7 +44,7 @@ pub(super) fn parse_elicitation_request(req_id: &Value, params: &Value) -> Elici
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("代理需要您的回复以继续")
+        .unwrap_or(&crate::i18n::m().elicitation.default_message)
         .to_string();
 
     let fields = parse_elicitation_fields(&params["requestedSchema"]);
@@ -97,7 +97,7 @@ fn parse_elicitation_fields(schema: &Value) -> Vec<ElicitationField> {
                 field.other_title = other_prop["title"]
                     .as_str()
                     .or_else(|| other_prop["description"].as_str())
-                    .unwrap_or("自定义输入")
+                    .unwrap_or(&crate::i18n::m().elicitation.default_other_title)
                     .to_string();
                 field.other_key = Some(other_name.clone());
                 consumed_other.insert(other_name);

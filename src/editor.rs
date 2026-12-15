@@ -50,8 +50,11 @@ pub fn edit_in_external_editor(initial: &str) -> Result<String> {
     #[cfg(not(windows))]
     let initial_bytes = initial.to_string();
 
-    fs::write(&path, &initial_bytes)
-        .with_context(|| format!("写入临时文件失败：{}", path.display()))?;
+    let ed = &crate::i18n::m().editor;
+    fs::write(&path, &initial_bytes).with_context(|| {
+        let p_s = path.display().to_string();
+        crate::i18n::fmt(&ed.write_tmp_err, &[("path", &p_s)])
+    })?;
 
     #[cfg(windows)]
     let before = fs::metadata(&path)
@@ -62,11 +65,12 @@ pub fn edit_in_external_editor(initial: &str) -> Result<String> {
 
     let status = build_editor_command(&editor, &path)
         .status()
-        .with_context(|| format!("无法启动外部编辑器：{editor}"))?;
+        .with_context(|| crate::i18n::fmt(&ed.launch_err, &[("editor", &editor)]))?;
 
     if !status.success() {
         let _ = fs::remove_file(&path);
-        bail!("外部编辑器异常退出 ({status})");
+        let st_s = status.to_string();
+        bail!("{}", crate::i18n::fmt(&ed.exit_err, &[("status", &st_s)]));
     }
 
     #[cfg(windows)]
@@ -76,8 +80,10 @@ pub fn edit_in_external_editor(initial: &str) -> Result<String> {
         wait_for_gui_editor_save(&editor, &path, before, launch_started.elapsed());
     }
 
-    let raw = fs::read_to_string(&path)
-        .with_context(|| format!("读取编辑结果失败：{}", path.display()))?;
+    let raw = fs::read_to_string(&path).with_context(|| {
+        let p_s = path.display().to_string();
+        crate::i18n::fmt(&ed.read_err, &[("path", &p_s)])
+    })?;
     let _ = fs::remove_file(&path);
     Ok(normalize_external_text(&raw))
 }
@@ -193,7 +199,7 @@ fn wait_for_gui_editor_save(editor: &str, path: &Path, before: SystemTime, elaps
     if modified_after(path, before) {
         return;
     }
-    eprintln!("等待外部编辑器保存；保存后将自动返回，未保存关闭可按 Enter / Esc 返回终端…");
+    eprintln!("{}", crate::i18n::m().editor.wait_save_msg);
     let raw_enabled = crossterm::terminal::enable_raw_mode().is_ok();
     let deadline = Instant::now() + Duration::from_secs(300);
     while Instant::now() < deadline {

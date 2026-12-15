@@ -34,7 +34,10 @@ impl App {
                 self.workers.resolve_waiters(
                     wid,
                     WorkerRpcResponse::Err {
-                        message: format!("Worker {wid} 本轮任务已中断"),
+                        message: crate::i18n::fmt(
+                            &crate::i18n::m().worker.turn_cancelled,
+                            &[("id", wid)],
+                        ),
                     },
                 );
             }
@@ -73,13 +76,14 @@ impl App {
             finalize_worker_meta(w, text, model_label, &exit_reason, error_msg)
         };
 
+        let wk = &crate::i18n::m().worker;
         let body = if let Some(err) = error_msg {
-            format!("执行失败: {err}")
+            crate::i18n::fmt(&wk.exec_failed, &[("err", err)])
         } else {
             extracted
                 .reply_text
                 .clone()
-                .unwrap_or_else(|| "（本轮未产生助手正文回复）".into())
+                .unwrap_or_else(|| wk.no_reply_body.clone())
         };
 
         // 2. Artifact-first：将本轮完整正文与结构化元数据落盘并追加协作树时间线
@@ -135,13 +139,20 @@ impl App {
 
         // 3. 若有 `--wait` 同步等待者，直接返回完整正文结果并标记已消费，抑制重复推送
         let summary = self.worker_summary_for_key(slot_key, true).map(Box::new);
+        let wk = &crate::i18n::m().worker;
         let wait_resp = if let Some(err) = error_msg {
             WorkerRpcResponse::Err {
-                message: format!("Worker {} ({}) 执行失败: {err}", extracted.worker_id, extracted.name),
+                message: crate::i18n::fmt(
+                    &wk.wait_failed,
+                    &[("id", &extracted.worker_id), ("name", &extracted.name), ("err", err)],
+                ),
             }
         } else {
             WorkerRpcResponse::Ok {
-                message: format!("Worker {} ({}) 已完成", extracted.worker_id, extracted.name),
+                message: crate::i18n::fmt(
+                    &wk.wait_done_ok,
+                    &[("id", &extracted.worker_id), ("name", &extracted.name)],
+                ),
                 worker: summary,
                 workers: Vec::new(),
                 reply: Some(body.clone()),

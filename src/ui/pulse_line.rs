@@ -22,16 +22,17 @@ fn format_toast_line(msg: &str, is_err: bool, max_w: u16) -> Line<'static> {
 
 fn build_bottom_button_span(hovered: bool, include_key: bool) -> (String, Style) {
     let transparent = theme::palette().surface == Color::Reset;
+    let p = &crate::i18n::m().pulse;
     let label = if transparent {
         if include_key {
-            "[ ↓ 回到底部 (End) ]".to_string()
+            p.bottom_btn_trans_end.clone()
         } else {
-            "[ ↓ 回到底部 ]".to_string()
+            p.bottom_btn_trans.clone()
         }
     } else if include_key {
-        " ↓ 回到底部 (End) ".to_string()
+        p.bottom_btn_end.clone()
     } else {
-        " ↓ 回到底部 ".to_string()
+        p.bottom_btn.clone()
     };
     let style = if hovered {
         theme::picked_bar()
@@ -69,7 +70,7 @@ pub(super) fn draw_pulse_line(
             if left_w > 0 {
                 frame.render_widget(
                     Paragraph::new(activity::render_status_line_clipped(
-                        "正在连接 ACP 服务…",
+                        &crate::i18n::m().home.connecting,
                         "",
                         anim_frame,
                         Some(left_w),
@@ -86,7 +87,7 @@ pub(super) fn draw_pulse_line(
         } else {
             frame.render_widget(
                 Paragraph::new(activity::render_status_line_clipped(
-                    "正在连接 ACP 服务…",
+                    &crate::i18n::m().home.connecting,
                     "",
                     anim_frame,
                     Some(area.width),
@@ -155,7 +156,7 @@ pub(super) fn draw_pulse_line(
                 .right_aligned();
                 (line, rw, hit)
             } else {
-                let esc = "Esc 中断 · ";
+                let esc = crate::i18n::m().pulse.esc_interrupt_sep.as_str();
                 let rw = u16::try_from(esc.width() + btn.width())
                     .unwrap_or(0)
                     .min(area.width);
@@ -172,7 +173,7 @@ pub(super) fn draw_pulse_line(
             let rw = u16::try_from(line.width()).unwrap_or(0).min(area.width);
             (line, rw, Rect::default())
         } else {
-            let esc = "Esc 中断";
+            let esc = crate::i18n::m().pulse.esc_interrupt.as_str();
             let rw = u16::try_from(esc.width()).unwrap_or(0).min(area.width);
             (Line::styled(esc, theme::faint()).right_aligned(), rw, Rect::default())
         };
@@ -259,7 +260,10 @@ fn render_background_badge_line(
     };
     let elapsed = activity::format_elapsed(first.elapsed());
     let suffix = if count > 1 {
-        format!(" 等 · {elapsed}")
+        crate::i18n::fmt(
+            &crate::i18n::m().pulse.bg_more_elapsed,
+            &[("elapsed", &elapsed)],
+        )
     } else {
         format!(" · {elapsed}")
     };

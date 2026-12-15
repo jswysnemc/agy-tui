@@ -221,7 +221,7 @@ pub(super) fn try_push_rich_media(
 
         if let Some(open_path) = &rendered.open_path {
             let sep = " · ";
-            let open_lbl = "打开原图";
+            let open_lbl = crate::i18n::m().ui_misc.open_original_image.as_str();
             if col + sep.width() + open_lbl.width() <= room_usize {
                 spans.push(Span::styled(sep, theme::faint()));
                 col += sep.width();

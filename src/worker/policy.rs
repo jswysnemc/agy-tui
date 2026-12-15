@@ -39,20 +39,22 @@ pub fn evaluate_permission(
     let readonly_op = is_readonly_permission(req);
     let mutating_op = is_mutating_permission(req);
 
+    let w = &crate::i18n::m().worker;
     // 1. 优先校验 `--scope` 目录白名单：越界写操作无条件拦截（即使策略为 auto 也不放行）
     if let Some(scope_dir) = scope.map(str::trim).filter(|s| !s.is_empty())
         && mutating_op
         && let Some(outside) = find_out_of_scope_path(req, scope_dir, worker_cwd)
     {
-        return PermissionDecision::Deny(format!(
-            "写入目标 `{outside}` 超出允许范围 `{scope_dir}`，已自动拒绝"
+        return PermissionDecision::Deny(crate::i18n::fmt(
+            &w.policy_out_of_scope,
+            &[("outside", &outside), ("scope", scope_dir)],
         ));
     }
 
     // 2. 按权限策略档位裁决
     match policy {
         WorkerPermissionPolicy::Auto => PermissionDecision::Allow(pick_allow_option(req)),
-        WorkerPermissionPolicy::Deny => PermissionDecision::Deny("Worker 策略为 deny".into()),
+        WorkerPermissionPolicy::Deny => PermissionDecision::Deny(w.policy_deny.clone()),
         WorkerPermissionPolicy::Readonly => {
             if readonly_op && !mutating_op {
                 PermissionDecision::Allow(pick_allow_option(req))

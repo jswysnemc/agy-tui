@@ -128,9 +128,15 @@ impl App {
                         self.selection = Some(sel);
                         let extracted = self.last_hits.extract_selection(sel);
                         if !extracted.is_empty() {
-                            let chars = extracted.chars().count();
+                            let chars = extracted.chars().count().to_string();
                             clipboard::copy_text(&extracted);
-                            self.toast(format!("已复制选中内容 ({chars} 字符)"), false);
+                            self.toast(
+                                crate::i18n::fmt(
+                                    &crate::i18n::m().keyboard.copied_selection,
+                                    &[("count", &chars)],
+                                ),
+                                false,
+                            );
                         } else {
                             self.selection = None;
                         }
@@ -316,7 +322,13 @@ impl App {
         let before = self.pending_images.len();
         self.pending_images.retain(|p| p.label != label);
         if removed_atom || self.pending_images.len() < before {
-            self.toast(format!("已移除附加图片：{label}"), false);
+            self.toast(
+                crate::i18n::fmt(
+                    &crate::i18n::m().mouse.removed_image,
+                    &[("label", &label)],
+                ),
+                false,
+            );
             return true;
         }
         false
@@ -336,7 +348,13 @@ impl App {
         if let Some(path) = hit.source.local_path() {
             let display = path.to_string_lossy().into_owned();
             clipboard::open_target(&display);
-            self.toast(format!("已打开图片：{}", hit.label), false);
+            self.toast(
+                crate::i18n::fmt(
+                    &crate::i18n::m().mouse.opened_image,
+                    &[("label", &hit.label)],
+                ),
+                false,
+            );
             return true;
         }
         if let crate::term_image::ImageSource::Base64 { data, .. } = &hit.source
@@ -348,11 +366,17 @@ impl App {
             ));
             if std::fs::write(&tmp, bytes).is_ok() {
                 clipboard::open_target(&tmp.to_string_lossy());
-                self.toast(format!("已打开图片预览：{}", hit.label), false);
+                self.toast(
+                    crate::i18n::fmt(
+                        &crate::i18n::m().mouse.opened_preview,
+                        &[("label", &hit.label)],
+                    ),
+                    false,
+                );
                 return true;
             }
         }
-        self.toast("图片原文件不可用", true);
+        self.toast(crate::i18n::m().mouse.image_unavail.as_str(), true);
         true
     }
 
@@ -371,9 +395,13 @@ impl App {
             .copied()
         {
             match action {
-                HomeAction::Model => self.open_config_picker("model", "选择模型", PickerKind::Model),
+                HomeAction::Model => {
+                    let title = crate::i18n::m().picker.title_model.as_str();
+                    self.open_config_picker("model", title, PickerKind::Model);
+                }
                 HomeAction::Effort => {
-                    self.open_config_picker("thought_level", "选择思考等级", PickerKind::Effort)
+                    let title = crate::i18n::m().picker.title_effort.as_str();
+                    self.open_config_picker("thought_level", title, PickerKind::Effort);
                 }
                 HomeAction::Mode => self.open_mode_picker(),
                 HomeAction::Queue => self.open_queue_picker(),
@@ -450,10 +478,12 @@ impl App {
         if let Some(chip) = self.last_hits.footer.hit_chip(col, row) {
             match chip {
                 crate::ui::FooterChip::Model => {
-                    self.open_config_picker("model", "选择模型", PickerKind::Model)
+                    let title = crate::i18n::m().picker.title_model.as_str();
+                    self.open_config_picker("model", title, PickerKind::Model);
                 }
                 crate::ui::FooterChip::Effort => {
-                    self.open_config_picker("thought_level", "选择思考等级", PickerKind::Effort)
+                    let title = crate::i18n::m().picker.title_effort.as_str();
+                    self.open_config_picker("thought_level", title, PickerKind::Effort);
                 }
                 crate::ui::FooterChip::Mode => self.open_mode_picker(),
                 crate::ui::FooterChip::Queue => self.open_queue_picker(),
@@ -513,7 +543,13 @@ impl App {
                     .find(|(a, b, _)| rel_col >= *a && rel_col < *b)
                 {
                     clipboard::open_target(url);
-                    self.toast(format!("已打开 {url}"), false);
+                    self.toast(
+                        crate::i18n::fmt(
+                            &crate::i18n::m().mouse.opened_target,
+                            &[("target", url)],
+                        ),
+                        false,
+                    );
                     return;
                 }
                 if let Some(&group_id) = self.last_hits.read_group_rows.get(&row) {
@@ -535,7 +571,13 @@ impl App {
         };
         if let Some(path) = chip.path.as_deref() {
             clipboard::open_target(path);
-            self.toast(format!("已打开 {path}"), false);
+            self.toast(
+                crate::i18n::fmt(
+                    &crate::i18n::m().mouse.opened_target,
+                    &[("target", path)],
+                ),
+                false,
+            );
             return;
         }
         if let Some(data) = chip.base64_data.as_deref()
@@ -566,11 +608,17 @@ impl App {
                 .join(format!("agy-tui-user-{}.{ext}", source.cache_key()));
             if std::fs::write(&tmp, bytes).is_ok() {
                 clipboard::open_target(&tmp.to_string_lossy());
-                self.toast(format!("已打开图片：{}", chip.label), false);
+                self.toast(
+                    crate::i18n::fmt(
+                        &crate::i18n::m().mouse.opened_image,
+                        &[("label", &chip.label)],
+                    ),
+                    false,
+                );
                 return;
             }
         }
-        self.toast("图片原文件不可用", true);
+        self.toast(crate::i18n::m().mouse.image_unavail.as_str(), true);
     }
 
     /// 打开指定工具条目中的图片（优先打开本地路径，仅有内存 Base64 时落盘临时文件交由 xdg-open 打开）。
@@ -580,7 +628,13 @@ impl App {
         };
         if let Some(path) = img.path.as_deref() {
             clipboard::open_target(path);
-            self.toast(format!("已打开 {path}"), false);
+            self.toast(
+                crate::i18n::fmt(
+                    &crate::i18n::m().mouse.opened_target,
+                    &[("target", path)],
+                ),
+                false,
+            );
             return;
         }
         if let Some(data) = img.base64_data.as_deref()
@@ -611,11 +665,11 @@ impl App {
                 .join(format!("agy-tui-tool-{}.{ext}", source.cache_key()));
             if std::fs::write(&tmp, bytes).is_ok() {
                 clipboard::open_target(&tmp.to_string_lossy());
-                self.toast("已打开工具图片", false);
+                self.toast(crate::i18n::m().mouse.opened_tool_image.as_str(), false);
                 return;
             }
         }
-        self.toast("图片原文件不可用", true);
+        self.toast(crate::i18n::m().mouse.image_unavail.as_str(), true);
     }
 
     fn jump_to_bottom(&mut self) {

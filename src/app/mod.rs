@@ -68,6 +68,8 @@ pub struct UserPrefs {
     pub queued_mode: QueuedMode,
     #[serde(default)]
     pub tool_labels: ToolLabelStyle,
+    #[serde(default)]
+    pub lang: crate::i18n::Locale,
     /// 是否将思考块默认收起为单行（默认 `false`，即展示末尾 3 行预览）
     #[serde(default)]
     pub thought_compact: bool,
@@ -97,6 +99,7 @@ impl Default for UserPrefs {
             show_sidebar: true,
             queued_mode: QueuedMode::default(),
             tool_labels: ToolLabelStyle::default(),
+            lang: crate::i18n::Locale::default(),
             thought_compact: false,
             todos_compact: true,
             thought_level: None,
@@ -145,28 +148,32 @@ impl UserPrefs {
     }
 }
 
-const LOCAL_COMMANDS: &[(&str, &str)] = &[
-    ("model", "切换模型"),
-    ("effort", "切换思考等级 (low/medium/high/xhigh)"),
-    ("mode", "切换执行模式 (default/accept-edits/plan)"),
-    ("queue", "切换排队等待 / 即时插话模式或管理待发队列"),
-    ("resume", "浏览并恢复历史会话"),
-    ("new", "开启新会话"),
-    ("clear", "清空并开启新会话"),
-    ("image", "粘贴剪贴板图片或附加本地图片路径 (/image [路径])"),
-    ("theme", "切换配色主题（支持 /theme reload | export [名] | dir）"),
-    ("tools", "切换工具描述风格 (zh 中文 / en 语义英文如 Ran·Read·Edited)"),
-    ("thought", "配置思考展示形态 (compact 单行收起 / preview 3行预览 / expanded 展开)"),
-    ("todos", "切换待办 Todos 默认单行收起或展开 (compact / expand / toggle)"),
-    ("wechat", "配置微信接入（扫码登录 / 开关守护 / 查看状态）"),
-    ("bg", "切换铺底色 / 透明继承终端背景"),
-    ("sidebar", "显示 / 隐藏右侧边栏 (Ctrl+B)"),
-    ("todo", "展开 / 收起待办清单 (Ctrl+T，同 /todos)"),
-    ("copy", "复制回答原文（/copy [n|all]）；或鼠标直接拖拽划词自动复制"),
-    ("mouse", "开关鼠标捕获（关闭后可直接终端划词）"),
-    ("help", "查看快捷键与命令帮助"),
-    ("quit", "退出 agy-tui"),
-];
+fn local_commands() -> [(&'static str, &'static str); 21] {
+    let d = &crate::i18n::m().commands.descriptions;
+    [
+        ("model", d.model.as_str()),
+        ("effort", d.effort.as_str()),
+        ("mode", d.mode.as_str()),
+        ("queue", d.queue.as_str()),
+        ("resume", d.resume.as_str()),
+        ("new", d.new.as_str()),
+        ("clear", d.clear.as_str()),
+        ("image", d.image.as_str()),
+        ("theme", d.theme.as_str()),
+        ("lang", d.lang.as_str()),
+        ("tools", d.tools.as_str()),
+        ("thought", d.thought.as_str()),
+        ("todos", d.todos.as_str()),
+        ("wechat", d.wechat.as_str()),
+        ("bg", d.bg.as_str()),
+        ("sidebar", d.sidebar.as_str()),
+        ("todo", d.todo.as_str()),
+        ("copy", d.copy.as_str()),
+        ("mouse", d.mouse.as_str()),
+        ("help", d.help.as_str()),
+        ("quit", d.quit.as_str()),
+    ]
+}
 
 #[derive(Debug, Clone)]
 pub struct PendingImage {
@@ -268,9 +275,9 @@ impl App {
             cwd,
             git_branch_cache: None,
             agent_banner: if demo {
-                "Demo 预览模式（内置样例）".into()
+                crate::i18n::m().app.demo_banner.clone()
             } else {
-                "等待握手…".into()
+                crate::i18n::m().app.waiting_handshake.clone()
             },
             config_options: Vec::new(),
             modes: Vec::new(),
@@ -278,7 +285,7 @@ impl App {
             fallback_model_name: if demo {
                 "Gemini 4 Neon".into()
             } else {
-                "连接中…".into()
+                crate::i18n::m().app.connecting.clone()
             },
             tier: None,
             available_commands: Vec::new(),
@@ -540,11 +547,12 @@ impl App {
             self.completion_dismissed_text = None;
         }
         let before = self.editor.text_before_cursor().to_string();
+        let local = local_commands();
         self.completion_cache.build_menu(
             &self.cwd,
             &full,
             &before,
-            LOCAL_COMMANDS,
+            &local,
             &self.available_commands,
         )
     }
@@ -656,6 +664,7 @@ impl App {
             show_sidebar: self.show_sidebar,
             queued_mode: self.queued_mode,
             tool_labels: self.tool_labels,
+            lang: crate::i18n::current(),
             thought_compact: self.thought_compact,
             todos_compact: self.todos_compact,
             thought_level: self.preferred_thought_level.clone(),

@@ -43,7 +43,7 @@ impl App {
 
         if self.connecting || self.transcript.session_id.is_none() {
             self.pending_images = attached;
-            self.toast("ACP 会话尚未就绪，请稍候", true);
+            self.toast(crate::i18n::m().commands.acp_not_ready.as_str(), true);
             return;
         }
 
@@ -70,11 +70,13 @@ impl App {
                 true
             }
             "model" => {
-                self.open_config_picker("model", "选择模型", PickerKind::Model);
+                let title = crate::i18n::m().picker.title_model.as_str();
+                self.open_config_picker("model", title, PickerKind::Model);
                 true
             }
             "effort" => {
-                self.open_config_picker("thought_level", "选择思考等级", PickerKind::Effort);
+                let title = crate::i18n::m().picker.title_effort.as_str();
+                self.open_config_picker("thought_level", title, PickerKind::Effort);
                 true
             }
             "mode" => {
@@ -83,6 +85,7 @@ impl App {
             }
             "queue" => {
                 let sub = arg.trim();
+                let cm = &crate::i18n::m().commands;
                 if sub.is_empty() {
                     self.open_queue_picker();
                 } else if sub.eq_ignore_ascii_case("toggle") {
@@ -93,22 +96,22 @@ impl App {
                     self.set_queued_mode(next);
                 } else if sub.eq_ignore_ascii_case("send") {
                     if !self.send_queued_head_immediately() {
-                        self.toast("当前待发队列为空", false);
+                        self.toast(cm.queue_empty.as_str(), false);
                     }
                 } else if sub.eq_ignore_ascii_case("pop") {
                     if !self.recall_last_queued_to_editor() {
-                        self.toast("当前待发队列为空", false);
+                        self.toast(cm.queue_empty.as_str(), false);
                     }
                 } else if sub.eq_ignore_ascii_case("clear") {
-                    let cleared = self.clear_queued_messages();
-                    self.toast(format!("已清空 {cleared} 条待发队列消息"), false);
+                    let cleared = self.clear_queued_messages().to_string();
+                    self.toast(
+                        crate::i18n::fmt(&cm.queue_cleared, &[("count", &cleared)]),
+                        false,
+                    );
                 } else if let Some(mode) = QueuedMode::parse(sub) {
                     self.set_queued_mode(mode);
                 } else {
-                    self.toast(
-                        "用法: /queue [queue|steer|toggle|send|pop|clear]",
-                        true,
-                    );
+                    self.toast(cm.queue_usage.as_str(), true);
                 }
                 true
             }
@@ -121,15 +124,19 @@ impl App {
                     self.start_new_session();
                 } else {
                     let workspaces = self.collect_known_workspaces();
+                    let cm = &crate::i18n::m().commands;
                     match crate::wechat::commands::resolve_workspace_input(arg, &self.cwd, &workspaces) {
                         crate::wechat::commands::WorkspaceResolution::Found(path) => {
                             self.start_new_session_in_cwd(path);
                         }
                         crate::wechat::commands::WorkspaceResolution::Ambiguous(_) => {
-                            self.toast("匹配到多个工作区，请输入完整目录路径", true);
+                            self.toast(cm.workspace_ambiguous.as_str(), true);
                         }
                         crate::wechat::commands::WorkspaceResolution::NotFound(p) => {
-                            self.toast(format!("未找到工作区目录：{p}"), true);
+                            self.toast(
+                                crate::i18n::fmt(&cm.workspace_not_found, &[("path", &p)]),
+                                true,
+                            );
                         }
                     }
                 }
@@ -151,6 +158,10 @@ impl App {
                 self.handle_theme_command(arg);
                 true
             }
+            "lang" | "language" => {
+                self.handle_lang_command(arg);
+                true
+            }
             "tools" | "tool-labels" => {
                 self.handle_tool_labels_command(arg);
                 true
@@ -170,11 +181,12 @@ impl App {
             "bg" => {
                 let on = theme::toggle_bg();
                 self.save_prefs();
+                let cm = &crate::i18n::m().commands;
                 self.toast(
                     if on {
-                        "已开启主题铺底色"
+                        cm.bg_on.as_str()
                     } else {
-                        "已切换为透明背景（继承终端）"
+                        cm.bg_off.as_str()
                     },
                     false,
                 );
@@ -193,23 +205,31 @@ impl App {
                 true
             }
             "copy" => {
+                let cm = &crate::i18n::m().commands;
                 if arg.eq_ignore_ascii_case("all") {
                     let md = self.transcript.full_conversation_markdown();
                     if md.is_empty() {
-                        self.toast("当前会话暂无可复制内容", true);
+                        self.toast(cm.copy_empty.as_str(), true);
                     } else {
-                        let chars = md.chars().count();
+                        let chars = md.chars().count().to_string();
                         clipboard::copy_text(&md);
-                        self.toast(format!("已复制完整对话记录 ({chars} 字符)"), false);
+                        self.toast(
+                            crate::i18n::fmt(&cm.copy_all_ok, &[("chars", &chars)]),
+                            false,
+                        );
                     }
                 } else {
                     let n = arg.parse::<usize>().unwrap_or(1).max(1);
                     if let Some(text) = self.transcript.nth_assistant_text(n) {
-                        let chars = text.chars().count();
+                        let chars = text.chars().count().to_string();
+                        let n_s = n.to_string();
                         clipboard::copy_text(text);
-                        self.toast(format!("已复制第 {n} 条（倒数）Agent 回答 ({chars} 字符)"), false);
+                        self.toast(
+                            crate::i18n::fmt(&cm.copy_nth_ok, &[("n", &n_s), ("chars", &chars)]),
+                            false,
+                        );
                     } else {
-                        self.toast("暂无可复制的回答", true);
+                        self.toast(cm.copy_no_reply.as_str(), true);
                     }
                 }
                 true
@@ -217,11 +237,12 @@ impl App {
             "mouse" => {
                 self.mouse_capture = !self.mouse_capture;
                 self.mouse_toggle_pending = Some(self.mouse_capture);
+                let cm = &crate::i18n::m().commands;
                 self.toast(
                     if self.mouse_capture {
-                        "已开启鼠标滚轮与点击交互（按住 Shift 可终端划词）"
+                        cm.mouse_on.as_str()
                     } else {
-                        "已关闭鼠标捕获（可直接终端划词，PgUp/PgDn 翻页）"
+                        cm.mouse_off.as_str()
                     },
                     false,
                 );
@@ -249,10 +270,14 @@ impl App {
         let sub = parts.next().unwrap_or("");
         let rest = parts.next().unwrap_or("").trim();
 
+        let cm = &crate::i18n::m().commands;
         // 1. `/theme reload`：重新扫描用户 themes 目录并实时刷新当前自定义配色
         if sub.eq_ignore_ascii_case("reload") {
-            let count = theme::reload_custom_themes();
-            self.toast(format!("已重载自定义主题（共 {count} 套）"), false);
+            let count = theme::reload_custom_themes().to_string();
+            self.toast(
+                crate::i18n::fmt(&cm.theme_reloaded, &[("count", &count)]),
+                false,
+            );
             return;
         }
         // 2. `/theme export [name]` 或 `/theme init [name]`：将当前主题导出为 JSON 模板
@@ -261,7 +286,10 @@ impl App {
                 Ok(path) => {
                     let display = path.display().to_string();
                     clipboard::copy_text(&display);
-                    self.toast(format!("已导出主题模板（路径已复制）：{display}"), false);
+                    self.toast(
+                        crate::i18n::fmt(&cm.theme_exported, &[("path", &display)]),
+                        false,
+                    );
                 }
                 Err(err) => self.toast(err, true),
             }
@@ -273,9 +301,12 @@ impl App {
                 let _ = std::fs::create_dir_all(&dir);
                 let display = dir.display().to_string();
                 clipboard::copy_text(&display);
-                self.toast(format!("自定义主题目录（已复制）：{display}"), false);
+                self.toast(
+                    crate::i18n::fmt(&cm.theme_dir_copied, &[("path", &display)]),
+                    false,
+                );
             } else {
-                self.toast("无法解析自定义主题目录", true);
+                self.toast(cm.theme_dir_err.as_str(), true);
             }
             return;
         }
@@ -284,14 +315,58 @@ impl App {
         let _ = theme::reload_custom_themes();
         if let Some(label) = theme::set_by_id(trimmed) {
             self.save_prefs();
-            self.toast(format!("已切换主题：{label}"), false);
+            self.toast(
+                crate::i18n::fmt(&cm.theme_switched, &[("label", &label)]),
+                false,
+            );
         } else {
             self.toast(
-                format!("未找到主题「{trimmed}」，已打开选择器"),
+                crate::i18n::fmt(&cm.theme_not_found, &[("name", trimmed)]),
                 true,
             );
             self.open_theme_picker();
         }
+    }
+
+    fn handle_lang_command(&mut self, arg: &str) {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() {
+            self.open_lang_picker();
+            return;
+        }
+        if trimmed.eq_ignore_ascii_case("toggle") {
+            let next = crate::i18n::current().toggled();
+            self.set_locale(next);
+            return;
+        }
+        if let Some(loc) = crate::i18n::Locale::parse(trimmed) {
+            self.set_locale(loc);
+        } else {
+            self.toast(crate::i18n::m().commands.lang_usage.as_str(), true);
+        }
+    }
+
+    pub(super) fn set_locale(&mut self, locale: crate::i18n::Locale) {
+        crate::i18n::set(locale);
+        self.tool_labels = locale.default_tool_labels();
+        let am = &crate::i18n::catalog(locale).app;
+        if crate::i18n::is_connecting_label(&self.fallback_model_name) {
+            self.fallback_model_name = am.connecting.clone();
+        }
+        if crate::i18n::is_waiting_handshake_label(&self.agent_banner) {
+            self.agent_banner = am.waiting_handshake.clone();
+        } else if crate::i18n::is_demo_banner_label(&self.agent_banner) {
+            self.agent_banner = am.demo_banner.clone();
+        }
+        self.md_cache = crate::ui::rows::MdCache::new();
+        self.save_prefs();
+        self.toast(
+            crate::i18n::fmt(
+                &crate::i18n::m().commands.lang_switched,
+                &[("label", locale.display_name())],
+            ),
+            false,
+        );
     }
 
 
@@ -315,7 +390,7 @@ impl App {
         if let Some(style) = ToolLabelStyle::parse(trimmed) {
             self.set_tool_labels_style(style);
         } else {
-            self.toast("用法: /tools [zh|en|semantic|toggle]", true);
+            self.toast(crate::i18n::m().commands.tools_usage.as_str(), true);
         }
     }
 
@@ -323,11 +398,12 @@ impl App {
     pub(super) fn toggle_sidebar(&mut self) {
         self.show_sidebar = !self.show_sidebar;
         self.save_prefs();
+        let cm = &crate::i18n::m().commands;
         self.toast(
             if self.show_sidebar {
-                "已开启右侧边栏"
+                cm.sidebar_shown.as_str()
             } else {
-                "已隐藏右侧边栏"
+                cm.sidebar_hidden.as_str()
             },
             false,
         );
@@ -340,7 +416,13 @@ impl App {
     pub(super) fn set_tool_labels_style(&mut self, style: ToolLabelStyle) {
         self.tool_labels = style;
         self.save_prefs();
-        self.toast(format!("工具描述风格已切换为：{}", style.label()), false);
+        self.toast(
+            crate::i18n::fmt(
+                &crate::i18n::m().commands.tools_switched,
+                &[("label", style.label())],
+            ),
+            false,
+        );
     }
 
     /// 应用持久化的思考与待办展示紧凑度偏好（启动加载及切换会话后同步调用）。
@@ -383,10 +465,10 @@ impl App {
                 self.transcript
                     .apply_thought_display_all(crate::transcript::ThoughtDisplay::Expanded);
                 self.save_prefs();
-                self.toast("已将思考块切换为展开全部", false);
+                self.toast(crate::i18n::m().commands.thought_expanded.as_str(), false);
             }
             "toggle" => self.set_thought_compact(!self.thought_compact),
-            _ => self.toast("用法: /thought [compact|preview|expanded|toggle]", true),
+            _ => self.toast(crate::i18n::m().commands.thought_usage.as_str(), true),
         }
     }
 
@@ -403,11 +485,12 @@ impl App {
         };
         self.transcript.apply_thought_display_all(mode);
         self.save_prefs();
+        let cm = &crate::i18n::m().commands;
         self.toast(
             if compact {
-                "思考展示已切换为单行收起"
+                cm.thought_compact.as_str()
             } else {
-                "思考展示已切换为末尾 3 行预览"
+                cm.thought_preview.as_str()
             },
             false,
         );
@@ -431,7 +514,7 @@ impl App {
                 self.set_todos_compact(false);
             }
             "toggle" => self.set_todos_compact(!self.todos_compact),
-            _ => self.toast("用法: /todos [compact|expand|toggle]", true),
+            _ => self.toast(crate::i18n::m().commands.todos_usage.as_str(), true),
         }
     }
 
@@ -444,11 +527,12 @@ impl App {
         self.todo_bar_expanded = !compact;
         self.transcript.apply_plan_expanded_all(!compact);
         self.save_prefs();
+        let cm = &crate::i18n::m().commands;
         self.toast(
             if compact {
-                "待办 (Todos) 已切换为单行收起"
+                cm.todos_compact.as_str()
             } else {
-                "待办 (Todos) 已切换为展开清单"
+                cm.todos_expand.as_str()
             },
             false,
         );
@@ -463,6 +547,7 @@ impl App {
         let mut tokens = sub.split_whitespace();
         let first = tokens.next().unwrap_or("");
         let second = tokens.next().unwrap_or("");
+        let cm = &crate::i18n::m().commands;
         match first {
             "" => self.open_wechat_picker(),
             "on" | "enable" | "start" => self.set_wechat_session_enabled(true),
@@ -472,27 +557,27 @@ impl App {
                 "" | "toggle" => self.set_wechat_default_enabled(!self.wechat.persisted_enabled),
                 "on" | "enable" | "true" => self.set_wechat_default_enabled(true),
                 "off" | "disable" | "false" => self.set_wechat_default_enabled(false),
-                _ => self.toast("用法: /wechat auto [on|off|toggle]", true),
+                _ => self.toast(cm.wechat_auto_usage.as_str(), true),
             },
             "login" | "qr" | "qrcode" => self.open_wechat_login_overlay(),
             "logout" | "disconnect" => self.logout_wechat(),
             "status" => {
                 let status = self.wechat.state.label();
                 let auto_label = if self.wechat.persisted_enabled {
-                    "开"
+                    cm.wechat_on.as_str()
                 } else {
-                    "关"
+                    cm.wechat_off.as_str()
                 };
                 self.toast(
-                    format!("微信接入：{status} · 启动默认自动接入：{auto_label}"),
+                    crate::i18n::fmt(
+                        &cm.wechat_status,
+                        &[("status", &status), ("auto_label", auto_label)],
+                    ),
                     false,
                 );
             }
             _ => {
-                self.toast(
-                    "用法: /wechat [on|off|toggle|auto on|auto off|login|status|logout]",
-                    true,
-                );
+                self.toast(cm.wechat_usage.as_str(), true);
             }
         }
     }
@@ -642,7 +727,10 @@ impl App {
             .unwrap_or(0);
         let next = list[(pos + 1) % list.len()].clone();
         self.set_mode(&next);
-        self.toast(format!("模式切换为：{next}"), false);
+        self.toast(
+            crate::i18n::fmt(&crate::i18n::m().commands.mode_switched, &[("mode", &next)]),
+            false,
+        );
     }
 
     pub(super) fn start_new_session(&mut self) {
@@ -670,16 +758,19 @@ impl App {
 
     /// 切换底部待办停靠条的展开/收起状态（无待办时弹出轻量提示）。
     pub(super) fn toggle_todo_bar(&mut self) {
+        let cm = &crate::i18n::m().commands;
         if self.transcript.latest_plan.is_empty() {
-            self.toast("当前会话暂无待办 (Todos)", false);
+            self.toast(cm.todo_empty.as_str(), false);
             return;
         }
         self.todo_bar_expanded = !self.todo_bar_expanded;
         let counts = crate::todo::count_items(&self.transcript.latest_plan);
         let msg = if self.todo_bar_expanded {
-            format!("已展开待办 ({}/{})", counts.finished(), counts.total)
+            let done_s = counts.finished().to_string();
+            let tot_s = counts.total.to_string();
+            crate::i18n::fmt(&cm.todo_expanded, &[("done", &done_s), ("total", &tot_s)])
         } else {
-            "已收起待办为单行".to_string()
+            cm.todo_collapsed.clone()
         };
         self.toast(msg, false);
     }
@@ -696,7 +787,7 @@ impl App {
         }
         if let (Some(client), Some(sid)) = (self.active_client(), self.transcript.session_id.clone()) {
             client.send(AcpCommand::Cancel { session_id: sid });
-            self.toast("已发送中断请求…", false);
+            self.toast(crate::i18n::m().commands.interrupt_sent.as_str(), false);
         }
         // 若处于无 PromptFinished 响应的异步续答期，中断后立即收尾写入已中断标记
         if !self.busy && self.async_turn_last_event.take().is_some() {

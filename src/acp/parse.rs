@@ -236,18 +236,19 @@ fn extract_user_chunk_text(content: &Value, has_images: bool) -> String {
         return if has_images {
             String::new()
         } else {
-            "[图片]".to_string()
+            crate::i18n::m().acp.image_placeholder.clone()
         };
     }
     if let Some(s) = content["text"].as_str() {
         return s.to_string();
     }
     if let Some(arr) = content.as_array() {
+        let placeholder = crate::i18n::m().acp.image_placeholder.as_str();
         return arr
             .iter()
             .filter_map(|item| {
                 if item["type"].as_str() == Some("image") {
-                    (!has_images).then_some("[图片]")
+                    (!has_images).then_some(placeholder)
                 } else {
                     item["text"].as_str()
                 }
@@ -263,17 +264,18 @@ fn extract_text(content: &Value) -> String {
         return s.to_string();
     }
     if content["type"].as_str() == Some("image") {
-        return "[图片]".to_string();
+        return crate::i18n::m().acp.image_placeholder.clone();
     }
     if let Some(s) = content["text"].as_str() {
         return s.to_string();
     }
     if let Some(arr) = content.as_array() {
+        let placeholder = crate::i18n::m().acp.image_placeholder.as_str();
         return arr
             .iter()
             .filter_map(|item| {
                 if item["type"].as_str() == Some("image") {
-                    Some("[图片]")
+                    Some(placeholder)
                 } else {
                     item["text"].as_str()
                 }

@@ -277,19 +277,14 @@ pub(super) fn append_workers_section(
 
     // 4. 底部紧凑快捷键提示（仅在多 Worker 或存在运行中 Worker 时提示 Alt+1..9 秒切与 Esc 刹车）
     if workers.len() > 1 || running_cnt > 0 || waiting_cnt > 0 {
+        let ui = tool_labels.ui_messages();
         let hint = if workers
             .iter()
             .any(|item| item.is_current && item.status == SessionLiveStatus::Running)
         {
-            match tool_labels {
-                ToolLabelStyle::Zh => "  Alt+1..9 切入 · Esc 中断",
-                ToolLabelStyle::Semantic => "  Alt+1..9 switch · Esc stop",
-            }
+            ui.sidebar_workers_hint_stop.as_str()
         } else {
-            match tool_labels {
-                ToolLabelStyle::Zh => "  Alt+1..9 秒切聚焦",
-                ToolLabelStyle::Semantic => "  Alt+1..9 focus",
-            }
+            ui.sidebar_workers_hint_focus.as_str()
         };
         lines.push(Line::styled(
             linebreak::clip(hint, w),
@@ -312,7 +307,7 @@ fn build_worker_subline(item: &SidebarWorkerItem) -> String {
     if let Some(r) = &item.role {
         parts.push(r.clone());
     }
-    if !item.model_label.trim().is_empty() && item.model_label != "连接中…" {
+    if !item.model_label.trim().is_empty() && !crate::i18n::is_connecting_label(&item.model_label) {
         parts.push(item.model_label.clone());
     }
     if let Some(g) = &item.group {

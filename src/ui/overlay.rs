@@ -53,6 +53,7 @@ pub enum PickerKind {
     Effort,
     Mode,
     Queue,
+    Language,
     ToolLabels,
     ThoughtDisplay,
     TodosDisplay,
@@ -212,14 +213,15 @@ pub fn draw_picker(
         format!(" {} ", picker.title),
         theme::accent_bold(),
     )]);
+    let ov = &crate::i18n::m().overlay;
     let bottom_y = popup.bottom().saturating_sub(1);
     let (hint_line, footer_actions) = if picker.kind == PickerKind::Help {
         build_right_hint_line(
             popup,
             bottom_y,
             &[
-                ("↑↓/滚轮 浏览 · ", None),
-                ("Esc/点外部 关闭", Some(OverlayFooterAction::Close)),
+                (ov.hint_browse.as_str(), None),
+                (ov.hint_close.as_str(), Some(OverlayFooterAction::Close)),
             ],
             hover,
         )
@@ -228,10 +230,10 @@ pub fn draw_picker(
             popup,
             bottom_y,
             &[
-                ("↑↓/点击 选择 · ", None),
-                ("Enter 确认", Some(OverlayFooterAction::Confirm)),
+                (ov.hint_select.as_str(), None),
+                (ov.hint_confirm.as_str(), Some(OverlayFooterAction::Confirm)),
                 (" · ", None),
-                ("Esc/点外部 关闭", Some(OverlayFooterAction::Close)),
+                (ov.hint_close.as_str(), Some(OverlayFooterAction::Close)),
             ],
             hover,
         )
@@ -265,6 +267,7 @@ pub fn draw_picker(
         PickerKind::Help
             | PickerKind::Status
             | PickerKind::Queue
+            | PickerKind::Language
             | PickerKind::ToolLabels
             | PickerKind::ThoughtDisplay
             | PickerKind::TodosDisplay
@@ -274,7 +277,7 @@ pub fn draw_picker(
         let search_line = if picker.query.is_empty() {
             Line::from(vec![
                 Span::styled(" ❯ ", theme::accent()),
-                Span::styled("输入关键字筛选…", theme::faint()),
+                Span::styled(ov.search_filter.as_str(), theme::faint()),
             ])
         } else {
             Line::from(vec![
@@ -321,7 +324,7 @@ pub fn draw_picker(
 
     let mut lines = Vec::new();
     if filtered.is_empty() {
-        lines.push(Line::styled("  无匹配项", theme::dim()));
+        lines.push(Line::styled(ov.no_matches.as_str(), theme::dim()));
     } else {
         for (row_offset, (i, (_, item))) in filtered.iter().enumerate().skip(start).take(visible).enumerate() {
             if picker.kind != PickerKind::Help {
@@ -454,9 +457,10 @@ fn draw_resume_picker(
     let total_count = picker.items.len();
     let sel = picker.selected.min(filtered.len().saturating_sub(1));
 
-    let title_line = Line::from(vec![Span::styled(" 恢复历史会话 ", theme::accent_bold())]);
+    let ov = &crate::i18n::m().overlay;
+    let title_line = Line::from(vec![Span::styled(ov.resume_title.as_str(), theme::accent_bold())]);
     let pos_label = if filtered.is_empty() {
-        " 0 条 ".to_string()
+        ov.resume_zero.clone()
     } else {
         format!(" {}/{} ", sel + 1, filtered.len())
     };
@@ -465,12 +469,12 @@ fn draw_resume_picker(
         popup,
         bottom_y,
         &[
-            ("↑↓/点击 恢复 · ", None),
-            ("Tab 切换范围", Some(OverlayFooterAction::ToggleResumeScope)),
+            (ov.hint_resume.as_str(), None),
+            (ov.hint_tab_scope.as_str(), Some(OverlayFooterAction::ToggleResumeScope)),
             (" · ", None),
-            ("Enter 确认", Some(OverlayFooterAction::Confirm)),
+            (ov.hint_confirm.as_str(), Some(OverlayFooterAction::Confirm)),
             (" · ", None),
-            ("Esc/点外部 关闭", Some(OverlayFooterAction::Close)),
+            (ov.hint_close.as_str(), Some(OverlayFooterAction::Close)),
         ],
         hover,
     );
@@ -492,8 +496,10 @@ fn draw_resume_picker(
     }
 
     // 1. 顶部范围标签栏：当前目录 vs 全部会话（支持鼠标单击切换范围）
-    let tab_cur = format!(" 当前目录 ({cur_dir_count}) ");
-    let tab_all = format!(" 全部会话 ({total_count}) ");
+    let cur_s = cur_dir_count.to_string();
+    let total_s = total_count.to_string();
+    let tab_cur = crate::i18n::fmt(&ov.tab_cur_dir, &[("count", &cur_s)]);
+    let tab_all = crate::i18n::fmt(&ov.tab_all_sessions, &[("count", &total_s)]);
     let cur_w = u16::try_from(tab_cur.width()).unwrap_or(0);
     let all_w = u16::try_from(tab_all.width()).unwrap_or(0);
     let cur_x = inner.x.saturating_add(1);
@@ -549,7 +555,7 @@ fn draw_resume_picker(
     let search_line = if picker.query.is_empty() {
         Line::from(vec![
             Span::styled(" ❯ ", theme::accent()),
-            Span::styled("输入关键字筛选（标题 / 目录 / ID）…", theme::faint()),
+            Span::styled(ov.resume_filter_placeholder.as_str(), theme::faint()),
         ])
     } else {
         Line::from(vec![
@@ -592,12 +598,13 @@ fn draw_resume_picker(
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     if filtered.is_empty() {
+        let total_s = total_count.to_string();
         let empty_msg = if picker.scope == ResumeScope::CurrentDir && total_count > 0 {
-            format!("  当前目录暂无历史会话 · 按 Tab 查看全部 {total_count} 条会话")
+            crate::i18n::fmt(&ov.empty_cur_dir, &[("total", &total_s)])
         } else if !picker.query.is_empty() {
-            "  无匹配的会话（可清空关键字或按 Tab 切换范围）".to_string()
+            ov.empty_filtered.clone()
         } else {
-            "  暂无可恢复的历史会话".to_string()
+            ov.empty_none.clone()
         };
         lines.push(Line::default());
         lines.push(Line::styled(
@@ -682,8 +689,8 @@ fn draw_resume_picker(
 
         // 第 2 行：左 [#id · [当前目录] · 精简路径] + 右 [当前会话]
         let id_str = format!("#{}", short_id(&item.id));
-        let cwd_tag = if item.same_cwd { " [当前目录]" } else { "" };
-        let active_tag = if item.active { " 当前会话 " } else { "" };
+        let cwd_tag = if item.same_cwd { ov.tag_cur_dir.as_str() } else { "" };
+        let active_tag = if item.active { ov.tag_active.as_str() } else { "" };
         let fixed_w = 4 + id_str.width() + cwd_tag.width() + active_tag.width() + 4;
         let path_room = max_w.saturating_sub(fixed_w);
         let path_str = if !item.detail.is_empty() && path_room >= 6 {

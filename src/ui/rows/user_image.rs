@@ -71,12 +71,16 @@ pub(super) fn style_user_image_chips(
     let mut col = col_offset;
 
     while !rest.is_empty() {
-        let found = rest.find("[图片").and_then(|start| {
-            let tail = &rest[start..];
-            let close = tail.find(']')?;
-            let end = start + close + 1;
-            Some((start, end))
-        });
+        let found = ["[图片", "[Image"]
+            .into_iter()
+            .filter_map(|pat| rest.find(pat))
+            .min()
+            .and_then(|start| {
+                let tail = &rest[start..];
+                let close = tail.find(']')?;
+                let end = start + close + 1;
+                Some((start, end))
+            });
         let Some((start, end)) = found else {
             spans.push(Span::styled(rest.to_string(), theme::text()));
             break;
@@ -150,18 +154,14 @@ pub(super) fn push_user_image_controls_and_previews(
     let mut bar_spans = vec![bar.clone()];
     let mut bar_buttons = Vec::new();
     let mut col = 2usize;
+    let ui = tool_labels.ui_messages();
+    let cnt_s = previewable.len().to_string();
     let toggle_label = if previewable.len() == 1 {
         tool_labels.image_toggle_label(any_expanded, true).to_string()
     } else if any_expanded {
-        match tool_labels {
-            super::ToolLabelStyle::Zh => format!("▴ 收起 {} 张小图", previewable.len()),
-            super::ToolLabelStyle::Semantic => format!("▴ Hide {} previews", previewable.len()),
-        }
+        crate::i18n::fmt(&ui.img_hide_multi, &[("count", &cnt_s)])
     } else {
-        match tool_labels {
-            super::ToolLabelStyle::Zh => format!("▸ 展开 {} 张小图", previewable.len()),
-            super::ToolLabelStyle::Semantic => format!("▸ Show {} previews", previewable.len()),
-        }
+        crate::i18n::fmt(&ui.img_show_multi, &[("count", &cnt_s)])
     };
     let toggle_w = toggle_label.width();
     bar_spans.push(Span::styled(toggle_label, theme::dim()));

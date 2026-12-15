@@ -189,8 +189,9 @@ pub(super) fn build_body(state: &ElicitationState, inner_w: u16) -> BuiltElicita
             }
         }
         ElicitationFieldKind::Boolean { .. } => {
+            let el = &crate::i18n::m().elicitation;
             cursor_is_first_opt = ans.cursor_opt == 0;
-            for (idx, label) in ["是 (Yes)", "否 (No)"].iter().enumerate() {
+            for (idx, label) in [el.bool_yes.as_str(), el.bool_no.as_str()].iter().enumerate() {
                 let is_cur = ans.cursor_opt == idx;
                 let is_picked = (idx == 0) == ans.bool_val;
                 let mark = if is_picked { "●" } else { "○" };
@@ -466,13 +467,14 @@ fn push_wrapped_write_in(
     opt_idx: usize,
 ) -> (OptionSpan, Option<(u16, usize)>) {
     let line_start = lines.len();
-    let prefix = " 自定义: ";
+    let el = &crate::i18n::m().elicitation;
+    let prefix = el.custom_prefix.as_str();
     let prefix_w = prefix.width();
     let body_w = max_w.saturating_sub(prefix_w + 1).max(4);
     let indent = " ".repeat(prefix_w);
 
     if text.is_empty() && !editing {
-        let placeholder = "(按 i 或回车输入自定义回复)";
+        let placeholder = el.custom_placeholder.as_str();
         if highlighted {
             let full = format!("{prefix}{placeholder}");
             let clipped = linebreak::clip(&full, max_w as u16);

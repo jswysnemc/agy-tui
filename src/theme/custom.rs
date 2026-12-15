@@ -258,10 +258,12 @@ pub fn export_theme_template(
     } else {
         raw_name
     });
+    let th = &crate::i18n::m().theme;
     if slug.is_empty() {
-        return Err("主题名称仅支持字母、数字、连字符或下划线".to_string());
+        return Err(th.invalid_name.clone());
     }
-    std::fs::create_dir_all(dir).map_err(|e| format!("创建主题目录失败：{e}"))?;
+    std::fs::create_dir_all(dir)
+        .map_err(|e| crate::i18n::fmt(&th.mkdir_err, &[("err", &e.to_string())]))?;
 
     let mut colors = BTreeMap::new();
     for (slot, color) in palette_slots(palette) {
@@ -269,16 +271,18 @@ pub fn export_theme_template(
     }
     let file = CustomThemeFile {
         id: Some(slug.clone()),
-        name: Some(format!("{slug} (自定义)")),
+        name: Some(crate::i18n::fmt(&th.custom_name_fmt, &[("slug", &slug)])),
         base: Some(base_id.to_string()),
         seed: None,
         dark: None,
         transparent: Some(transparent),
         colors,
     };
-    let json = serde_json::to_string_pretty(&file).map_err(|e| format!("序列化主题模板失败：{e}"))?;
+    let json = serde_json::to_string_pretty(&file)
+        .map_err(|e| crate::i18n::fmt(&th.serialize_err, &[("err", &e.to_string())]))?;
     let target = dir.join(format!("{slug}.json"));
-    std::fs::write(&target, format!("{json}\n")).map_err(|e| format!("写入主题文件失败：{e}"))?;
+    std::fs::write(&target, format!("{json}\n"))
+        .map_err(|e| crate::i18n::fmt(&th.write_err, &[("err", &e.to_string())]))?;
     Ok(target)
 }
 

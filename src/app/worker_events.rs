@@ -69,12 +69,13 @@ impl App {
                 self.on_worker_permission_requested(backend_id, &slot_key, is_fg, req);
             }
             AcpEvent::ElicitationRequested(req) => {
+                let wk = &crate::i18n::m().worker;
                 if is_fg {
                     self.elicitation = Some(super::ElicitationState::new(req));
                     if let Some(w) = &mut self.active_worker {
                         w.waiting_approval_since = Some(Instant::now());
                         w.approval_alerted = false;
-                        w.current_action = Some("等待提问回复".into());
+                        w.current_action = Some(wk.elicit_waiting.clone());
                     }
                 } else if let Some(slot) = self.parallel_sessions.get_mut(&slot_key) {
                     let name = slot.display_title();
@@ -82,9 +83,12 @@ impl App {
                     if let Some(w) = &mut slot.worker {
                         w.waiting_approval_since = Some(Instant::now());
                         w.approval_alerted = false;
-                        w.current_action = Some("等待提问回复".into());
+                        w.current_action = Some(wk.elicit_waiting.clone());
                     }
-                    self.toast(format!("Worker [{name}] 等待提问回复，点击右侧栏处理"), false);
+                    self.toast(
+                        crate::i18n::fmt(&wk.elicit_toast, &[("name", &name)]),
+                        false,
+                    );
                 }
             }
             AcpEvent::PromptFinished {
@@ -145,8 +149,12 @@ impl App {
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned),
             ),
-            SessionUpdate::AgentMessageChunk(_) => (false, Some("生成回复".into())),
-            SessionUpdate::AgentThoughtChunk(_) => (false, Some("思考中".into())),
+            SessionUpdate::AgentMessageChunk(_) => {
+                (false, Some(crate::i18n::m().worker.msg_chunk.clone()))
+            }
+            SessionUpdate::AgentThoughtChunk(_) => {
+                (false, Some(crate::i18n::m().worker.thought_chunk.clone()))
+            }
             _ => return,
         };
 
@@ -407,12 +415,16 @@ impl App {
             }
             PermissionDecision::Ask => {
                 let req_title = req.title.clone();
+                let wk = &crate::i18n::m().worker;
                 if is_fg {
                     self.permission = Some((req, 0));
                     if let Some(w) = &mut self.active_worker {
                         w.waiting_approval_since = Some(Instant::now());
                         w.approval_alerted = false;
-                        w.current_action = Some(format!("待审: {req_title}"));
+                        w.current_action = Some(crate::i18n::fmt(
+                            &wk.perm_waiting,
+                            &[("title", &req_title)],
+                        ));
                     }
                 } else if let Some(slot) = self.parallel_sessions.get_mut(slot_key) {
                     let name = slot.display_title();
@@ -420,10 +432,13 @@ impl App {
                     if let Some(w) = &mut slot.worker {
                         w.waiting_approval_since = Some(Instant::now());
                         w.approval_alerted = false;
-                        w.current_action = Some(format!("待审: {req_title}"));
+                        w.current_action = Some(crate::i18n::fmt(
+                            &wk.perm_waiting,
+                            &[("title", &req_title)],
+                        ));
                     }
                     self.toast(
-                        format!("Worker [{name}] 等待权限审批，按 Alt+1..9 或点击右侧栏处理"),
+                        crate::i18n::fmt(&wk.perm_toast, &[("name", &name)]),
                         false,
                     );
                 }
@@ -517,7 +532,10 @@ impl App {
             self.workers.resolve_waiters(
                 wid,
                 WorkerRpcResponse::Err {
-                    message: format!("Worker {wid} 后端断开连接: {reason}"),
+                    message: crate::i18n::fmt(
+                        &crate::i18n::m().worker.backend_disconnected,
+                        &[("id", wid), ("reason", &reason)],
+                    ),
                 },
             );
         }
@@ -617,9 +635,10 @@ fn resolve_config_value(
             }
         })
         .collect();
-    Err(format!(
-        "目标 ACP 后端未找到 {target_kind}='{q}'，可选项: {}",
-        choices.join(", ")
+    let joined = choices.join(", ");
+    Err(crate::i18n::fmt(
+        &crate::i18n::m().worker.config_not_found,
+        &[("kind", target_kind), ("query", q), ("choices", &joined)],
     ))
 }
 

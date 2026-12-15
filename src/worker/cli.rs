@@ -186,18 +186,15 @@ pub enum WorkerSubcommand {
 /// 返回:
 /// - 成功返回 `Ok(())`，连接或业务失败返回带清晰原因的 `Err`
 pub async fn run_cli(args: WorkerCliArgs) -> Result<()> {
+    let w = &crate::i18n::m().worker;
     let addr = std::env::var(ENV_CTL_ADDR)
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .with_context(|| {
-            format!(
-                "未检测到环境变量 {ENV_CTL_ADDR}：请仅在运行中的 agy-tui 会话内调用 `agy-tui worker` 子命令"
-            )
-        })?;
+        .with_context(|| crate::i18n::fmt(&w.cli_missing_addr, &[("var", ENV_CTL_ADDR)]))?;
     let token = std::env::var(ENV_CTL_TOKEN)
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .with_context(|| format!("未检测到环境变量 {ENV_CTL_TOKEN}，无法鉴权"))?;
+        .with_context(|| crate::i18n::fmt(&w.cli_missing_token, &[("var", ENV_CTL_TOKEN)]))?;
     let env_parent = std::env::var(ENV_CALLER_SESSION)
         .ok()
         .filter(|s| !s.trim().is_empty());
@@ -238,7 +235,7 @@ pub async fn run_cli(args: WorkerCliArgs) -> Result<()> {
                 && prompt_text.as_deref().is_none_or(|p| p.trim().is_empty())
                 && role.is_none()
             {
-                bail!("使用 --wait 时必须通过 --prompt 或 --prompt-file 提供初始任务");
+                bail!("{}", w.cli_wait_needs_prompt);
             }
             (
                 WorkerRpcRequest::Spawn {
@@ -275,7 +272,7 @@ pub async fn run_cli(args: WorkerCliArgs) -> Result<()> {
         } => {
             let text = read_optional_prompt(prompt.or(prompt_pos), prompt_file)?
                 .filter(|s| !s.trim().is_empty())
-                .context("请提供要发送给 Worker 的消息内容（位置参数、--prompt 或 --prompt-file）")?;
+                .context(w.cli_send_needs_prompt.clone())?;
             (
                 WorkerRpcRequest::Send {
                     target,
@@ -293,7 +290,7 @@ pub async fn run_cli(args: WorkerCliArgs) -> Result<()> {
             json,
         } => {
             if targets.is_empty() && group.as_deref().is_none_or(|g| g.trim().is_empty()) {
-                bail!("请指定至少一个 Worker ID/名称，或通过 --group <NAME> 指定等待分组");
+                bail!("{}", w.cli_wait_needs_target);
             }
             (
                 WorkerRpcRequest::Wait {
@@ -329,7 +326,7 @@ pub async fn run_cli(args: WorkerCliArgs) -> Result<()> {
         WorkerSubcommand::Cancel { target, json } => (WorkerRpcRequest::Cancel { target }, json),
         WorkerSubcommand::Close { target, all, json } => {
             if !all && target.is_none() {
-                bail!("请指定要关闭的 Worker ID/名称，或传入 --all");
+                bail!("{}", w.cli_close_needs_target);
             }
             (WorkerRpcRequest::Close { target, all }, json)
         }
@@ -340,16 +337,18 @@ pub async fn run_cli(args: WorkerCliArgs) -> Result<()> {
 }
 
 fn resolve_cli_cwd(cwd: Option<PathBuf>) -> Result<String> {
+    let w = &crate::i18n::m().worker;
     let path = match cwd {
         Some(p) if p.is_absolute() => p,
         Some(p) => std::env::current_dir()
-            .context("无法读取当前工作目录")?
+            .context(w.cli_cwd_read_err.clone())?
             .join(p),
-        None => std::env::current_dir().context("无法读取当前工作目录")?,
+        None => std::env::current_dir().context(w.cli_cwd_read_err.clone())?,
     };
     let canonical = std::fs::canonicalize(&path).unwrap_or(path);
     if !canonical.is_dir() {
-        bail!("指定目录不存在或不是文件夹: {}", canonical.display());
+        let p_s = canonical.display().to_string();
+        bail!("{}", crate::i18n::fmt(&w.cli_not_dir, &[("path", &p_s)]));
     }
     Ok(canonical.to_string_lossy().into_owned())
 }
@@ -359,7 +358,7 @@ fn resolve_cli_scope(scope: PathBuf) -> Result<String> {
         scope
     } else {
         std::env::current_dir()
-            .context("无法读取当前工作目录")?
+            .context(crate::i18n::m().worker.cli_cwd_read_err.clone())?
             .join(scope)
     };
     let canonical = std::fs::canonicalize(&path).unwrap_or(path);
@@ -368,17 +367,20 @@ fn resolve_cli_scope(scope: PathBuf) -> Result<String> {
 
 fn read_optional_prompt(prompt: Option<String>, file: Option<PathBuf>) -> Result<Option<String>> {
     if let Some(p) = file {
-        let content = std::fs::read_to_string(&p)
-            .with_context(|| format!("读取任务文件失败: {}", p.display()))?;
+        let content = std::fs::read_to_string(&p).with_context(|| {
+            let p_s = p.display().to_string();
+            crate::i18n::fmt(&crate::i18n::m().worker.cli_prompt_read_err, &[("path", &p_s)])
+        })?;
         return Ok(Some(content));
     }
     Ok(prompt)
 }
 
 async fn send_rpc(addr: &str, token: &str, request: WorkerRpcRequest) -> Result<WorkerRpcResponse> {
+    let w = &crate::i18n::m().worker;
     let mut stream = TcpStream::connect(addr)
         .await
-        .with_context(|| format!("无法连接 agy-tui 控制服务 {addr}"))?;
+        .with_context(|| crate::i18n::fmt(&w.cli_connect_err, &[("addr", addr)]))?;
     let envelope = WorkerRpcEnvelope {
         token: token.to_string(),
         request,
@@ -392,9 +394,9 @@ async fn send_rpc(addr: &str, token: &str, request: WorkerRpcRequest) -> Result<
     let mut line = String::new();
     let n = reader.read_line(&mut line).await?;
     if n == 0 {
-        bail!("agy-tui 控制服务关闭了连接且未返回结果");
+        bail!("{}", w.cli_closed_empty);
     }
-    serde_json::from_str::<WorkerRpcResponse>(line.trim()).context("解析控制服务响应失败")
+    serde_json::from_str::<WorkerRpcResponse>(line.trim()).context(w.cli_parse_resp_err.clone())
 }
 
 fn render_response(resp: WorkerRpcResponse, as_json: bool) -> Result<()> {
@@ -536,18 +538,38 @@ fn print_worker_detail(w: &WorkerSummary) {
 }
 
 fn print_capabilities(cap: &WorkerCapabilitiesSnapshot) {
+    let w = &crate::i18n::m().worker;
+    let act_s = cap.active_workers.to_string();
+    let max_s = cap.max_workers.to_string();
+    let depth_s = cap.max_depth.to_string();
     println!(
-        "默认后端: {}  并发配额: {}/{}  最大嵌套深度: {}",
-        cap.default_acp_cmd, cap.active_workers, cap.max_workers, cap.max_depth
+        "{}",
+        crate::i18n::fmt(
+            &w.cli_cap_header,
+            &[
+                ("default", &cap.default_acp_cmd),
+                ("active", &act_s),
+                ("max", &max_s),
+                ("depth", &depth_s),
+            ],
+        )
     );
-    println!("可用 ACP 后端:");
+    println!("{}", w.cli_cap_backends);
     for b in &cap.backends {
-        let status = if b.available { "可用" } else { "未安装" };
-        let def = if b.is_host_default { " [默认]" } else { "" };
+        let status = if b.available {
+            w.cli_avail.as_str()
+        } else {
+            w.cli_not_installed.as_str()
+        };
+        let def = if b.is_host_default {
+            w.cli_default_tag.as_str()
+        } else {
+            ""
+        };
         println!("  - {:8} [{}]{}  cmd=`{}`  {}", b.alias, status, def, b.command, b.note);
     }
     if !cap.roles.is_empty() {
-        println!("角色模板 (--role):");
+        println!("{}", w.cli_cap_roles);
         for r in &cap.roles {
             let perm = r.permission.map(|p| p.as_str()).unwrap_or("ask");
             let wt = if r.worktree { " worktree" } else { "" };

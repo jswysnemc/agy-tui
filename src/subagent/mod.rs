@@ -131,6 +131,7 @@ impl Agent {
 
     /// 返回可确认的模型、会话、工具及用量，不展示日志步骤或思考正文。
     pub fn details(&self) -> Vec<String> {
+        let sa = &crate::i18n::m().subagent;
         let mut lines = Vec::new();
         let model = if self.observed_model.is_empty() {
             &self.launch.model
@@ -138,25 +139,41 @@ impl Agent {
             &self.observed_model
         };
         if !model.is_empty() {
-            lines.push(format!("模型：{model}"));
+            lines.push(crate::i18n::fmt(&sa.model_prefix, &[("val", model)]));
         }
         if !self.launch.kind.is_empty() {
-            lines.push(format!("类型：{}", self.launch.kind));
+            lines.push(crate::i18n::fmt(
+                &sa.type_prefix,
+                &[("val", &self.launch.kind)],
+            ));
         }
         if let Some(id) = &self.id {
-            lines.push(format!("会话：#{}", short_id(id)));
+            lines.push(crate::i18n::fmt(
+                &sa.session_prefix,
+                &[("val", &short_id(id))],
+            ));
         }
         if !self.launch.task.is_empty() {
-            lines.push(format!("任务：{}", self.launch.task));
+            lines.push(crate::i18n::fmt(
+                &sa.task_prefix,
+                &[("val", &self.launch.task)],
+            ));
         }
         if !self.current_tool.is_empty() && self.phase == Phase::Running {
-            lines.push(format!("当前工具：{}", self.current_tool));
+            lines.push(crate::i18n::fmt(
+                &sa.tool_prefix,
+                &[("val", &self.current_tool)],
+            ));
         }
         if self.tokens > 0 {
-            lines.push(format!("累计输出：{} token", self.tokens));
+            let tok_s = self.tokens.to_string();
+            lines.push(crate::i18n::fmt(&sa.tokens_fmt, &[("val", &tok_s)]));
         }
         if !self.reply.is_empty() {
-            lines.push(format!("回复：{}", self.reply));
+            lines.push(crate::i18n::fmt(
+                &sa.reply_prefix,
+                &[("val", &self.reply)],
+            ));
         }
         lines
     }

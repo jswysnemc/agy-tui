@@ -23,9 +23,10 @@ impl App {
         squash: bool,
         keep: bool,
     ) -> WorkerRpcResponse {
+        let wk = &crate::i18n::m().worker;
         let Some(slot_key) = self.find_worker_slot_key(target) else {
             return WorkerRpcResponse::Err {
-                message: format!("未找到 Worker: {target}"),
+                message: crate::i18n::fmt(&wk.not_found, &[("target", target)]),
             };
         };
         let (name, worktree) = if self.active_slot_key().as_deref() == Some(slot_key.as_str()) {
@@ -33,7 +34,7 @@ impl App {
                 Some(w) => (w.name.clone(), w.worktree.clone()),
                 None => {
                     return WorkerRpcResponse::Err {
-                        message: format!("未找到 Worker: {target}"),
+                        message: crate::i18n::fmt(&wk.not_found, &[("target", target)]),
                     };
                 }
             }
@@ -43,13 +44,13 @@ impl App {
             (w.name.clone(), w.worktree.clone())
         } else {
             return WorkerRpcResponse::Err {
-                message: format!("未找到 Worker: {target}"),
+                message: crate::i18n::fmt(&wk.not_found, &[("target", target)]),
             };
         };
 
         let Some(handle) = worktree else {
             return WorkerRpcResponse::Err {
-                message: format!("Worker `{name}` 未启用 --worktree 隔离工作区，无需 merge"),
+                message: crate::i18n::fmt(&wk.no_worktree, &[("name", &name)]),
             };
         };
 
@@ -58,7 +59,7 @@ impl App {
                 if !keep {
                     self.close_single_worker(&slot_key, true);
                 }
-                self.toast(format!("已合并 Worker [{name}] 的 worktree 变更"), false);
+                self.toast(crate::i18n::fmt(&wk.merged_toast, &[("name", &name)]), false);
                 WorkerRpcResponse::Ok {
                     message: msg,
                     worker: keep
@@ -83,9 +84,10 @@ impl App {
     /// 返回:
     /// - 结构化 RPC 响应
     pub(super) fn cancel_worker(&mut self, target: &str) -> WorkerRpcResponse {
+        let wk = &crate::i18n::m().worker;
         let Some(slot_key) = self.find_worker_slot_key(target) else {
             return WorkerRpcResponse::Err {
-                message: format!("未找到 Worker: {target}"),
+                message: crate::i18n::fmt(&wk.not_found, &[("target", target)]),
             };
         };
         if self.active_slot_key().as_deref() == Some(slot_key.as_str()) {
@@ -96,7 +98,7 @@ impl App {
                 w.waiting_approval_since = None;
             }
             return WorkerRpcResponse::Ok {
-                message: format!("已发送中断信号给 Worker {target}"),
+                message: crate::i18n::fmt(&wk.cancel_sent, &[("target", target)]),
                 worker: self.worker_summary_for_key(&slot_key, false).map(Box::new),
                 workers: Vec::new(),
                 reply: None,
@@ -118,7 +120,7 @@ impl App {
                 client.send(AcpCommand::Cancel { session_id: sid });
             }
             return WorkerRpcResponse::Ok {
-                message: format!("已发送中断信号给 Worker {target}"),
+                message: crate::i18n::fmt(&wk.cancel_sent, &[("target", target)]),
                 worker: self.worker_summary_for_key(&slot_key, false).map(Box::new),
                 workers: Vec::new(),
                 reply: None,
@@ -126,7 +128,7 @@ impl App {
             };
         }
         WorkerRpcResponse::Err {
-            message: format!("未找到 Worker: {target}"),
+            message: crate::i18n::fmt(&wk.not_found, &[("target", target)]),
         }
     }
 
@@ -139,6 +141,7 @@ impl App {
     /// 返回:
     /// - 结构化 RPC 响应
     pub(super) fn close_workers(&mut self, target: Option<&str>, all: bool) -> WorkerRpcResponse {
+        let wk = &crate::i18n::m().worker;
         let keys: Vec<String> = if all {
             self.all_worker_slot_keys()
         } else if let Some(t) = target {
@@ -146,13 +149,13 @@ impl App {
                 Some(k) => vec![k],
                 None => {
                     return WorkerRpcResponse::Err {
-                        message: format!("未找到 Worker: {t}"),
+                        message: crate::i18n::fmt(&wk.not_found, &[("target", t)]),
                     };
                 }
             }
         } else {
             return WorkerRpcResponse::Err {
-                message: "请指定 Worker ID/名称或 --all".into(),
+                message: wk.close_need_target.clone(),
             };
         };
 
@@ -164,14 +167,15 @@ impl App {
         }
         if closed_ids.is_empty() {
             return WorkerRpcResponse::Ok {
-                message: "当前没有可关闭的 Worker".into(),
+                message: wk.close_none.clone(),
                 worker: None,
                 workers: Vec::new(),
                 reply: None,
                 capabilities: None,
             };
         }
-        let msg = format!("已关闭 Worker: {}", closed_ids.join(", "));
+        let ids_s = closed_ids.join(", ");
+        let msg = crate::i18n::fmt(&wk.closed_list, &[("ids", &ids_s)]);
         self.toast(msg.clone(), false);
         WorkerRpcResponse::Ok {
             message: msg,
@@ -196,7 +200,7 @@ impl App {
         self.workers.resolve_waiters(
             &wid,
             WorkerRpcResponse::Err {
-                message: format!("Worker {wid} 已在完成前关闭"),
+                message: crate::i18n::fmt(&crate::i18n::m().worker.closed_before_done, &[("id", &wid)]),
             },
         );
         if self.active_slot_key().as_deref() == Some(slot_key) {

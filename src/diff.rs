@@ -341,12 +341,13 @@ pub fn render_lines_meta_with_cap(
             );
         }
         let omitted_rows = total_rows - keep;
+        let om_s = omitted_rows.to_string();
         let pad = " ".repeat(left_inset + num_w + 1);
         out.push(DiffRenderLine {
             spans: vec![
                 Span::raw(pad),
                 Span::styled(
-                    format!("⋮ 已省略 {omitted_rows} 行 diff（点击或 Ctrl+O 展开）"),
+                    crate::i18n::fmt(&crate::i18n::m().ui_misc.diff_omitted, &[("count", &om_s)]),
                     theme::thought(),
                 ),
             ],

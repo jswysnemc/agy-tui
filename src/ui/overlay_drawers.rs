@@ -53,10 +53,21 @@ pub fn draw_completion_menu(
         footer_actions: Vec::new(),
     };
 
+    let ov = &crate::i18n::m().overlay;
+    let count_s = suggestions.len().to_string();
     let (title, accept_label) = match menu.kind {
-        CompletionKind::Command => (format!(" 命令 ({}) ", suggestions.len()), "Enter 执行"),
-        CompletionKind::Skill => (format!(" Skills ({}) ", suggestions.len()), "Enter 插入"),
-        CompletionKind::File => (format!(" 工作区文件 ({}) ", suggestions.len()), "Enter 插入"),
+        CompletionKind::Command => (
+            crate::i18n::fmt(&ov.comp_commands, &[("count", &count_s)]),
+            ov.comp_enter_run.as_str(),
+        ),
+        CompletionKind::Skill => (
+            format!(" Skills ({count_s}) "),
+            ov.comp_enter_insert.as_str(),
+        ),
+        CompletionKind::File => (
+            crate::i18n::fmt(&ov.comp_files, &[("count", &count_s)]),
+            ov.comp_enter_insert.as_str(),
+        ),
     };
     let narrow_hdr = usize::from(area.width) < title.width() + 34;
     let hint_segs: &[(&str, Option<OverlayFooterAction>)] = if narrow_hdr {
@@ -67,10 +78,10 @@ pub fn draw_completion_menu(
         ]
     } else {
         &[
-            ("↑↓/点击 选择 · ", None),
+            (ov.hint_select.as_str(), None),
             (accept_label, Some(OverlayFooterAction::AcceptCompletion)),
             (" · ", None),
-            ("Esc 关闭", Some(OverlayFooterAction::Close)),
+            (ov.comp_esc_close.as_str(), Some(OverlayFooterAction::Close)),
         ]
     };
     let (hint_line, footer_actions) = build_right_hint_line(area, area.y, hint_segs, hover);
@@ -179,15 +190,16 @@ pub fn draw_permission_drawer(
     };
     let p = theme::palette();
     frame.render_widget(Clear, area);
+    let ov = &crate::i18n::m().overlay;
     let bottom_y = area.bottom().saturating_sub(1);
     let (hint_line, footer_actions) = build_right_hint_line(
         area,
         bottom_y,
         &[
-            ("↑↓/点击 选择 · ", None),
-            ("Enter 确认", Some(OverlayFooterAction::Confirm)),
+            (ov.hint_select.as_str(), None),
+            (ov.hint_confirm.as_str(), Some(OverlayFooterAction::Confirm)),
             (" · ", None),
-            ("Esc 拒绝", Some(OverlayFooterAction::Close)),
+            (ov.perm_esc_deny.as_str(), Some(OverlayFooterAction::Close)),
         ],
         hover,
     );
@@ -197,7 +209,7 @@ pub fn draw_permission_drawer(
         .border_type(BorderType::Rounded)
         .border_style(theme::warn())
         .title_top(Line::styled(
-            " △ 权限确认 ",
+            ov.perm_title.as_str(),
             theme::warn().add_modifier(ratatui::style::Modifier::BOLD),
         ))
         .title_bottom(hint_line)
@@ -216,7 +228,7 @@ pub fn draw_permission_drawer(
 
     let mut lines = Vec::new();
     lines.push(Line::from(vec![
-        Span::styled("工具: ", theme::dim()),
+        Span::styled(ov.perm_tool_prefix.as_str(), theme::dim()),
         Span::styled(
             linebreak::clip(&req.title, inner.width.saturating_sub(6)),
             theme::accent_bold(),

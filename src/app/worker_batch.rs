@@ -40,7 +40,10 @@ impl App {
         for t in targets {
             let Some(slot_key) = self.find_worker_slot_key(&t) else {
                 let _ = reply.send(WorkerRpcResponse::Err {
-                    message: format!("未找到 Worker: {t}"),
+                    message: crate::i18n::fmt(
+                        &crate::i18n::m().worker.not_found,
+                        &[("target", &t)],
+                    ),
                 });
                 return;
             };
@@ -64,9 +67,10 @@ impl App {
             }
         }
         if target_ids.is_empty() {
+            let w = &crate::i18n::m().worker;
             let msg = match clean_group {
-                Some(g) => format!("未找到属于分组 `{g}` 的 Worker"),
-                None => "未找到可等待的目标 Worker".into(),
+                Some(g) => crate::i18n::fmt(&w.group_not_found, &[("group", &g)]),
+                None => w.no_wait_target.clone(),
             };
             let _ = reply.send(WorkerRpcResponse::Err { message: msg });
             return;
@@ -142,16 +146,27 @@ impl App {
                 summaries.push(s);
             }
         }
+        let w = &crate::i18n::m().worker;
         let group_note = group
-            .map(|g| format!("（分组 {g}）"))
+            .map(|g| crate::i18n::fmt(&w.group_note, &[("group", g)]))
             .unwrap_or_default();
         let message = if timed_out {
-            format!(
-                "等待超时{group_note}：已完成 {settled_count}/{} 个 Worker",
-                target_ids.len()
+            let settled_s = settled_count.to_string();
+            let total_s = target_ids.len().to_string();
+            crate::i18n::fmt(
+                &w.wait_timeout,
+                &[
+                    ("group_note", &group_note),
+                    ("settled", &settled_s),
+                    ("total", &total_s),
+                ],
             )
         } else {
-            format!("全部 {} 个 Worker 已完成{group_note}", summaries.len())
+            let count_s = summaries.len().to_string();
+            crate::i18n::fmt(
+                &w.wait_done,
+                &[("count", &count_s), ("group_note", &group_note)],
+            )
         };
         WorkerRpcResponse::Ok {
             message,
@@ -255,7 +270,13 @@ impl App {
             let envelope = format_callback_envelope(&[entry], None);
             self.mark_worker_turn_consumed(&slot_key);
             if self.deliver_reply_to_parent(parent_key, envelope) {
-                self.toast(format!("Worker [{name}] 已完成并回复创建者"), false);
+                self.toast(
+                    crate::i18n::fmt(
+                        &crate::i18n::m().worker.replied_single,
+                        &[("name", &name)],
+                    ),
+                    false,
+                );
             }
             return;
         }
@@ -295,12 +316,14 @@ impl App {
         let envelope = format_callback_envelope(&batch.entries, key.group.as_deref());
         let delivered = self.deliver_reply_to_parent(&key.parent_session_id, envelope);
         if delivered {
+            let w = &crate::i18n::m().worker;
+            let count_s = count.to_string();
             let notice = if count == 1 {
-                format!("Worker [{}] 已完成并回复创建者", batch.entries[0].name)
+                crate::i18n::fmt(&w.replied_single, &[("name", &batch.entries[0].name)])
             } else if let Some(g) = &key.group {
-                format!("分组 [{g}] 的 {count} 个 Worker 已汇总回复创建者")
+                crate::i18n::fmt(&w.replied_group, &[("group", g), ("count", &count_s)])
             } else {
-                format!("{count} 个并行 Worker 已合并回复创建者")
+                crate::i18n::fmt(&w.replied_parallel, &[("count", &count_s)])
             };
             self.toast(notice, false);
         }
@@ -413,9 +436,11 @@ impl App {
             {
                 w.approval_alerted = true;
             }
+            let secs_s = APPROVAL_ALERT_THRESHOLD_SECS.to_string();
             self.toast(
-                format!(
-                    "Worker [{name}] 等待审批已超过 {APPROVAL_ALERT_THRESHOLD_SECS}s，按 Alt+1..9 或点击右侧栏处理"
+                crate::i18n::fmt(
+                    &crate::i18n::m().worker.approval_alert,
+                    &[("name", &name), ("secs", &secs_s)],
                 ),
                 true,
             );
@@ -527,7 +552,8 @@ impl App {
 
     fn trigger_worker_timeout(&mut self, slot_key: &str, limit_secs: u64) {
         let is_fg = self.active_slot_key().as_deref() == Some(slot_key);
-        let msg = format!("执行超时（超过 {limit_secs}s 硬超时限制，已自动中断）");
+        let secs_s = limit_secs.to_string();
+        let msg = crate::i18n::fmt(&crate::i18n::m().worker.hard_timeout, &[("secs", &secs_s)]);
         if is_fg {
             self.cancel_turn();
             self.busy = false;
@@ -682,11 +708,18 @@ impl App {
 
 /// 将单条或多条 Worker 回执格式化为送达父会话的统一信封文本。
 fn format_callback_envelope(entries: &[PendingCallbackEntry], group: Option<&str>) -> String {
+    let w = &crate::i18n::m().worker;
     if entries.len() == 1 {
         let e = &entries[0];
-        let mut header = format!(
-            "[Worker 回复] name={} id={} acp={} model={} status={}",
-            e.name, e.worker_id, e.acp_label, e.model_label, e.status_word
+        let mut header = crate::i18n::fmt(
+            &w.reply_envelope_header,
+            &[
+                ("name", &e.name),
+                ("id", &e.worker_id),
+                ("acp", &e.acp_label),
+                ("model", &e.model_label),
+                ("status", &e.status_word),
+            ],
         );
         if let Some(ms) = e.duration_ms {
             header.push_str(&format!(" duration={ms}ms"));
@@ -703,7 +736,11 @@ fn format_callback_envelope(entries: &[PendingCallbackEntry], group: Option<&str
     let group_tag = group
         .map(|g| format!(" group={g}"))
         .unwrap_or_default();
-    let mut out = format!("[Worker 汇总] count={}{group_tag}", entries.len());
+    let count_s = entries.len().to_string();
+    let mut out = crate::i18n::fmt(
+        &w.summary_envelope_header,
+        &[("count", &count_s), ("group_tag", &group_tag)],
+    );
     for e in entries {
         out.push_str(&format!(
             "\n\n--- {} ({}) [acp={} model={} status={}",

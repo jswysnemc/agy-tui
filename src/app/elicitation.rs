@@ -142,10 +142,12 @@ impl ElicitationState {
                     } else {
                         None
                     };
+                    let el = &crate::i18n::m().elicitation;
+                    let num_s = (idx + 1).to_string();
                     if let Some(val) = chosen_val {
                         map.insert(field.key.clone(), Value::String(val));
                     } else if field.required {
-                        return Err(format!("第 {} 题尚未选择答案", idx + 1));
+                        return Err(crate::i18n::fmt(&el.err_select, &[("num", &num_s)]));
                     }
                 }
                 ElicitationFieldKind::MultiSelect {
@@ -173,14 +175,24 @@ impl ElicitationState {
                             picked.push(Value::String(other_opt.value.clone()));
                         }
                     }
+                    let el = &crate::i18n::m().elicitation;
+                    let num_s = (idx + 1).to_string();
                     let min_req = min_items.unwrap_or(usize::from(field.required));
                     if picked.len() < min_req && (custom.is_empty() || field.other_key.is_none()) {
-                        return Err(format!("第 {} 题请至少勾选 {min_req} 项", idx + 1));
+                        let min_s = min_req.to_string();
+                        return Err(crate::i18n::fmt(
+                            &el.err_min,
+                            &[("num", &num_s), ("min", &min_s)],
+                        ));
                     }
                     if let Some(max_req) = max_items
                         && picked.len() > *max_req
                     {
-                        return Err(format!("第 {} 题最多选择 {max_req} 项", idx + 1));
+                        let max_s = max_req.to_string();
+                        return Err(crate::i18n::fmt(
+                            &el.err_max,
+                            &[("num", &num_s), ("max", &max_s)],
+                        ));
                     }
                     if !picked.is_empty() || field.required {
                         map.insert(field.key.clone(), Value::Array(picked));
@@ -188,9 +200,13 @@ impl ElicitationState {
                 }
                 ElicitationFieldKind::Text { .. } => {
                     let v = ans.text.trim();
+                    let num_s = (idx + 1).to_string();
                     if v.is_empty() {
                         if field.required {
-                            return Err(format!("第 {} 题不能为空", idx + 1));
+                            return Err(crate::i18n::fmt(
+                                &crate::i18n::m().elicitation.err_empty,
+                                &[("num", &num_s)],
+                            ));
                         }
                     } else {
                         map.insert(field.key.clone(), Value::String(v.to_string()));
@@ -198,21 +214,23 @@ impl ElicitationState {
                 }
                 ElicitationFieldKind::Number { integer, .. } => {
                     let v = ans.text.trim();
+                    let num_s = (idx + 1).to_string();
+                    let el = &crate::i18n::m().elicitation;
                     if v.is_empty() {
                         if field.required {
-                            return Err(format!("第 {} 题请输入数字", idx + 1));
+                            return Err(crate::i18n::fmt(&el.err_number, &[("num", &num_s)]));
                         }
                     } else if *integer {
                         let parsed = v
                             .parse::<i64>()
-                            .map_err(|_| format!("第 {} 题需要填写整数", idx + 1))?;
+                            .map_err(|_| crate::i18n::fmt(&el.err_int, &[("num", &num_s)]))?;
                         map.insert(field.key.clone(), json!(parsed));
                     } else {
                         let parsed = v
                             .parse::<f64>()
                             .ok()
                             .filter(|n| n.is_finite())
-                            .ok_or_else(|| format!("第 {} 题需要填写有效数字", idx + 1))?;
+                            .ok_or_else(|| crate::i18n::fmt(&el.err_valid_number, &[("num", &num_s)]))?;
                         map.insert(field.key.clone(), json!(parsed));
                     }
                 }
@@ -258,7 +276,8 @@ impl ElicitationState {
                         })
                         .collect(),
                     ElicitationFieldKind::Boolean { .. } => {
-                        vec!["是 (Yes)".into(), "否 (No)".into()]
+                        let el = &crate::i18n::m().elicitation;
+                        vec![el.bool_yes.clone(), el.bool_no.clone()]
                     }
                     ElicitationFieldKind::Text { .. } | ElicitationFieldKind::Number { .. } => {
                         Vec::new()
@@ -294,6 +313,7 @@ fn resolve_field_answer(
     ans: &ElicitationFieldState,
 ) -> QuestionAnswer {
     let custom = ans.text.trim();
+    let el = &crate::i18n::m().elicitation;
     match &field.kind {
         ElicitationFieldKind::SingleSelect(opts) => {
             let mut picks = Vec::new();
@@ -301,13 +321,16 @@ fn resolve_field_answer(
                 && let Some(opt) = opts.get(sel)
             {
                 if opt.value.eq_ignore_ascii_case("other") && !custom.is_empty() {
-                    picks.push(format!("自定义: {custom}"));
+                    picks.push(crate::i18n::fmt(
+                        &el.custom_answer_fmt,
+                        &[("custom", custom)],
+                    ));
                 } else {
                     picks.push(opt.label.clone());
                 }
             }
             if field.other_key.is_some() && !custom.is_empty() {
-                let custom_tag = format!("自定义: {custom}");
+                let custom_tag = crate::i18n::fmt(&el.custom_answer_fmt, &[("custom", custom)]);
                 if !picks.iter().any(|p| p == &custom_tag) {
                     picks.push(custom_tag);
                 }
@@ -325,14 +348,14 @@ fn resolve_field_answer(
                 .filter(|&(_, &on)| on)
                 .map(|(opt, _)| {
                     if opt.value.eq_ignore_ascii_case("other") && !custom.is_empty() {
-                        format!("自定义: {custom}")
+                        crate::i18n::fmt(&el.custom_answer_fmt, &[("custom", custom)])
                     } else {
                         opt.label.clone()
                     }
                 })
                 .collect();
             if field.other_key.is_some() && !custom.is_empty() {
-                let custom_tag = format!("自定义: {custom}");
+                let custom_tag = crate::i18n::fmt(&el.custom_answer_fmt, &[("custom", custom)]);
                 if !picks.iter().any(|p| p == &custom_tag) {
                     picks.push(custom_tag);
                 }
@@ -379,7 +402,7 @@ impl App {
                 KeyCode::Char('o') | KeyCode::Char('O') => {
                     if let Some(url) = &state.req.url {
                         clipboard::open_target(url);
-                        self.toast("已在浏览器打开确认链接", false);
+                        self.toast(crate::i18n::m().elicitation.opened_link.as_str(), false);
                     }
                 }
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {

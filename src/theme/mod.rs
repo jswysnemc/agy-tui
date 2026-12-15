@@ -207,7 +207,8 @@ pub fn toggle_bg() -> bool {
 /// 返回:
 /// - 成功返回写入路径并自动重载自定义主题列表，失败返回错误信息
 pub fn export_current_theme(raw_name: &str) -> Result<PathBuf, String> {
-    let dir = crate::paths::themes_dir().ok_or_else(|| "无法解析用户配置目录".to_string())?;
+    let dir = crate::paths::themes_dir()
+        .ok_or_else(|| crate::i18n::m().theme.config_dir_err.clone())?;
     let (base_id, base_palette, transparent) = with_theme_read(|state| match &state.source {
         ActiveSource::Builtin(p) => (
             p.id().to_string(),
@@ -246,11 +247,12 @@ pub fn list_themes() -> Vec<ThemeDescriptor> {
                 detail: format!("{} · {}", preset.category_tag(), preset.id()),
             });
         }
+        let th = &crate::i18n::m().theme;
         for custom in &state.custom_themes {
             let mode_tag = if custom.transparent {
-                "自定义·透明"
+                th.custom_transparent.as_str()
             } else {
-                "自定义"
+                th.custom_tag.as_str()
             };
             list.push(ThemeDescriptor {
                 id: custom.id.clone(),

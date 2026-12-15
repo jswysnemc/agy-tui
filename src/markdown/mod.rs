@@ -289,7 +289,7 @@ impl Renderer {
                 self.styles.push(theme::md_image());
                 self.link_starts
                     .push((dest_url.to_string(), self.pieces.len()));
-                self.push("[图片: ", Style::new());
+                self.push(crate::i18n::m().ui_misc.md_image_prefix.as_str(), Style::new());
             }
             Tag::Table(aligns) => {
                 self.flush();

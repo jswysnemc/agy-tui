@@ -271,7 +271,7 @@ fn draw_header(frame: &mut Frame, area: Rect, view: &ViewState<'_>) {
         if right_room >= 8 {
             let anim_frame = activity::frame_at(view.started_at.elapsed());
             let status_line = activity::render_status_line_clipped(
-                "正在连接 ACP 服务…",
+                &crate::i18n::m().home.connecting,
                 "",
                 anim_frame,
                 Some(right_room as u16),
@@ -298,10 +298,11 @@ fn draw_header(frame: &mut Frame, area: Rect, view: &ViewState<'_>) {
             .map(String::from)
             .unwrap_or_else(|| {
                 let preset = theme::current_theme_id();
+                let h = &crate::i18n::m().home;
                 if theme::paint_bg() {
-                    format!("主题 {preset}")
+                    crate::i18n::fmt(&h.theme_prefix, &[("preset", &preset)])
                 } else {
-                    format!("透明 · {preset}")
+                    crate::i18n::fmt(&h.transparent_prefix, &[("preset", &preset)])
                 }
             });
         let right_w = right_meta.width();
@@ -326,7 +327,7 @@ fn draw_header(frame: &mut Frame, area: Rect, view: &ViewState<'_>) {
         let collapsed = crate::paths::collapse_home_dir(view.cwd);
         let short_cwd = shorten_path_left(&collapsed, path_room.max(6) as u16);
         let mut left_spans = vec![
-            Span::styled("目录 ", theme::faint()),
+            Span::styled(crate::i18n::m().home.dir_prefix.as_str(), theme::faint()),
             Span::styled(short_cwd, theme::md_url()),
         ];
         if show_branch
@@ -389,10 +390,11 @@ fn draw_meta_row(frame: &mut Frame, area: Rect, view: &ViewState<'_>, hits: &mut
 
     let left_used = usize::from(cursor_x.saturating_sub(area.x));
     let avail = usize::from(area.width).saturating_sub(left_used + 2);
-    let right_hint = if avail >= "Enter 发送 · Shift+Enter 换行".width() {
-        Some("Enter 发送 · Shift+Enter 换行")
-    } else if avail >= "Enter 发送".width() {
-        Some("Enter 发送")
+    let h = &crate::i18n::m().home;
+    let right_hint = if avail >= h.hint_send_newline.width() {
+        Some(h.hint_send_newline.as_str())
+    } else if avail >= h.hint_send.width() {
+        Some(h.hint_send.as_str())
     } else {
         None
     };
@@ -419,30 +421,31 @@ impl ShortcutChip {
 }
 
 fn build_shortcut_chips() -> [ShortcutChip; 5] {
+    let h = &crate::i18n::m().home;
     [
         ShortcutChip {
             key: "/resume",
-            label: "恢复会话",
+            label: h.chip_resume.as_str(),
             action: HomeAction::Resume,
         },
         ShortcutChip {
             key: "/theme",
-            label: "主题",
+            label: h.chip_theme.as_str(),
             action: HomeAction::Theme,
         },
         ShortcutChip {
             key: "/todos",
-            label: "待办",
+            label: h.chip_todos.as_str(),
             action: HomeAction::Todos,
         },
         ShortcutChip {
             key: "/thought",
-            label: "思考",
+            label: h.chip_thought.as_str(),
             action: HomeAction::Thought,
         },
         ShortcutChip {
             key: "/help",
-            label: "帮助",
+            label: h.chip_help.as_str(),
             action: HomeAction::Help,
         },
     ]
@@ -534,11 +537,12 @@ fn select_home_sessions<'a>(
         .iter()
         .filter(|s| same_directory(&s.cwd, cwd))
         .collect();
+    let h = &crate::i18n::m().home;
     if !same_dir_all.is_empty() {
         let count = same_dir_all.len();
-        return ("最近会话 · 当前目录", same_dir_all.into_iter().take(3).collect(), count);
+        return (h.recent_current_dir.as_str(), same_dir_all.into_iter().take(3).collect(), count);
     }
-    ("最近会话", sessions.iter().take(3).collect(), sessions.len())
+    (h.recent_all.as_str(), sessions.iter().take(3).collect(), sessions.len())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -556,10 +560,16 @@ fn draw_recent_sessions(
         return;
     }
     let header_area = Rect::new(area.x, area.y, area.width, 1);
+    let h = &crate::i18n::m().home;
+    let scoped_s = scoped_total.to_string();
+    let all_s = all_total.to_string();
     let right_meta = if scoped_total < all_total {
-        format!("当前 {scoped_total} / 共 {all_total} 条 · 点击恢复")
+        crate::i18n::fmt(
+            &h.recent_meta_scoped,
+            &[("scoped", &scoped_s), ("all", &all_s)],
+        )
     } else {
-        format!("共 {all_total} 条 · 点击恢复")
+        crate::i18n::fmt(&h.recent_meta_all, &[("all", &all_s)])
     };
     frame.render_widget(
         Paragraph::new(Line::styled(heading.to_string(), theme::side_title())),
@@ -591,7 +601,10 @@ fn draw_recent_sessions(
             Span::styled("› ", theme::faint().patch(row_bg))
         };
         let label = if sess.title.trim().is_empty() {
-            format!("未命名会话 #{}", short_id(&sess.session_id))
+            crate::i18n::fmt(
+                &crate::i18n::m().picker.untitled_session_numbered,
+                &[("id", &short_id(&sess.session_id))],
+            )
         } else {
             sess.title.clone()
         };

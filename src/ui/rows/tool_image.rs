@@ -442,7 +442,10 @@ pub(super) fn push_tool_image_rows(
         } else {
             out.push(RenderRow {
                 entry_id,
-                spans: vec![Span::styled("  (图片预览不可用)", theme::faint())],
+                spans: vec![Span::styled(
+                    crate::i18n::m().ui_misc.tool_img_unavailable.as_str(),
+                    theme::faint(),
+                )],
                 links: Vec::new(),
                 buttons: Vec::new(),
                 action: RowAction::Toggle,

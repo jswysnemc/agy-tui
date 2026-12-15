@@ -127,12 +127,20 @@ pub fn format_compact_reply(full_reply: &str, artifact_path: Option<&Path>) -> S
         return trimmed.to_string();
     }
     let preview: String = trimmed.chars().take(SUMMARY_PREVIEW_CHARS).collect();
+    let w = &crate::i18n::m().worker;
+    let tot_s = total_chars.to_string();
     match artifact_path {
-        Some(path) => format!(
-            "{preview}\n...\n[正文共 {total_chars} 字，已折叠以保护主会话上下文；完整产物: {}]",
-            path.display()
+        Some(path) => {
+            let path_s = path.display().to_string();
+            crate::i18n::fmt(
+                &w.artifacts_compacted_path,
+                &[("preview", &preview), ("total", &tot_s), ("path", &path_s)],
+            )
+        }
+        None => crate::i18n::fmt(
+            &w.artifacts_compacted_no_path,
+            &[("preview", &preview), ("total", &tot_s)],
         ),
-        None => format!("{preview}\n...\n[正文共 {total_chars} 字，已截断]"),
     }
 }
 

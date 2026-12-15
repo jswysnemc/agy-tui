@@ -57,6 +57,7 @@ pub fn inspect_capabilities(
         "claude-code-acp"
     };
 
+    let w = &crate::i18n::m().worker;
     let mut backends = vec![
         BackendCapability {
             alias: "agy".into(),
@@ -64,7 +65,7 @@ pub fn inspect_capabilities(
             available: agy_ok,
             is_host_default: default_prog.eq_ignore_ascii_case("agy")
                 || default_prog.eq_ignore_ascii_case("agy.exe"),
-            note: "Antigravity 原生 ACP v1 后端".into(),
+            note: w.backend_agy.clone(),
         },
         BackendCapability {
             alias: "codex".into(),
@@ -72,10 +73,9 @@ pub fn inspect_capabilities(
             available: codex_ok,
             is_host_default: default_prog.to_ascii_lowercase().contains("codex"),
             note: if codex_ok {
-                "本地 codex-acp 可直接调用".into()
+                w.backend_codex_ok.clone()
             } else {
-                "未在 PATH 找到 codex-acp，可用 --acp \"npx -y @agentclientprotocol/codex-acp\""
-                    .into()
+                w.backend_codex_missing.clone()
             },
         },
         BackendCapability {
@@ -84,9 +84,9 @@ pub fn inspect_capabilities(
             available: claude_agent_ok || claude_code_ok,
             is_host_default: default_prog.to_ascii_lowercase().contains("claude"),
             note: if claude_agent_ok || claude_code_ok {
-                format!("本地 {claude_cmd} 可直接调用")
+                crate::i18n::fmt(&w.backend_claude_ok, &[("cmd", claude_cmd)])
             } else {
-                "未在 PATH 找到 claude-agent-acp，可用 --acp \"npx -y @agentclientprotocol/claude-agent-acp\"".into()
+                w.backend_claude_missing.clone()
             },
         },
     ];
@@ -100,7 +100,7 @@ pub fn inspect_capabilities(
             command: default_trimmed.to_string(),
             available: host_ok,
             is_host_default: true,
-            note: "当前宿主启动时指定的默认 ACP 后端".into(),
+            note: w.backend_host_default.clone(),
         });
     }
 

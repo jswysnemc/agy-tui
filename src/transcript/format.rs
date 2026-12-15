@@ -82,11 +82,15 @@ pub(super) fn format_token_speed(tps: f64) -> String {
     }
 }
 
-/// 从用户消息正文中提取全部 `[图片...]` 芯片标记（保持出现顺序）。
+/// 从用户消息正文中提取全部 `[图片...]` / `[Image...]` 芯片标记（保持出现顺序）。
 pub(super) fn extract_image_chip_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = text;
-    while let Some(start) = rest.find("[图片") {
+    while let Some(start) = ["[图片", "[Image"]
+        .into_iter()
+        .filter_map(|pat| rest.find(pat))
+        .min()
+    {
         let tail = &rest[start..];
         let Some(close) = tail.find(']') else {
             break;
@@ -117,10 +121,10 @@ pub(super) fn merge_user_chunk_images(
             continue;
         }
         let next_idx = images.len();
-        let label = tokens
-            .get(next_idx)
-            .cloned()
-            .unwrap_or_else(|| format!("[图片 {}]", next_idx + 1));
+        let label = tokens.get(next_idx).cloned().unwrap_or_else(|| {
+            let seq_s = (next_idx + 1).to_string();
+            crate::i18n::fmt(&crate::i18n::m().input.image_chip_fmt, &[("seq", &seq_s)])
+        });
         images.push(crate::transcript::ImageChip {
             label,
             path: img.path,

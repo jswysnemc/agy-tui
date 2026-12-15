@@ -7,8 +7,9 @@ use super::App;
 impl App {
     /// 载入离线 `--demo` 预览模式的示例会话内容与最近会话列表。
     pub fn load_demo_content(&mut self) {
+        let d = &crate::i18n::m().demo;
         self.transcript.session_id = Some("demo-8a9f2c11".into());
-        self.transcript.title = Some("无限工作台重启锁屏无锁图标分析".into());
+        self.transcript.title = Some(d.title.clone());
         self.transcript.context_used = 18_400;
         self.transcript.context_window = 1_048_576;
         self.transcript.total_input = 16_000;
@@ -21,51 +22,43 @@ impl App {
             SessionSummary {
                 session_id: "demo-8a9f2c11".into(),
                 cwd: self.cwd.clone(),
-                title: "无限工作台重启锁屏无锁图标分析".into(),
+                title: d.title.clone(),
                 updated_at: (now - chrono::Duration::minutes(3)).to_rfc3339(),
             },
             SessionSummary {
                 session_id: "demo-3c71b402".into(),
                 cwd: self.cwd.clone(),
-                title: "优化 Windows 多行粘贴与原子芯片删除".into(),
+                title: d.recent_2_title.clone(),
                 updated_at: (now - chrono::Duration::hours(2)).to_rfc3339(),
             },
             SessionSummary {
                 session_id: "demo-9f02a718".into(),
                 cwd: r"D:\Code\Systemui-dev".into(),
-                title: "Android SystemUI 锁屏过渡动画排查".into(),
+                title: d.recent_3_title.clone(),
                 updated_at: (now - chrono::Duration::days(1)).to_rfc3339(),
             },
         ];
 
-        self.transcript.push_user(
-            "请给出无限工作台重启锁屏无锁图标的根因修复方案汇总。".into(),
-            Vec::new(),
-        );
+        self.transcript.push_user(d.user_prompt.clone(), Vec::new());
         self.transcript.update_plan(vec![
             crate::acp::PlanItem {
-                content: "定位锁屏过渡动画冷订阅状态流".into(),
+                content: d.plan_1.clone(),
                 status: "completed".into(),
             },
             crate::acp::PlanItem {
-                content: "补齐 OFF -> LOCKSCREEN 终态输出".into(),
+                content: d.plan_2.clone(),
                 status: "completed".into(),
             },
             crate::acp::PlanItem {
-                content: "补充 DeviceEntryIconViewModel 归并条件".into(),
+                content: d.plan_3.clone(),
                 status: "in_progress".into(),
             },
             crate::acp::PlanItem {
-                content: "汇总验证步骤与回归检查项".into(),
+                content: d.plan_4.clone(),
                 status: "pending".into(),
             },
         ]);
-        self.transcript.append_thought(
-            "检查 OffToLockscreenTransitionViewModel 与 DeviceEntryIconViewModel：\n\
-             1. OffToLockscreenTransitionViewModel 缺少 onFinish = { 1f }，导致冷订阅晚于 FINISHED 时停留在 0f。\n\
-             2. DeviceEntryIconViewModel.transitionAlpha 未订阅 isFinishedIn(LOCKSCREEN)。\n\
-             汇总成清晰方案并给出验证方式。",
-        );
+        self.transcript.append_thought(&d.thought);
         self.transcript.finish_open_thoughts();
         self.transcript.upsert_tool(
             "call_demo_read".into(),
@@ -123,27 +116,7 @@ impl App {
                 base64_data: Some(crate::term_image::generate_demo_png_base64()),
             }],
         );
-        self.transcript.append_assistant(
-            "## 修复方案输出\n\n\
-             | 字段 | 内容 |\n\
-             | --- | --- |\n\
-             | **方案属性** | 切中根因方案（Root-Cause Fix）— 从源头补齐 `OFF -> LOCKSCREEN` 终态输出并消除 `DeviceEntryIconViewModel.transitionAlpha` 懒加载冷订阅与 `finishedKeyguardState` 的异步竞态窗口。 |\n\
-             | **关键调用链** | `KeyguardViewMediator.handleBootInteractor()` → `KeyguardTransitionBootInteractor.start()` → `OffToLockscreenTransitionViewModel.deviceEntryParentViewAlpha` → `DeviceEntryIconViewBinder.bind()` |\n\
-             | **同语义对齐** | 已对齐：[KeyguardRootViewModel.kt:186-219](file:///D:/Code/Systemui-dev/KeyguardRootViewModel.kt)、[KeyguardQuickAffordancesCombinedViewModel.kt:89-111](file:///D:/Code/Systemui-dev/KeyguardQuickAffordancesCombinedViewModel.kt) |\n\
-             | **改动点** | 1. [OffToLockscreenTransitionViewModel.kt:45-51](file:///D:/Code/Systemui-dev/OffToLockscreenTransitionViewModel.kt) 补充 `onFinish = { 1f }`；2. [DeviceEntryIconViewModel.kt:95-100](file:///D:/Code/Systemui-dev/DeviceEntryIconViewModel.kt) 在 `merge` 中合入 `isFinishedIn(KeyguardState.LOCKSCREEN)` |\n\
-             | **归属与门控** | **LSSI 共性**，所有 LSSI/Malibu 机型通用；共性问题，**不加门控**。 |\n\n\
-             ### 关键改动预览\n\n\
-             ```kotlin\n\
-             // OffToLockscreenTransitionViewModel.kt\n\
-             val lockscreenAlpha: Flow<Float> =\n\
-             \x20   transitionAnimation.sharedFlow(\n\
-             \x20       duration = 250.milliseconds,\n\
-             \x20       onStep = { it },\n\
-             \x20       onFinish = { 1f }, // 补齐终态，避免冷订阅漏收\n\
-             \x20   )\n\
-             ```\n\n\
-             > 注：点击上方 `◇ 思考` 或 `✓ 读取` 可原地展开细节；输入 `/theme` 可实时切换 6 套配色主题。",
-        );
+        self.transcript.append_assistant(&d.assistant_md);
         self.transcript
             .finish_turn("Gemini 4 Neon · High", "end_turn", None);
     }

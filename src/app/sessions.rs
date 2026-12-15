@@ -178,8 +178,19 @@ impl App {
         self.permission = slot.permission;
         self.elicitation = slot.elicitation;
         self.reset_transient_view_state();
-        let kind_label = if is_worker { "Worker" } else { "会话" };
-        self.toast(format!("已切换至{kind_label}：{title}"), false);
+        let um = &crate::i18n::m().ui_misc;
+        let kind_label = if is_worker {
+            "Worker"
+        } else {
+            um.session_kind_label.as_str()
+        };
+        self.toast(
+            crate::i18n::fmt(
+                &um.switched_session,
+                &[("kind", kind_label), ("title", &title)],
+            ),
+            false,
+        );
     }
 
     /// 重置前台视图临时交互状态（Markdown 缓存按 entry_id 索引，切换会话必须清空防冲突）。
@@ -308,7 +319,10 @@ impl App {
             slot.permission = Some((req, 0));
             slot.last_activity_at = Instant::now();
             self.toast(
-                format!("后台会话「{title}」等待权限确认（点击右侧切换）"),
+                crate::i18n::fmt(
+                    &crate::i18n::m().ui_misc.bg_perm_wait,
+                    &[("title", &title)],
+                ),
                 false,
             );
             return None;
@@ -334,7 +348,10 @@ impl App {
             slot.elicitation = Some(ElicitationState::new(req));
             slot.last_activity_at = Instant::now();
             self.toast(
-                format!("后台会话「{title}」等待提问回复（点击右侧切换）"),
+                crate::i18n::fmt(
+                    &crate::i18n::m().ui_misc.bg_elicit_wait,
+                    &[("title", &title)],
+                ),
                 false,
             );
             return None;
@@ -367,7 +384,10 @@ impl App {
         if let Some(msg) = next_msg {
             self.dispatch_background_prompt(&sid, msg);
         } else if stop_reason != "cancelled" {
-            self.toast(format!("后台会话「{title}」已完成回复"), false);
+            self.toast(
+                crate::i18n::fmt(&crate::i18n::m().ui_misc.bg_done, &[("title", &title)]),
+                false,
+            );
         }
         true
     }

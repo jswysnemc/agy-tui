@@ -32,12 +32,13 @@ impl WorkerControlServer {
     /// 返回:
     /// - 成功时返回包含监听地址与随机鉴权令牌的 `WorkerControlServer`
     pub async fn start(call_tx: mpsc::UnboundedSender<WorkerControlCall>) -> Result<Self> {
+        let w = &crate::i18n::m().worker;
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
-            .context("无法绑定本地 Worker 控制端口")?;
+            .context(w.server_bind_err.clone())?;
         let addr = listener
             .local_addr()
-            .context("无法读取本地 Worker 控制端口地址")?
+            .context(w.server_addr_err.clone())?
             .to_string();
         let mut bytes = [0u8; 16];
         rand::thread_rng().fill(&mut bytes);
@@ -126,23 +127,26 @@ async fn handle_connection(
                     .is_err()
                 {
                     WorkerRpcResponse::Err {
-                        message: "agy-tui 主进程已关闭".into(),
+                        message: crate::i18n::m().worker.server_host_closed.clone(),
                     }
                 } else {
                     reply_rx.await.unwrap_or_else(|_| WorkerRpcResponse::Err {
-                        message: "agy-tui 主进程未返回响应（可能已退出）".into(),
+                        message: crate::i18n::m().worker.server_host_no_reply.clone(),
                     })
                 }
             }
             Ok(_) => WorkerRpcResponse::Err {
-                message: "Worker 控制令牌校验失败".into(),
+                message: crate::i18n::m().worker.server_bad_token.clone(),
             },
             Err(err) => WorkerRpcResponse::Err {
-                message: format!("控制请求 JSON 解析失败: {err}"),
+                message: crate::i18n::fmt(
+                    &crate::i18n::m().worker.server_bad_json,
+                    &[("err", &err.to_string())],
+                ),
             },
         },
         _ => WorkerRpcResponse::Err {
-            message: "读取控制请求超时或连接已关闭".into(),
+            message: crate::i18n::m().worker.server_read_timeout.clone(),
         },
     };
 

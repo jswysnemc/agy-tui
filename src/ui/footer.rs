@@ -210,7 +210,8 @@ fn build_left_spans(
         );
     }
     if view.queued_count > 0 {
-        let q_label = format!("队列 {}", view.queued_count);
+        let count_s = view.queued_count.to_string();
+        let q_label = crate::i18n::fmt(&crate::i18n::m().ui_misc.footer_queue, &[("count", &count_s)]);
         push_item(&q_label, theme::accent(), Some(FooterChip::Queue));
     }
     if !view.background_tasks.is_empty() {

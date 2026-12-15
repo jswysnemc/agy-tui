@@ -5,6 +5,15 @@ use crate::transcript::FoldSection;
 use super::tool_labels::ToolLabelStyle;
 
 impl ToolLabelStyle {
+    /// 返回当前工具描述风格对应的集中式 UI 文案目录。
+    pub fn ui_messages(self) -> &'static crate::i18n::ToolLabelsUiMessages {
+        let loc = match self {
+            Self::Zh => crate::i18n::Locale::Zh,
+            Self::Semantic => crate::i18n::Locale::En,
+        };
+        &crate::i18n::catalog(loc).tool_labels_ui
+    }
+
     /// 返回正文折叠条的剩余行数前缀提示（如 `⋮ 剩余 24 行` / `⋮ 24 more lines`）。
     ///
     /// 参数:
@@ -15,16 +24,15 @@ impl ToolLabelStyle {
     /// 返回:
     /// - 格式化后的前缀字符串
     pub fn fold_omitted_prefix(self, section: FoldSection, omitted: usize, compact: bool) -> String {
-        match (self, section == FoldSection::Thought, compact) {
-            (Self::Zh, true, false) => format!("⋮ 前面还有 {omitted} 行"),
-            (Self::Zh, true, true) => format!("⋮ 前 {omitted} 行"),
-            (Self::Zh, false, false) => format!("⋮ 剩余 {omitted} 行"),
-            (Self::Zh, false, true) => format!("⋮ 剩 {omitted} 行"),
-            (Self::Semantic, true, false) => format!("⋮ {omitted} lines above"),
-            (Self::Semantic, true, true) => format!("⋮ +{omitted} above"),
-            (Self::Semantic, false, false) => format!("⋮ {omitted} more lines"),
-            (Self::Semantic, false, true) => format!("⋮ +{omitted} more"),
-        }
+        let ui = self.ui_messages();
+        let om_s = omitted.to_string();
+        let tmpl = match (section == FoldSection::Thought, compact) {
+            (true, false) => &ui.fold_above_full,
+            (true, true) => &ui.fold_above_compact,
+            (false, false) => &ui.fold_more_full,
+            (false, true) => &ui.fold_more_compact,
+        };
+        crate::i18n::fmt(tmpl, &[("omitted", &om_s)])
     }
 
     /// 返回折叠条的步进展开按钮文案（如 `+40 行` / `+40`）。
@@ -36,21 +44,23 @@ impl ToolLabelStyle {
     /// 返回:
     /// - 格式化后的步进按钮标签
     pub fn fold_reveal_step_label(self, step: usize, compact: bool) -> String {
-        match (self, compact) {
-            (Self::Zh, false) => format!("+{step} 行"),
-            (Self::Zh, true) => format!("+{step}"),
-            (Self::Semantic, false) => format!("+{step} lines"),
-            (Self::Semantic, true) => format!("+{step}"),
-        }
+        let ui = self.ui_messages();
+        let step_s = step.to_string();
+        let tmpl = if compact {
+            &ui.fold_step_compact
+        } else {
+            &ui.fold_step_full
+        };
+        crate::i18n::fmt(tmpl, &[("step", &step_s)])
     }
 
     /// 返回折叠条「展开全部」按钮文案。
-    pub const fn fold_reveal_all_label(self, compact: bool) -> &'static str {
-        match (self, compact) {
-            (Self::Zh, false) => "展开全部",
-            (Self::Zh, true) => "全部",
-            (Self::Semantic, false) => "Show all",
-            (Self::Semantic, true) => "All",
+    pub fn fold_reveal_all_label(self, compact: bool) -> &'static str {
+        let ui = self.ui_messages();
+        if compact {
+            ui.fold_all_compact.as_str()
+        } else {
+            ui.fold_all_full.as_str()
         }
     }
 
@@ -64,35 +74,34 @@ impl ToolLabelStyle {
     /// 返回:
     /// - 精确展开按钮标签
     pub fn fold_reveal_exact_label(self, section: FoldSection, omitted: usize, compact: bool) -> String {
-        match (self, section == FoldSection::Thought, compact) {
-            (Self::Zh, true, false) => format!("展开前 {omitted} 行"),
-            (Self::Zh, true, true) => format!("+{omitted} 行"),
-            (Self::Zh, false, false) => format!("展开剩余 {omitted} 行"),
-            (Self::Zh, false, true) => format!("+{omitted} 行"),
-            (Self::Semantic, true, false) => format!("Show {omitted} above"),
-            (Self::Semantic, true, true) => format!("+{omitted}"),
-            (Self::Semantic, false, false) => format!("Show {omitted} more"),
-            (Self::Semantic, false, true) => format!("+{omitted}"),
-        }
+        let ui = self.ui_messages();
+        let om_s = omitted.to_string();
+        let tmpl = match (section == FoldSection::Thought, compact) {
+            (true, false) => &ui.fold_exact_above_full,
+            (true, true) => &ui.fold_exact_above_compact,
+            (false, false) => &ui.fold_exact_more_full,
+            (false, true) => &ui.fold_exact_more_compact,
+        };
+        crate::i18n::fmt(tmpl, &[("omitted", &om_s)])
     }
 
     /// 返回「查看完整文件」按钮文案。
-    pub const fn fold_full_file_label(self, compact: bool) -> &'static str {
-        match (self, compact) {
-            (Self::Zh, false) => "查看完整文件",
-            (Self::Zh, true) => "全文",
-            (Self::Semantic, false) => "Full file",
-            (Self::Semantic, true) => "Full",
+    pub fn fold_full_file_label(self, compact: bool) -> &'static str {
+        let ui = self.ui_messages();
+        if compact {
+            ui.fold_full_file_compact.as_str()
+        } else {
+            ui.fold_full_file.as_str()
         }
     }
 
     /// 返回底部统一收起按钮文案。
-    pub const fn fold_collapse_label(self, compact: bool) -> &'static str {
-        match (self, compact) {
-            (Self::Zh, false) => "▴ 收起",
-            (Self::Zh, true) => "▴",
-            (Self::Semantic, false) => "▴ Collapse",
-            (Self::Semantic, true) => "▴",
+    pub fn fold_collapse_label(self, compact: bool) -> &'static str {
+        let ui = self.ui_messages();
+        if compact {
+            ui.fold_collapse_compact.as_str()
+        } else {
+            ui.fold_collapse.as_str()
         }
     }
 
@@ -104,38 +113,29 @@ impl ToolLabelStyle {
     ///
     /// 返回:
     /// - 对应语言的控制标签
-    pub const fn image_toggle_label(self, expanded: bool, with_arrow: bool) -> &'static str {
-        match (self, expanded, with_arrow) {
-            (Self::Zh, true, true) => "▴ 收起小图",
-            (Self::Zh, true, false) => "收起小图",
-            (Self::Zh, false, true) => "▸ 展开小图",
-            (Self::Zh, false, false) => "展开小图",
-            (Self::Semantic, true, true) => "▴ Hide preview",
-            (Self::Semantic, true, false) => "Hide preview",
-            (Self::Semantic, false, true) => "▸ Show preview",
-            (Self::Semantic, false, false) => "Show preview",
+    pub fn image_toggle_label(self, expanded: bool, with_arrow: bool) -> &'static str {
+        let ui = self.ui_messages();
+        match (expanded, with_arrow) {
+            (true, true) => ui.img_hide_arrow.as_str(),
+            (true, false) => ui.img_hide.as_str(),
+            (false, true) => ui.img_show_arrow.as_str(),
+            (false, false) => ui.img_show.as_str(),
         }
     }
 
     /// 返回「打开原图」行内按钮文案。
-    pub const fn open_image_label(self) -> &'static str {
-        match self {
-            Self::Zh => "打开原图",
-            Self::Semantic => "Open image",
-        }
+    pub fn open_image_label(self) -> &'static str {
+        self.ui_messages().open_image.as_str()
     }
 
     /// 返回多图数量徽标文案（如 `2 张图片` / `2 images`）。
     pub fn image_count_label(self, count: usize) -> String {
-        match self {
-            Self::Zh => format!("{count} 张图片"),
-            Self::Semantic => {
-                if count == 1 {
-                    "1 image".to_string()
-                } else {
-                    format!("{count} images")
-                }
-            }
+        let ui = self.ui_messages();
+        if count == 1 {
+            ui.img_count_one.clone()
+        } else {
+            let count_s = count.to_string();
+            crate::i18n::fmt(&ui.img_count_many, &[("count", &count_s)])
         }
     }
 
@@ -148,12 +148,14 @@ impl ToolLabelStyle {
     /// 返回:
     /// - 如 `缓存 93%` / `Cache 93%` 或紧凑 `缓93%` / `C93%`
     pub fn cache_hit_label(self, pct: u64, compact: bool) -> String {
-        match (self, compact) {
-            (Self::Zh, false) => format!("缓存 {pct}%"),
-            (Self::Zh, true) => format!("缓{pct}%"),
-            (Self::Semantic, false) => format!("Cache {pct}%"),
-            (Self::Semantic, true) => format!("C{pct}%"),
-        }
+        let ui = self.ui_messages();
+        let pct_s = pct.to_string();
+        let tmpl = if compact {
+            &ui.cache_hit_compact
+        } else {
+            &ui.cache_hit_full
+        };
+        crate::i18n::fmt(tmpl, &[("pct", &pct_s)])
     }
 
     /// 返回连续读取组存在失败条目时的精简后缀（如 ` · 1 失败` / ` · 1 failed`）。
@@ -164,10 +166,8 @@ impl ToolLabelStyle {
     /// 返回:
     /// - 格式化后的失败计数后缀
     pub fn read_group_failed_suffix(self, failed_count: usize) -> String {
-        match self {
-            Self::Zh => format!(" · {failed_count} 失败"),
-            Self::Semantic => format!(" · {failed_count} failed"),
-        }
+        let count_s = failed_count.to_string();
+        crate::i18n::fmt(&self.ui_messages().read_group_failed, &[("count", &count_s)])
     }
 
     /// 返回主对话顶部右侧「更多消息跳转」按钮文案（带用户消息条数或简洁触发标签）。
@@ -179,187 +179,150 @@ impl ToolLabelStyle {
     /// 返回:
     /// - 如 `更多 (4) ▾` / `more (4) ▾` 或紧凑 `更多 ▾` / `more ▾`
     pub fn top_more_label(self, count: usize, compact: bool) -> String {
-        match (self, compact || count <= 1) {
-            (Self::Zh, true) => "更多 ▾".to_string(),
-            (Self::Zh, false) => format!("更多 ({count}) ▾"),
-            (Self::Semantic, true) => "more ▾".to_string(),
-            (Self::Semantic, false) => format!("more ({count}) ▾"),
+        let ui = self.ui_messages();
+        if compact || count <= 1 {
+            ui.top_more_compact.clone()
+        } else {
+            let count_s = count.to_string();
+            crate::i18n::fmt(&ui.top_more_count, &[("count", &count_s)])
         }
     }
 
     /// 返回顶部黏性用户消息条右侧的跳转提示文案。
-    pub const fn sticky_jump_hint(self) -> &'static str {
-        match self {
-            Self::Zh => "↑ 跳转",
-            Self::Semantic => "↑ Jump",
-        }
+    pub fn sticky_jump_hint(self) -> &'static str {
+        self.ui_messages().sticky_jump.as_str()
     }
 
     /// 返回侧边栏默认未命名会话标题。
-    pub const fn sidebar_untitled_session(self) -> &'static str {
-        match self {
-            Self::Zh => "未命名会话",
-            Self::Semantic => "Untitled Session",
-        }
+    pub fn sidebar_untitled_session(self) -> &'static str {
+        self.ui_messages().sidebar_untitled.as_str()
     }
 
     /// 返回侧边栏 Worker 顶部协议与父会话元信息行。
     pub fn sidebar_worker_meta(self, acp: &str, parent_short: &str, closed: bool) -> String {
-        match self {
-            Self::Zh => {
-                let mut s = format!("  ACP {acp} · 父 {parent_short}");
-                if closed {
-                    s.push_str(" · 已关闭");
-                }
-                s
-            }
-            Self::Semantic => {
-                let mut s = format!("  ACP {acp} · Parent {parent_short}");
-                if closed {
-                    s.push_str(" · Closed");
-                }
-                s
-            }
+        let ui = self.ui_messages();
+        let mut s = crate::i18n::fmt(
+            &ui.sidebar_worker_meta,
+            &[("acp", acp), ("parent", parent_short)],
+        );
+        if closed {
+            s.push_str(&ui.sidebar_worker_closed);
         }
+        s
     }
 
     /// 返回侧边栏「上下文」区块标题。
-    pub const fn sidebar_context_title(self) -> &'static str {
-        match self {
-            Self::Zh => "上下文",
-            Self::Semantic => "Context",
-        }
+    pub fn sidebar_context_title(self) -> &'static str {
+        self.ui_messages().sidebar_context.as_str()
     }
 
     /// 返回侧边栏「用量」区块标题。
-    pub const fn sidebar_usage_title(self) -> &'static str {
-        match self {
-            Self::Zh => "用量",
-            Self::Semantic => "Usage",
-        }
+    pub fn sidebar_usage_title(self) -> &'static str {
+        self.ui_messages().sidebar_usage.as_str()
     }
 
     /// 返回侧边栏「子代理」区块标题（英文采用复数 `Subagents`）。
-    pub const fn sidebar_subagents_title(self) -> &'static str {
-        match self {
-            Self::Zh => "子代理",
-            Self::Semantic => "Subagents",
-        }
+    pub fn sidebar_subagents_title(self) -> &'static str {
+        self.ui_messages().sidebar_subagents.as_str()
     }
 
     /// 返回侧边栏可点击标题悬停时的轻量动作提示（透明模式下强化可交互感知）。
     pub fn sidebar_hover_action(self, kind: &str) -> &'static str {
-        match (self, kind) {
-            (Self::Zh, "status") => "详情 ▸",
-            (Self::Semantic, "status") => "Status ▸",
-            (Self::Zh, "jump") => "定位 ▸",
-            (Self::Semantic, "jump") => "Jump ▸",
+        let ui = self.ui_messages();
+        match kind {
+            "status" => ui.sidebar_hover_status.as_str(),
+            "jump" => ui.sidebar_hover_jump.as_str(),
             _ => "",
         }
     }
 
     /// 返回侧边栏用量输入/输出统计行（无前导缩进，适配统一 0 列对齐网格）。
     pub fn sidebar_usage_io(self, input: &str, output: &str) -> String {
-        match self {
-            Self::Zh => format!("输入 {input} · 输出 {output}"),
-            Self::Semantic => format!("In {input} · Out {output}"),
-        }
+        crate::i18n::fmt(
+            &self.ui_messages().sidebar_usage_io,
+            &[("input", input), ("output", output)],
+        )
     }
 
     /// 返回侧边栏「最近会话」区块标题。
-    pub const fn sidebar_sessions_title(self) -> &'static str {
-        match self {
-            Self::Zh => "最近会话",
-            Self::Semantic => "Sessions",
-        }
+    pub fn sidebar_sessions_title(self) -> &'static str {
+        self.ui_messages().sidebar_sessions.as_str()
     }
 
     /// 返回侧边栏通用 `+N 更多` 省略提示。
     pub fn sidebar_more_count(self, more: usize) -> String {
-        match self {
-            Self::Zh => format!("  +{more} 更多"),
-            Self::Semantic => format!("  +{more} more"),
-        }
+        let more_s = more.to_string();
+        crate::i18n::fmt(&self.ui_messages().sidebar_more_count, &[("more", &more_s)])
     }
 
     /// 返回侧边栏会话/Worker 状态微标（运行、待审、报错、完成、未激活、空闲、空）。
     pub fn sidebar_badge_running(self, count: usize) -> String {
-        match self {
-            Self::Zh => format!("{count}跑"),
-            Self::Semantic => format!("{count} run"),
-        }
+        let c = count.to_string();
+        crate::i18n::fmt(&self.ui_messages().sidebar_badge_run, &[("count", &c)])
     }
 
     /// 返回侧边栏待审计数徽标。
     pub fn sidebar_badge_waiting(self, count: usize) -> String {
-        match self {
-            Self::Zh => format!("{count}审"),
-            Self::Semantic => format!("{count} ask"),
-        }
+        let c = count.to_string();
+        crate::i18n::fmt(&self.ui_messages().sidebar_badge_ask, &[("count", &c)])
     }
 
     /// 返回侧边栏报错计数徽标。
     pub fn sidebar_badge_error(self, count: usize) -> String {
-        match self {
-            Self::Zh => format!("{count}错"),
-            Self::Semantic => format!("{count} err"),
-        }
+        let c = count.to_string();
+        crate::i18n::fmt(&self.ui_messages().sidebar_badge_err, &[("count", &c)])
     }
 
     /// 返回侧边栏完成计数徽标。
     pub fn sidebar_badge_done(self, count: usize) -> String {
-        match self {
-            Self::Zh => format!("{count}完"),
-            Self::Semantic => format!("{count} done"),
-        }
+        let c = count.to_string();
+        crate::i18n::fmt(&self.ui_messages().sidebar_badge_done, &[("count", &c)])
     }
 
     /// 返回侧边栏会话或 Worker 行尾状态标签。
     pub fn sidebar_status_tag(self, kind: &str, elapsed: Option<&str>) -> String {
-        match (self, kind) {
-            (Self::Zh, "waiting") => "待审".into(),
-            (Self::Semantic, "waiting") => "Ask".into(),
-            (Self::Zh, "running") => elapsed.unwrap_or("运行").into(),
-            (Self::Semantic, "running") => elapsed.unwrap_or("Run").into(),
-            (Self::Zh, "error_closed") => "异常".into(),
-            (Self::Semantic, "error_closed") => "Err".into(),
-            (Self::Zh, "error") => "报错".into(),
-            (Self::Semantic, "error") => "Fail".into(),
-            (Self::Zh, "closed") => elapsed.unwrap_or("已关").into(),
-            (Self::Semantic, "closed") => elapsed.unwrap_or("Closed").into(),
-            (Self::Zh, "done") => elapsed
-                .map(|t| format!("完 {t}"))
-                .unwrap_or_else(|| "已完成".into()),
-            (Self::Semantic, "done") => elapsed
-                .map(|t| format!("Done {t}"))
-                .unwrap_or_else(|| "Done".into()),
-            (Self::Zh, "idle") => elapsed.unwrap_or("空闲").into(),
-            (Self::Semantic, "idle") => elapsed.unwrap_or("Idle").into(),
-            (Self::Zh, "inactive") => "未激活".into(),
-            (Self::Semantic, "inactive") => "Off".into(),
-            (Self::Zh, "empty") => "空".into(),
-            (Self::Semantic, "empty") => "Empty".into(),
+        let ui = self.ui_messages();
+        match kind {
+            "waiting" => ui.sidebar_tag_waiting.clone(),
+            "running" => elapsed.unwrap_or(&ui.sidebar_tag_running).into(),
+            "error_closed" => ui.sidebar_tag_err_closed.clone(),
+            "error" => ui.sidebar_tag_err.clone(),
+            "closed" => elapsed.unwrap_or(&ui.sidebar_tag_closed).into(),
+            "done" => elapsed
+                .map(|t| crate::i18n::fmt(&ui.sidebar_tag_done_elapsed, &[("elapsed", t)]))
+                .unwrap_or_else(|| ui.sidebar_tag_done.clone()),
+            "idle" => elapsed.unwrap_or(&ui.sidebar_tag_idle).into(),
+            "inactive" => ui.sidebar_tag_inactive.clone(),
+            "empty" => ui.sidebar_tag_empty.clone(),
             _ => String::new(),
         }
     }
 
     /// 返回侧边栏 Workers 超限省略提示。
     pub fn sidebar_more_workers(self, more: usize) -> String {
-        match self {
-            Self::Zh => format!("  +{more} 更多 Worker"),
-            Self::Semantic => format!("  +{more} more workers"),
-        }
+        let more_s = more.to_string();
+        crate::i18n::fmt(
+            &self.ui_messages().sidebar_more_workers,
+            &[("more", &more_s)],
+        )
     }
 
     /// 返回侧边栏纵向溢出时的滚轮浏览提示。
     pub fn sidebar_scroll_hint(self, above: usize, below: usize) -> String {
-        match (self, above > 0, below > 0) {
-            (Self::Zh, true, true) => format!("  ↑{above} · ↓{below} 滚轮浏览"),
-            (Self::Zh, false, true) => format!("  ↓ 还有 {below} 行（滚轮浏览）"),
-            (Self::Zh, true, false) => format!("  ↑ 顶部还有 {above} 行"),
-            (Self::Semantic, true, true) => format!("  ↑{above} · ↓{below} scroll"),
-            (Self::Semantic, false, true) => format!("  ↓ {below} more (scroll)"),
-            (Self::Semantic, true, false) => format!("  ↑ {above} above"),
+        let ui = self.ui_messages();
+        let ab_s = above.to_string();
+        let bl_s = below.to_string();
+        match (above > 0, below > 0) {
+            (true, true) => crate::i18n::fmt(
+                &ui.sidebar_scroll_both,
+                &[("above", &ab_s), ("below", &bl_s)],
+            ),
+            (false, true) => {
+                crate::i18n::fmt(&ui.sidebar_scroll_below, &[("below", &bl_s)])
+            }
+            (true, false) => {
+                crate::i18n::fmt(&ui.sidebar_scroll_above, &[("above", &ab_s)])
+            }
             _ => String::new(),
         }
     }

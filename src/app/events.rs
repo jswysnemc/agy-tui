@@ -75,7 +75,13 @@ impl App {
                 }
                 if is_load {
                     self.subagents.on_session_loaded(Some(&session_id));
-                    self.toast(format!("已恢复会话 #{}", short_id(&session_id)), false);
+                    self.toast(
+                        crate::i18n::fmt(
+                            &crate::i18n::m().ui_misc.resumed_session,
+                            &[("id", &short_id(&session_id))],
+                        ),
+                        false,
+                    );
                     self.auto_follow = true;
                 }
                 if has_new_config {
@@ -285,10 +291,11 @@ impl App {
                     )
                     && !self.busy
                 {
+                    let p = &crate::i18n::m().pulse;
                     let msg = if done.failed {
-                        format!("后台任务失败：{}", done.label)
+                        crate::i18n::fmt(&p.bg_failed, &[("label", &done.label)])
                     } else {
-                        format!("后台任务已完成：{}", done.label)
+                        crate::i18n::fmt(&p.bg_completed, &[("label", &done.label)])
                     };
                     self.toast(msg, done.failed);
                 }
@@ -357,10 +364,11 @@ impl App {
                     )
                     && !self.busy
                 {
+                    let p = &crate::i18n::m().pulse;
                     let msg = if done.failed {
-                        format!("后台任务失败：{}", done.label)
+                        crate::i18n::fmt(&p.bg_failed, &[("label", &done.label)])
                     } else {
-                        format!("后台任务已完成：{}", done.label)
+                        crate::i18n::fmt(&p.bg_completed, &[("label", &done.label)])
                     };
                     self.toast(msg, done.failed);
                 }

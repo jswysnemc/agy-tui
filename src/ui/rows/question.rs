@@ -160,7 +160,13 @@ pub(super) fn build_question_tool(
 
     // 3. 逐题完整渲染问题、说明与用户回答（全量折行，永不截断）
     let multi = rec.items.len() > 1;
-    let is_en = matches!(tool_labels, ToolLabelStyle::Semantic);
+    let loc = match tool_labels {
+        ToolLabelStyle::Zh => crate::i18n::Locale::Zh,
+        ToolLabelStyle::Semantic => crate::i18n::Locale::En,
+    };
+    let cat = crate::i18n::catalog(loc);
+    let qc = &cat.question_card;
+    let el = &cat.elicitation;
     for (idx, item) in rec.items.iter().enumerate() {
         if idx > 0 {
             out.push(RenderRow {
@@ -176,14 +182,14 @@ pub(super) fn build_question_tool(
                 },
             });
         }
-        let q_prefix = match (multi, is_en) {
-            (true, true) => format!("Q{} ", idx + 1),
-            (true, false) => format!("问{} ", idx + 1),
-            (false, true) => "Q ".to_string(),
-            (false, false) => "问 ".to_string(),
+        let q_prefix = if multi {
+            let num_s = (idx + 1).to_string();
+            crate::i18n::fmt(&qc.q_multi, &[("num", &num_s)])
+        } else {
+            qc.q_single.clone()
         };
         let label_w = q_prefix.width();
-        let a_base = if is_en { "A" } else { "答" };
+        let a_base = qc.a_base.as_str();
         let a_prefix = format!("{a_base}{}", " ".repeat(label_w.saturating_sub(a_base.width()).max(1)));
         let sub_indent = " ".repeat(label_w);
 
@@ -231,7 +237,7 @@ pub(super) fn build_question_tool(
             &a_prefix,
             &sub_indent,
             rec.raw_output.is_some(),
-            is_en,
+            el,
             inner_w,
             out,
         );
@@ -239,16 +245,13 @@ pub(super) fn build_question_tool(
 
     // 4. 若无结构化题目但属于 URL/确认式提问，明确展示确认或取消结果
     if rec.items.is_empty() && rec.raw_output.is_none() {
-        let a_prefix = if is_en { "A " } else { "答 " };
+        let a_prefix = qc.a_prefix.as_str();
         let (label, st) = if effective_cancelled {
-            (if is_en { "Cancelled" } else { "已取消" }, theme::warn())
+            (el.cancelled.as_str(), theme::warn())
         } else if is_pending {
-            (
-                if is_en { "Waiting for confirmation…" } else { "等待确认…" },
-                theme::dim(),
-            )
+            (el.awaiting_confirm_dots.as_str(), theme::dim())
         } else {
-            (if is_en { "Confirmed" } else { "已确认" }, theme::good())
+            (el.confirmed.as_str(), theme::good())
         };
         push_rail_wrapped(entry_id, a_prefix, st, label, st, inner_w, out);
     }
@@ -269,7 +272,7 @@ pub(super) fn build_question_tool(
                 },
             });
         }
-        let a_prefix = if is_en { "A " } else { "答 " };
+        let a_prefix = qc.a_prefix.as_str();
         push_rail_wrapped(
             entry_id,
             a_prefix,
@@ -290,7 +293,7 @@ fn render_answer_rows(
     a_prefix: &str,
     sub_indent: &str,
     has_raw_fallback: bool,
-    is_en: bool,
+    el: &crate::i18n::ElicitationMessages,
     inner_w: usize,
     out: &mut Vec<RenderRow>,
 ) {
@@ -338,34 +341,42 @@ fn render_answer_rows(
             push_rail_wrapped(entry_id, a_prefix, good_bold, text, theme::text(), inner_w, out);
         }
         QuestionAnswer::Boolean(val) => {
-            let label = match (val, is_en) {
-                (true, true) => "Yes",
-                (false, true) => "No",
-                (true, false) => "是 (Yes)",
-                (false, false) => "否 (No)",
+            let label = if *val {
+                el.bool_yes.as_str()
+            } else {
+                el.bool_no.as_str()
             };
             push_rail_wrapped(entry_id, a_prefix, good_bold, label, theme::text(), inner_w, out);
         }
         QuestionAnswer::Cancelled => {
-            let label = if is_en { "Cancelled" } else { "已取消" };
-            push_rail_wrapped(entry_id, a_prefix, theme::warn(), label, theme::warn(), inner_w, out);
+            push_rail_wrapped(
+                entry_id,
+                a_prefix,
+                theme::warn(),
+                el.cancelled.as_str(),
+                theme::warn(),
+                inner_w,
+                out,
+            );
         }
         QuestionAnswer::Pending => {
-            let label = if is_en {
-                "Waiting for answer…"
-            } else {
-                "等待回答…"
-            };
-            push_rail_wrapped(entry_id, a_prefix, theme::dim(), label, theme::dim(), inner_w, out);
+            push_rail_wrapped(
+                entry_id,
+                a_prefix,
+                theme::dim(),
+                el.waiting_answer.as_str(),
+                theme::dim(),
+                inner_w,
+                out,
+            );
         }
         QuestionAnswer::Unanswered => {
             if !has_raw_fallback {
-                let label = if is_en { "Unanswered" } else { "未作答" };
                 push_rail_wrapped(
                     entry_id,
                     a_prefix,
                     theme::faint(),
-                    label,
+                    el.unanswered.as_str(),
                     theme::faint(),
                     inner_w,
                     out,
@@ -385,10 +396,15 @@ fn build_header_summary(
         let count = rec.items.len();
         if count > 1 {
             let first = sanitize::sanitize_inline(&rec.items[0].question);
-            return match tool_labels {
-                ToolLabelStyle::Zh => format!("{count} 个问题 · {first}"),
-                ToolLabelStyle::Semantic => format!("{count} questions · {first}"),
+            let loc = match tool_labels {
+                ToolLabelStyle::Zh => crate::i18n::Locale::Zh,
+                ToolLabelStyle::Semantic => crate::i18n::Locale::En,
             };
+            let count_s = count.to_string();
+            return crate::i18n::fmt(
+                &crate::i18n::catalog(loc).question_card.multi_summary,
+                &[("count", &count_s), ("first", &first)],
+            );
         }
         if count == 1 {
             return sanitize::sanitize_inline(&rec.items[0].question);

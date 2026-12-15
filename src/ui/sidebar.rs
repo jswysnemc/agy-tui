@@ -365,12 +365,11 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
             .filter(|s| s.status != SessionLiveStatus::Inactive)
             .count();
         let mut right_badges = Vec::new();
+        let ui = data.tool_labels.ui_messages();
         if waiting_cnt > 0 {
+            let count_s = waiting_cnt.to_string();
             right_badges.push(Span::styled(
-                match data.tool_labels {
-                    ToolLabelStyle::Zh => format!("{waiting_cnt}待输入"),
-                    ToolLabelStyle::Semantic => format!("{waiting_cnt} wait"),
-                },
+                crate::i18n::fmt(&ui.sidebar_wait_cnt, &[("count", &count_s)]),
                 theme::warn().add_modifier(Modifier::BOLD),
             ));
         }
@@ -378,19 +377,15 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
             if !right_badges.is_empty() {
                 right_badges.push(Span::styled(" · ", theme::faint()));
             }
+            let count_s = running_cnt.to_string();
             right_badges.push(Span::styled(
-                match data.tool_labels {
-                    ToolLabelStyle::Zh => format!("{running_cnt}运行"),
-                    ToolLabelStyle::Semantic => format!("{running_cnt} run"),
-                },
+                crate::i18n::fmt(&ui.sidebar_run_cnt, &[("count", &count_s)]),
                 theme::accent(),
             ));
         } else if waiting_cnt == 0 && active_cnt > 1 {
+            let count_s = active_cnt.to_string();
             right_badges.push(Span::styled(
-                match data.tool_labels {
-                    ToolLabelStyle::Zh => format!("{active_cnt}并行"),
-                    ToolLabelStyle::Semantic => format!("{active_cnt} live"),
-                },
+                crate::i18n::fmt(&ui.sidebar_live_cnt, &[("count", &count_s)]),
                 theme::dim(),
             ));
         }
@@ -421,10 +416,7 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
                 SessionLiveStatus::WaitingInput => (
                     "◈ ",
                     theme::warn().add_modifier(Modifier::BOLD).patch(row_bg),
-                    match data.tool_labels {
-                        ToolLabelStyle::Zh => "待输入".to_string(),
-                        ToolLabelStyle::Semantic => "Wait".to_string(),
-                    },
+                    ui.sidebar_wait_tag.clone(),
                     theme::warn().add_modifier(Modifier::BOLD).patch(row_bg),
                 ),
                 SessionLiveStatus::Running => (
@@ -439,10 +431,7 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
                     } else {
                         theme::accent().patch(row_bg)
                     },
-                    match data.tool_labels {
-                        ToolLabelStyle::Zh => "运行中".to_string(),
-                        ToolLabelStyle::Semantic => "Run".to_string(),
-                    },
+                    ui.sidebar_run_tag.clone(),
                     theme::accent().patch(row_bg),
                 ),
                 SessionLiveStatus::ActiveIdle { unread_done: true } => (
