@@ -57,6 +57,8 @@
 cargo install --path .
 ```
 
+> 本地编译提示：仓库内的 `.cargo/config.toml` 为 Windows GNU 目标（`x86_64-pc-windows-gnu`）启用了 Rust 自带的 `rust-lld` 链接器，无需依赖系统 MinGW 的 `libgcc`/`libgcc_eh` 即可直接编译；Linux、macOS 与 MSVC 工具链不受影响。
+
 ### 快速启动
 
 ```bash
@@ -77,6 +79,11 @@ agy-tui --lang en --wechat
 # 离线预览表格、代码块、Diff、思考折叠与富媒体排版
 agy-tui --demo
 ```
+
+### 中英文界面切换
+
+- 启动时：`agy-tui --lang en` 进入完整英文界面（`--lang zh` 为中文；兼容旧参数 `--tool-labels`）。
+- 会话中：输入 `/lang en` / `/lang zh` / `/lang toggle` 即时切换界面文案、工具标签、命令补全与帮助，并自动持久化偏好。
 
 ---
 
@@ -239,7 +246,7 @@ agy-tui wechat status
 - **多实例路由**：发送 `/ls` 查看全部在线实例，`/use <N>` 切换默认目标，或使用 `#N <内容>`、`@N <内容>`、`#项目名 <内容>` 单条定向发送。
 - **远程审批与表单**：收到权限确认卡时直接回复序号或 `y`/`n`/`允许`/`拒绝`；收到提问表单时支持单选、多选、文本补充与逐题作答。
 - **会话与配置指令**（支持中英文别名）：
-  - 查询类（卡片等待期间也可只读执行）：`/help`（`/帮助`）、`/status`（`/状态`）、`/todo`（`/任务`）、`/last [N]`（`/最近`）
+  - 查询类（卡片等待期间也可只读执行）：`/help`（`/帮助`）、`/now`、`/status`（`/状态`）、`/todo`（`/任务`）、`/tail [N]`、`/diff [路径]`、`/bg`、`/pending`、`/last [N]`（`/最近`）
   - 配置类（编号交互菜单）：`/model`（`/模型`）、`/effort`（`/思考`）、`/mode`（`/模式`）、`/queue`（`/队列`）
   - 会话与控制：`/new [目录]`（`/新会话`）、`/ws [目录]`（`/工作区`）、`/resume [关键词|all]`（`/会话`）、`/stop`（`/停止`）、`/cancel`（`/取消`）
 
