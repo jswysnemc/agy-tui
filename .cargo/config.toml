@@ -1,0 +1,5 @@
+# Windows GNU toolchain compatibility:
+# Use Rust's bundled rust-lld instead of a system mingw gcc/ld so local builds
+# do not depend on system libgcc / libgcc_eh being installed.
+[target.x86_64-pc-windows-gnu]
+linker = "rust-lld"
