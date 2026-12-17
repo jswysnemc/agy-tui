@@ -58,14 +58,7 @@ pub(super) fn extract_read_path(title: &str, raw_input: Option<&Value>) -> Optio
             "Uri",
         ] {
             if let Some(p) = inp[key].as_str() {
-                let raw = p.trim();
-                let decoded = if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("file://") {
-                    crate::paths::parse_file_uri(raw)
-                        .map(|pb| pb.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| crate::acp::decode_acp_cwd(raw))
-                } else {
-                    crate::acp::decode_acp_cwd(raw)
-                };
+                let decoded = crate::acp::tool_norm::decode_location_path(p);
                 if !decoded.is_empty() {
                     return Some(decoded);
                 }
@@ -398,6 +391,11 @@ pub(super) fn push_read_preview_rows(
             } else {
                 " ".repeat(prefix_w)
             };
+            let copy_meta = RowCopyMeta::from_folded(
+                u16::try_from(prefix_w).unwrap_or(u16::MAX),
+                false,
+                &fl,
+            );
             let mut spans = Vec::with_capacity(1 + fl.spans.len());
             spans.push(Span::styled(gutter, theme::faint()));
             spans.extend(fl.spans);
@@ -407,29 +405,32 @@ pub(super) fn push_read_preview_rows(
                 links: Vec::new(),
                 buttons: Vec::new(),
                 action: RowAction::Toggle,
-                copy_meta: RowCopyMeta {
-                    content_left: u16::try_from(prefix_w).unwrap_or(u16::MAX),
-                    decorative: false,
-                    join_previous: wrap_idx > 0,
-                },
+                copy_meta,
             });
         }
     }
     for notice in &preview.notices {
+        let shown = if crate::i18n::is_en(tool_labels) {
+            if notice == "(空文件)" {
+                "(Empty file)".to_string()
+            } else if let Some(rest) = notice.strip_prefix("后续内容起始行：") {
+                format!("Remaining content starts at line {rest}")
+            } else {
+                notice.clone()
+            }
+        } else {
+            notice.clone()
+        };
         out.push(RenderRow {
             entry_id,
             spans: vec![
                 Span::raw(" "),
-                Span::styled(linebreak::clip(notice, width.saturating_sub(2)), theme::faint()),
+                Span::styled(linebreak::clip(&shown, width.saturating_sub(2)), theme::faint()),
             ],
             links: Vec::new(),
             buttons: Vec::new(),
             action: RowAction::Toggle,
-            copy_meta: RowCopyMeta {
-                content_left: 1,
-                decorative: true,
-                join_previous: false,
-            },
+            copy_meta: RowCopyMeta::decorative_line(1),
         });
     }
     if let Some(bar) = fold::action_bar(
@@ -444,4 +445,15 @@ pub(super) fn push_read_preview_rows(
     ) {
         out.push(bar);
     }
+}
+
+/// 【读取工具】【路径回归】无参数，验证第七字节位于汉字内部时能保留原路径，无返回值
+#[test]
+fn read_path_handles_multibyte_prefix() {
+    for path in [r"D:\工作\屏幕.txt", r"D:bc屏幕.txt", "测试屏幕.txt", "短"] {
+        let input = serde_json::json!({ "path": path });
+        assert_eq!(extract_read_path("", Some(&input)).as_deref(), Some(path));
+    }
+    let input = serde_json::json!({ "uri": "FiLe://localhost/tmp/%E5%B1%8F.txt" });
+    assert!(extract_read_path("", Some(&input)).unwrap().ends_with("屏.txt"));
 }

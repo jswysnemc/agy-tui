@@ -23,18 +23,24 @@ impl App {
                 cwd: self.cwd.clone(),
                 title: "无限工作台重启锁屏无锁图标分析".into(),
                 updated_at: (now - chrono::Duration::minutes(3)).to_rfc3339(),
+                backend: String::new(),
+                parent_session_id: None,
             },
             SessionSummary {
                 session_id: "demo-3c71b402".into(),
                 cwd: self.cwd.clone(),
                 title: "优化 Windows 多行粘贴与原子芯片删除".into(),
                 updated_at: (now - chrono::Duration::hours(2)).to_rfc3339(),
+                backend: String::new(),
+                parent_session_id: None,
             },
             SessionSummary {
                 session_id: "demo-9f02a718".into(),
                 cwd: r"D:\Code\Systemui-dev".into(),
                 title: "Android SystemUI 锁屏过渡动画排查".into(),
                 updated_at: (now - chrono::Duration::days(1)).to_rfc3339(),
+                backend: String::new(),
+                parent_session_id: Some("demo-8a9f2c11".into()),
             },
         ];
 
@@ -146,5 +152,7 @@ impl App {
         );
         self.transcript
             .finish_turn("Gemini 4 Neon · High", "end_turn", None);
+        // 示例预览默认展开首屏思考/工具卡片并保留可点击的「执行过程 ▾ / ▴ 收起过程」控制条
+        self.transcript.expand_all_turn_folds();
     }
 }

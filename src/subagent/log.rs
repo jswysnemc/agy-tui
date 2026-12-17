@@ -25,7 +25,9 @@ impl Cursor {
             return Vec::new();
         };
         // 1. 根目录由调用方规范化，拒绝指向其他会话或非普通文件的链接
-        if path.canonicalize().ok().as_deref() != Some(path.as_path()) || !path.is_file() {
+        if crate::paths::canonicalize_clean(&path).ok().as_deref() != Some(path.as_path())
+            || !path.is_file()
+        {
             return Vec::new();
         }
         let Ok(mut file) = File::open(path) else {

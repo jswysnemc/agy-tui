@@ -4,16 +4,18 @@
 pub mod artifacts;
 pub mod backends;
 pub mod cli;
+pub mod parallel;
 pub mod policy;
 pub mod roles;
 pub mod server;
 pub mod worktree;
 
-use std::path::Path;
-
-use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
+
+pub use crate::acp::backend::{
+    parse_command_line, program_exists, resolve_acp_spec, resolve_acp_spec_with_config,
+};
 
 use self::backends::WorkerCapabilitiesSnapshot;
 
@@ -32,7 +34,8 @@ pub const DEFAULT_MAX_WORKERS: usize = 8;
 pub const DEFAULT_MAX_DEPTH: usize = 2;
 
 /// Worker 后台执行期间遇到权限审批请求时的处理策略。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerPermissionPolicy {
     /// 交由用户在右侧栏点击 Worker 后手动审批（默认，最安全）
@@ -59,177 +62,6 @@ impl WorkerPermissionPolicy {
             Self::Deny => "deny",
         }
     }
-}
-
-/// 解析后的 ACP 后端启动规格（可执行程序、参数与侧栏短标签）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedAcpSpec {
-    pub program: String,
-    pub args: Vec<String>,
-    pub label: String,
-    pub raw_cmd: String,
-}
-
-/// 解析 `--acp` 协议别名或自定义命令行，生成可执行的 ACP 后端启动配置。
-///
-/// 参数:
-/// - `spec`: 用户指定的 ACP 别名（如 `agy` / `codex` / `claude`）或完整命令字符串；
-///   为 `None` 或空白时沿用 `default_cmd`
-/// - `default_cmd`: 宿主 `agy-tui` 启动时使用的默认 ACP 命令（例如 `"agy acp"`）
-///
-/// 返回:
-/// - 解析后的 `ResolvedAcpSpec`
-pub fn resolve_acp_spec(spec: Option<&str>, default_cmd: &str) -> ResolvedAcpSpec {
-    let raw = spec
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            let trimmed = default_cmd.trim();
-            if trimmed.is_empty() {
-                "agy acp"
-            } else {
-                trimmed
-            }
-        });
-    let lower = raw.to_ascii_lowercase();
-    match lower.as_str() {
-        "agy" | "antigravity" => ResolvedAcpSpec {
-            program: "agy".into(),
-            args: vec!["acp".into()],
-            label: "agy".into(),
-            raw_cmd: "agy acp".into(),
-        },
-        "codex" | "codex-acp" => ResolvedAcpSpec {
-            program: "codex-acp".into(),
-            args: Vec::new(),
-            label: "codex".into(),
-            raw_cmd: "codex-acp".into(),
-        },
-        "claude" | "claude-acp" | "claude-agent-acp" | "claude-code-acp" => {
-            let use_code_bin = lower == "claude-code-acp"
-                || (lower != "claude-agent-acp"
-                    && !binary_exists_in_path("claude-agent-acp")
-                    && binary_exists_in_path("claude-code-acp"));
-            let bin = if use_code_bin {
-                "claude-code-acp".to_string()
-            } else {
-                "claude-agent-acp".to_string()
-            };
-            ResolvedAcpSpec {
-                raw_cmd: bin.clone(),
-                program: bin,
-                args: Vec::new(),
-                label: "claude".into(),
-            }
-        }
-        _ => {
-            let (program, args) = parse_command_line(raw);
-            let label = infer_acp_label(&program);
-            ResolvedAcpSpec {
-                program,
-                args,
-                label,
-                raw_cmd: raw.to_string(),
-            }
-        }
-    }
-}
-
-/// 从可执行程序路径推导紧凑的侧栏协议短标签（如 `agy` / `codex` / `claude`）。
-///
-/// 参数:
-/// - `program`: 可执行文件名或路径
-///
-/// 返回:
-/// - 用于 UI/状态展示的短标签
-pub fn infer_acp_label(program: &str) -> String {
-    let base = Path::new(program)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(program)
-        .trim();
-    let lower = base.to_ascii_lowercase();
-    if lower == "agy" {
-        "agy".into()
-    } else if lower.contains("codex") {
-        "codex".into()
-    } else if lower.contains("claude") {
-        "claude".into()
-    } else if base.is_empty() {
-        "acp".into()
-    } else {
-        base.to_string()
-    }
-}
-
-/// 解析带单双引号的简易命令行字符串为 `(program, args)`。
-///
-/// 参数:
-/// - `cmd`: 完整命令行文本
-///
-/// 返回:
-/// - `(主程序, 参数列表)`
-pub fn parse_command_line(cmd: &str) -> (String, Vec<String>) {
-    let mut parts: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut chars = cmd.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
-            } else if ch == '\\' && q == '"' && let Some(&next) = chars.peek() {
-                cur.push(next);
-                chars.next();
-            } else {
-                cur.push(ch);
-            }
-        } else if ch == '\'' || ch == '"' {
-            quote = Some(ch);
-        } else if ch.is_whitespace() {
-            if !cur.is_empty() {
-                parts.push(std::mem::take(&mut cur));
-            }
-        } else {
-            cur.push(ch);
-        }
-    }
-    if !cur.is_empty() {
-        parts.push(cur);
-    }
-    if parts.is_empty() {
-        return ("agy".into(), vec!["acp".into()]);
-    }
-    let program = parts.remove(0);
-    (program, parts)
-}
-
-/// 检查指定可执行程序名是否存在于当前进程 `PATH` 中。
-///
-/// 参数:
-/// - `name`: 可执行程序名（不含扩展名）
-///
-/// 返回:
-/// - 找到返回 `true`
-pub(crate) fn binary_exists_in_path(name: &str) -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return true;
-        }
-        #[cfg(windows)]
-        {
-            for ext in ["exe", "cmd", "bat"] {
-                if dir.join(format!("{name}.{ext}")).is_file() {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 /// `agy-tui worker` CLI 发往运行中 TUI 主进程的控制请求枚举。
@@ -315,6 +147,89 @@ pub enum WorkerRpcRequest {
         #[serde(default)]
         all: bool,
     },
+    /// 将已有普通会话纳管为指定父会话的 Worker（保留原上下文、工作目录与后端进程）
+    Attach {
+        session_id: String,
+        #[serde(default)]
+        parent_session_id: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        role: Option<String>,
+        #[serde(default)]
+        group: Option<String>,
+        #[serde(default)]
+        prompt: Option<String>,
+        #[serde(default)]
+        permission: Option<WorkerPermissionPolicy>,
+        #[serde(default)]
+        readonly: bool,
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+        #[serde(default)]
+        oneshot: bool,
+        #[serde(default)]
+        wait: bool,
+        #[serde(default)]
+        depth: usize,
+    },
+    /// 将运行中 Worker 脱离编排关系并转为独立普通会话（保留上下文、后端进程与 worktree）
+    Detach {
+        #[serde(default)]
+        target: Option<String>,
+    },
+    /// 列出宿主当前在线且可纳管为 Worker 的活跃普通会话
+    Sessions,
+}
+
+/// 宿主在线普通会话的轻量摘要（供 Bot/协调器发现并执行 `attach` 切换为 Worker）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveSessionBrief {
+    /// 会话唯一 ID
+    pub session_id: String,
+    /// 所属后端标识（如 `builtin` / `agy` / `codex` / `claude`）
+    pub backend: String,
+    /// 工作目录绝对路径
+    pub cwd: String,
+    /// 会话标题
+    pub title: String,
+    /// 当前是否正在生成/执行回合
+    pub running: bool,
+    /// 细粒度活动状态（`running` / `waiting_input` / `waiting_decision` / `error`）
+    #[serde(default)]
+    pub activity: String,
+    /// 当前挂起待审批/待回答决策数量
+    #[serde(default)]
+    pub pending_decisions: usize,
+    /// 当前激活模型名称（若可用）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// 会话来源（`winc` / `sai-tui` / `desktop` / `detached_worker` / `managed` / `bot`）
+    pub source: String,
+    /// 当前是否已被纳管为某个 Worker
+    #[serde(default)]
+    pub is_worker: bool,
+    /// 若已被纳管，对应的 Worker ID（如 `wa-1`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+}
+
+impl WorkerSummary {
+    /// 【Worker 编排】【检查输入状态】根据当前摘要返回会话是否支持继续输入，忙碌时仍可编辑草稿
+    pub fn is_interactive(&self) -> bool {
+        !matches!(self.status.as_str(), "closed" | "disconnected")
+            && !(self.oneshot && (self.turns_completed > 0 || self.status == "completed"))
+    }
+
+    /// 【Worker 编排】【区分编号】返回 target 是否为派生或纳管 Worker 的保留编号，防止已移除编号匹配到其他名称
+    pub fn is_reserved_id(target: &str) -> bool {
+        let key = target.trim().to_ascii_lowercase();
+        key.strip_prefix("w-")
+            .or_else(|| key.strip_prefix("wa-"))
+            .is_some_and(|suffix| suffix.parse::<u64>().is_ok())
+    }
 }
 
 /// 带鉴权令牌的本地 TCP 控制请求外层包。
@@ -384,6 +299,12 @@ pub enum WorkerRpcResponse {
         reply: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         capabilities: Option<WorkerCapabilitiesSnapshot>,
+    },
+    /// 活跃会话发现列表响应（对应 `WorkerRpcRequest::Sessions`）
+    Sessions {
+        message: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sessions: Vec<LiveSessionBrief>,
     },
     Err {
         message: String,

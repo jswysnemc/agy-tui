@@ -13,6 +13,42 @@ use crate::theme;
 
 use super::{HoverTarget, ViewState, activity};
 
+/// 【终端】【停止提示】在 width 内将估算速度 speed 放在 esc 左侧，优先保留后台快捷键 background 和回底按钮 bottom，返回右对齐行及宽度。
+fn stop_line(
+    width: u16,
+    speed: Option<String>,
+    background: &'static str,
+    esc: &'static str,
+    bottom: Option<Span<'static>>,
+) -> (Line<'static>, u16) {
+    let mut spans = Vec::new();
+    let reserved = background.width() + esc.width() + bottom.as_ref().map_or(0, Span::width);
+    if !background.is_empty() {
+        spans.push(Span::styled(background, theme::faint()));
+    }
+    if let Some(rate) = speed
+        && rate.width() + reserved + 16 <= usize::from(width)
+    {
+        spans.push(Span::styled(rate, theme::dim()));
+        spans.push(Span::styled(" · ", theme::faint()));
+    }
+    spans.push(Span::styled(esc, theme::faint()));
+    spans.extend(bottom);
+    let line = Line::from(spans).right_aligned();
+    let used = line.width().min(usize::from(width)) as u16;
+    (line, used)
+}
+
+/// 【终端】【速度布局】验证宽屏展示速度，窄屏优先保留停止与回底入口，无参数和返回值。
+#[test]
+fn speed_fits_before_stop_without_moving_bottom_button() {
+    let build = |width| stop_line(width, Some("≈23.4 tok/s".into()), "", "Esc Stop · ", Some(Span::raw("Bottom")));
+    let (wide, used) = build(80);
+    assert_eq!(wide.to_string(), "≈23.4 tok/s · Esc Stop · Bottom");
+    assert_eq!(wide.width(), usize::from(used));
+    assert_eq!(build(32).0.to_string(), "Esc Stop · Bottom");
+}
+
 fn format_toast_line(msg: &str, is_err: bool, max_w: u16) -> Line<'static> {
     let prefix = if is_err { "✕ " } else { "✓ " };
     let style = if is_err { theme::error() } else { theme::good() };
@@ -20,19 +56,13 @@ fn format_toast_line(msg: &str, is_err: bool, max_w: u16) -> Line<'static> {
     Line::styled(linebreak::clip(&text, max_w), style)
 }
 
-fn build_bottom_button_span(hovered: bool, include_key: bool) -> (String, Style) {
+fn build_bottom_button_span(
+    lang: crate::i18n::UiLang,
+    hovered: bool,
+    include_key: bool,
+) -> (String, Style) {
     let transparent = theme::palette().surface == Color::Reset;
-    let label = if transparent {
-        if include_key {
-            "[ ↓ 回到底部 (End) ]".to_string()
-        } else {
-            "[ ↓ 回到底部 ]".to_string()
-        }
-    } else if include_key {
-        " ↓ 回到底部 (End) ".to_string()
-    } else {
-        " ↓ 回到底部 ".to_string()
-    };
+    let label = crate::i18n::ui_copy::jump_bottom_label(lang, transparent, include_key).to_string();
     let style = if hovered {
         theme::picked_bar()
     } else if transparent {
@@ -59,7 +89,9 @@ pub(super) fn draw_pulse_line(
     view: &ViewState<'_>,
     scrolled_up: bool,
 ) -> Rect {
+    let lang = view.tool_labels;
     if view.connecting {
+        let conn_label = crate::i18n::t(lang, "正在连接 ACP 服务…", "Connecting to ACP service…");
         let anim_frame = activity::frame_at(view.started_at.elapsed());
         if let Some((msg, true)) = view.toast {
             let max_toast_w = (area.width / 2).max(12).min(area.width);
@@ -69,7 +101,7 @@ pub(super) fn draw_pulse_line(
             if left_w > 0 {
                 frame.render_widget(
                     Paragraph::new(activity::render_status_line_clipped(
-                        "正在连接 ACP 服务…",
+                        conn_label,
                         "",
                         anim_frame,
                         Some(left_w),
@@ -86,7 +118,7 @@ pub(super) fn draw_pulse_line(
         } else {
             frame.render_widget(
                 Paragraph::new(activity::render_status_line_clipped(
-                    "正在连接 ACP 服务…",
+                    conn_label,
                     "",
                     anim_frame,
                     Some(area.width),
@@ -135,36 +167,39 @@ pub(super) fn draw_pulse_line(
 
         let btn_hovered = matches!(view.hover, HoverTarget::BottomButton);
         let (right_line, right_w, btn_hit) = if scrolled_up {
-            let (btn, btn_style) = build_bottom_button_span(btn_hovered, false);
+            let (btn, btn_style) = build_bottom_button_span(lang, btn_hovered, false);
             let btn_w = u16::try_from(btn.width()).unwrap_or(0).min(area.width);
             let hit = Rect::new(area.right().saturating_sub(btn_w), area.y, btn_w, 1);
-            // 生成+上滚期间若触发 Toast，优先并排展示在按钮左侧避免反馈被吞
+            // 生成+上滚期间若触发 Toast，优先并排展示在按钮左侧；窄屏下优先保证按钮完整与热区对齐
             if let Some((msg, is_err)) = view.toast {
-                let prefix = if is_err { "✕ " } else { "✓ " };
-                let style = if is_err { theme::error() } else { theme::good() };
-                let budget = (area.width / 2).saturating_sub(btn_w + 3).max(8);
-                let clipped = linebreak::clip(&format!("{prefix}{msg}"), budget);
-                let rw = u16::try_from(clipped.width() + 3 + btn.width())
-                    .unwrap_or(0)
-                    .min(area.width);
-                let line = Line::from(vec![
-                    Span::styled(clipped, style),
-                    Span::styled(" · ", theme::faint()),
-                    Span::styled(btn, btn_style),
-                ])
-                .right_aligned();
-                (line, rw, hit)
+                let toast_avail = area.width.saturating_sub(btn_w.saturating_add(3));
+                if toast_avail >= 8 {
+                    let prefix = if is_err { "✕ " } else { "✓ " };
+                    let style = if is_err { theme::error() } else { theme::good() };
+                    let budget = (area.width / 2).saturating_sub(btn_w + 3).min(toast_avail).max(8);
+                    let clipped = linebreak::clip(&format!("{prefix}{msg}"), budget);
+                    let rw = u16::try_from(clipped.width() + 3 + btn.width())
+                        .unwrap_or(0)
+                        .min(area.width);
+                    let line = Line::from(vec![
+                        Span::styled(clipped, style),
+                        Span::styled(" · ", theme::faint()),
+                        Span::styled(btn, btn_style),
+                    ])
+                    .right_aligned();
+                    (line, rw, hit)
+                } else {
+                    (Line::styled(btn, btn_style).right_aligned(), btn_w, hit)
+                }
             } else {
-                let esc = "Esc 中断 · ";
-                let rw = u16::try_from(esc.width() + btn.width())
-                    .unwrap_or(0)
-                    .min(area.width);
-                let line = Line::from(vec![
-                    Span::styled(esc, theme::faint()),
-                    Span::styled(btn, btn_style),
-                ])
-                .right_aligned();
-                (line, rw, hit)
+                let esc = crate::i18n::t(lang, "Esc 中断 · ", "Esc Stop · ");
+                let combined_w = u16::try_from(esc.width() + btn.width()).unwrap_or(u16::MAX);
+                if combined_w <= area.width {
+                    let (line, rw) = stop_line(area.width, view.transcript.live_token_speed(), "", esc, Some(Span::styled(btn, btn_style)));
+                    (line, rw, hit)
+                } else {
+                    (Line::styled(btn, btn_style).right_aligned(), btn_w, hit)
+                }
             }
         } else if let Some((msg, is_err)) = view.toast {
             let max_toast_w = (area.width / 2).max(12).min(area.width);
@@ -172,9 +207,14 @@ pub(super) fn draw_pulse_line(
             let rw = u16::try_from(line.width()).unwrap_or(0).min(area.width);
             (line, rw, Rect::default())
         } else {
-            let esc = "Esc 中断";
-            let rw = u16::try_from(esc.width()).unwrap_or(0).min(area.width);
-            (Line::styled(esc, theme::faint()).right_aligned(), rw, Rect::default())
+            let background = if view.show_background_shortcut && area.width >= 56 {
+                crate::i18n::t(lang, "Alt+B 转后台 · ", "Alt+B Background · ")
+            } else {
+                ""
+            };
+            let esc = crate::i18n::t(lang, "Esc 中断", "Esc Stop");
+            let (line, rw) = stop_line(area.width, view.transcript.live_token_speed(), background, esc, None);
+            (line, rw, Rect::default())
         };
 
         let left_w = area.width.saturating_sub(right_w.saturating_add(1));
@@ -199,6 +239,7 @@ pub(super) fn draw_pulse_line(
     let mut right_reserved = 0u16;
     if scrolled_up {
         let (label, style) = build_bottom_button_span(
+            lang,
             matches!(view.hover, HoverTarget::BottomButton),
             area.width >= 44,
         );
@@ -226,11 +267,12 @@ pub(super) fn draw_pulse_line(
             );
             frame.render_widget(Paragraph::new(line), left_area);
         } else if active_agents > 0 {
-            const RING: [&str; 4] = ["◐", "◓", "◑", "◒"];
-            let spin = RING[((view.started_at.elapsed().as_millis() / 250) as usize) % RING.len()];
+            let bg_cell = super::motion::background_indicator(super::motion::elapsed_ms(
+                view.started_at.elapsed(),
+            ));
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
-                    Span::styled(format!("{spin} "), theme::accent()),
+                    bg_cell.padded_span(Style::default()),
                     Span::styled(
                         format!("{} {active_agents}", view.tool_labels.subagent_label()),
                         theme::accent(),
@@ -243,27 +285,30 @@ pub(super) fn draw_pulse_line(
     btn_hit
 }
 
-/// 构造空闲态状态行左侧的紧凑后台任务运行标记（如 `◐ 后台任务 1 · sleep 6 · 12s`）。
+/// 构造空闲态状态行左侧的紧凑后台任务运行标记（采用 Ember 250ms 量化慢呼吸，如 `• 后台任务 1 · sleep 6 · 12s`）。
 fn render_background_badge_line(
     tasks: &[BackgroundTask],
     app_elapsed: std::time::Duration,
     tool_labels: crate::ui::rows::ToolLabelStyle,
     max_w: u16,
 ) -> Line<'static> {
-    const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
-    let spin = SPINNER[((app_elapsed.as_millis() / 250) as usize) % SPINNER.len()];
+    let bg_cell = super::motion::background_indicator(super::motion::elapsed_ms(app_elapsed));
     let count = tasks.len();
-    let head_badge = format!("{spin} {} {count}", tool_labels.background_tasks_label());
+    let head_text = format!("{} {count}", tool_labels.background_tasks_label());
+    let head_w = 2 + head_text.width();
     let Some(first) = tasks.first() else {
-        return Line::styled(linebreak::clip(&head_badge, max_w), theme::accent());
+        let rest_budget = max_w.saturating_sub(2);
+        return Line::from(vec![
+            bg_cell.padded_span(Style::default()),
+            Span::styled(linebreak::clip(&head_text, rest_budget), theme::accent()),
+        ]);
     };
     let elapsed = activity::format_elapsed(first.elapsed());
     let suffix = if count > 1 {
-        format!(" 等 · {elapsed}")
+        format!("{}{elapsed}", crate::i18n::t(tool_labels, " 等 · ", " etc. · "))
     } else {
         format!(" · {elapsed}")
     };
-    let head_w = head_badge.width();
     let suffix_w = suffix.width();
     let room = usize::from(max_w);
 
@@ -271,14 +316,21 @@ fn render_background_badge_line(
         let summary_room = (room - head_w - suffix_w - 3) as u16;
         let summary = linebreak::clip(&first.label, summary_room);
         return Line::from(vec![
-            Span::styled(head_badge, theme::accent()),
+            bg_cell.padded_span(Style::default()),
+            Span::styled(head_text, theme::accent()),
             Span::styled(" · ", theme::faint()),
             Span::styled(summary, theme::dim()),
             Span::styled(suffix, theme::faint()),
         ]);
     }
-    let compact = format!("{head_badge} · {elapsed}");
-    Line::styled(linebreak::clip(&compact, max_w), theme::accent())
+    let compact_rest = format!("{head_text} · {elapsed}");
+    Line::from(vec![
+        bg_cell.padded_span(Style::default()),
+        Span::styled(
+            linebreak::clip(&compact_rest, max_w.saturating_sub(2)),
+            theme::accent(),
+        ),
+    ])
 }
 
 /// 绘制单列极简竖向滚动条（`┃` 滑块 + `│` 轨道）。
@@ -289,6 +341,26 @@ pub(super) fn draw_scrollbar(
     visible: usize,
     scroll: usize,
 ) {
+    draw_scrollbar_styled(frame, area, total, visible, scroll, false);
+}
+
+/// 绘制单列极简竖向滚动条，支持在鼠标悬停或拖拽时以主题强调色高亮滑块。
+///
+/// 参数:
+/// - `frame`: ratatui 渲染帧
+/// - `area`: 滚动条所在单列矩形
+/// - `total`: 文档总行数
+/// - `visible`: 当前视口可见行数
+/// - `scroll`: 当前垂直滚动偏移
+/// - `highlighted`: 是否处于鼠标悬停或拖拽激活态
+pub(super) fn draw_scrollbar_styled(
+    frame: &mut Frame,
+    area: Rect,
+    total: usize,
+    visible: usize,
+    scroll: usize,
+    highlighted: bool,
+) {
     let h = usize::from(area.height);
     if h == 0 || total <= visible {
         return;
@@ -298,10 +370,15 @@ pub(super) fn draw_scrollbar(
     let thumb_top = (scroll * (h - thumb_h))
         .checked_div(max_scroll)
         .unwrap_or(0);
+    let thumb_style = if highlighted {
+        theme::accent_bold()
+    } else {
+        theme::dim()
+    };
     let lines: Vec<Line<'static>> = (0..h)
         .map(|row| {
             if row >= thumb_top && row < thumb_top + thumb_h {
-                Line::styled("┃", theme::dim())
+                Line::styled("┃", thumb_style)
             } else {
                 Line::styled("│", theme::faint())
             }

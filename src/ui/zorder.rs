@@ -42,7 +42,14 @@ impl OverlayMask {
     /// 返回:
     /// - 统一的 `OverlayMask`
     pub(super) fn from_view(view: &ViewState<'_>) -> Self {
-        let has_blocking_modal = view.picker.is_some() || view.wechat_login.is_some();
+        let has_blocking_modal = view.prompt_viewer.is_some()
+            || view.picker.is_some()
+            || view.model_config_modal.is_some()
+            || view.acp_config_modal.is_some()
+            || view.usage_modal.is_some()
+            || view.btw_modal.is_some()
+            || view.wechat_login.is_some()
+;
         let has_completion = view.permission.is_none()
             && view.elicitation.is_none()
             && !has_blocking_modal
@@ -58,7 +65,7 @@ impl OverlayMask {
                 && !has_blocking_modal
                 && !has_drawer
                 && !has_completion,
-            allow_selection_highlight: !has_blocking_modal && !has_completion,
+            allow_selection_highlight: !has_blocking_modal && !has_drawer && !has_completion,
             allow_body_native: !has_blocking_modal && native_proto,
             allow_composer_native: !has_blocking_modal,
         }
@@ -74,23 +81,33 @@ impl OverlayMask {
 /// 返回:
 /// - 若本帧会绘制补全菜单则返回其精确矩形，否则返回 `None`
 pub(super) fn predict_completion_rect(input_frame: Rect, view: &ViewState<'_>) -> Option<Rect> {
-    if view.permission.is_some()
+    if view.prompt_viewer.is_some()
+        || view.permission.is_some()
         || view.elicitation.is_some()
         || view.picker.is_some()
+        || view.model_config_modal.is_some()
+        || view.acp_config_modal.is_some()
+        || view.usage_modal.is_some()
+        || view.btw_modal.is_some()
         || view.wechat_login.is_some()
         || input_frame.y < 3
     {
         return None;
     }
     let menu = view.completion_menu?;
-    if menu.items.is_empty() {
+    let loading_empty = menu.items.is_empty() && menu.loading;
+    if menu.items.is_empty() && !menu.loading {
         return None;
     }
     let max_visible = usize::from(input_frame.y.saturating_sub(2)).min(8);
     if max_visible == 0 {
         return None;
     }
-    let visible = menu.items.len().min(max_visible);
+    let visible = if loading_empty {
+        1
+    } else {
+        menu.items.len().min(max_visible)
+    };
     let height = visible as u16 + 2;
     let y = input_frame.y.saturating_sub(height);
     Some(Rect::new(input_frame.x, y, input_frame.width, height))
@@ -145,13 +162,17 @@ pub(super) fn apply_hover_and_selection(
             && row < body_text.bottom().min(full.bottom())
         {
             let hover_bg = p.row_focus_bg;
+            let transparent_hover = hover_bg == ratatui::style::Color::Reset;
             for x in col_start.max(body_text.x)..col_end.min(max_x) {
                 let cell = &mut buf[(x, row)];
-                cell.set_style(
+                let style = if transparent_hover {
+                    cell.style().add_modifier(Modifier::UNDERLINED | Modifier::BOLD)
+                } else {
                     cell.style()
                         .bg(hover_bg)
-                        .add_modifier(Modifier::UNDERLINED),
-                );
+                        .add_modifier(Modifier::UNDERLINED)
+                };
+                cell.set_style(style);
             }
         }
     }

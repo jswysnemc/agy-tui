@@ -16,8 +16,8 @@ use crate::term_image::{
 };
 use crate::theme;
 
-use super::input_text_width;
 use super::pulse_line::draw_scrollbar;
+use super::{CHAT_INPUT_MAX_ROWS, ViewState, input_text_width};
 
 /// 输入框顶部单张缩略图卡片的屏幕命中热区。
 #[derive(Debug, Clone)]
@@ -38,12 +38,13 @@ pub(super) struct InputBoxLayout {
 
 /// 输入框边框与占位文案所需的附加上下文状态。
 pub(super) struct InputBoxStatus<'a> {
-    pub pending_images: &'a [PendingImage],
+    pub pending_images: &'a [&'a PendingImage],
     pub allow_native_graphics: bool,
     pub queued_mode: QueuedMode,
     pub queued_count: usize,
     pub queued_head_preview: Option<&'a str>,
     pub busy: bool,
+    pub lang: crate::i18n::UiLang,
 }
 
 /// 计算输入框顶部图片缩略图条所需额外内部行数（3 行缩略图 + 1 行分隔空行；空间不足时自动折叠为 0）。
@@ -56,7 +57,7 @@ pub(super) struct InputBoxStatus<'a> {
 /// 返回:
 /// - 缩略图条占用的行数（`0` 或 `4`）
 pub(super) fn image_strip_height(
-    pending_images: &[PendingImage],
+    pending_images: &[&PendingImage],
     box_width: u16,
     avail_inner_rows: u16,
 ) -> u16 {
@@ -85,6 +86,35 @@ fn pending_image_to_source(img: &PendingImage) -> ImageSource {
         data: std::sync::Arc::from(img.image.base64_data.as_str()),
         path: img.image.path.clone(),
     }
+}
+
+/// 【终端界面】【测量输入区】按 view 草稿、主区域 main_area、横坐标 content_x、宽度 content_w 与底栏位置 footer_y 返回输入区、状态行与文字宽度
+pub(super) fn chat_input_area(
+    view: &ViewState<'_>,
+    main_area: Rect,
+    content_x: u16,
+    content_w: u16,
+    footer_y: u16,
+) -> (Rect, u16, u16) {
+    let text_w = input_text_width(content_w);
+    let vlines = view.editor.visual_lines(text_w);
+    let max_total_inner = main_area
+        .height
+        .saturating_sub(9)
+        .clamp(1, CHAT_INPUT_MAX_ROWS + 4);
+    let strip_h = image_strip_height(view.pending_images, content_w, max_total_inner);
+    let max_text_rows = max_total_inner
+        .saturating_sub(strip_h)
+        .clamp(1, CHAT_INPUT_MAX_ROWS);
+    let text_rows = (vlines.len() as u16).clamp(1, max_text_rows);
+    let box_h =
+        (strip_h.saturating_add(text_rows) + 2).min(footer_y.saturating_sub(main_area.y).max(1));
+    let y = footer_y.saturating_sub(box_h);
+    (
+        Rect::new(content_x, y, content_w, box_h),
+        y.saturating_sub(1),
+        text_w,
+    )
 }
 
 pub(super) fn draw_input_box(
@@ -126,15 +156,20 @@ pub(super) fn draw_input_box(
         .border_style(border_style);
 
     // 先确定右标题及其占宽，再按剩余宽度计算左标题预算，杜绝中窄屏左右标题重叠
+    let lang = status.lang;
     let right_title: Option<(String, Style)> = if !status.pending_images.is_empty() {
-        let badge = if strip_h > 0 && area.width >= 52 {
-            format!(" 已附 {} 张图片 · 左键查看/右键移除 ", status.pending_images.len())
-        } else {
-            format!(" 已附 {} 张图片 ", status.pending_images.len())
-        };
+        let badge = crate::i18n::ui_copy::input_images_title(
+            lang,
+            status.pending_images.len(),
+            strip_h > 0 && area.width >= 52,
+        );
         Some((badge, theme::md_image()))
     } else if status.queued_count > 1 && area.width >= 58 {
-        Some((" Ctrl+S 立即插话 · ↑ 撤回 ".to_string(), theme::dim()))
+        Some((
+            crate::i18n::t(lang, " Ctrl+S 立即插话 · ↑ 撤回 ", " Ctrl+S Steer · ↑ Recall ")
+                .to_string(),
+            theme::dim(),
+        ))
     } else {
         None
     };
@@ -142,12 +177,15 @@ pub(super) fn draw_input_box(
         .as_ref()
         .map_or(0, |(t, _)| u16::try_from(t.width()).unwrap_or(0));
 
+    let mut left_title_w: u16 = 0;
     if overflowing {
-        let label = if status.queued_count > 0 {
-            format!(" 第 {}/{total_lines} 行 · 队列 {} 条 ", cur_row + 1, status.queued_count)
-        } else {
-            format!(" 第 {}/{total_lines} 行 ", cur_row + 1)
-        };
+        let label = crate::i18n::ui_copy::input_lines_title(
+            lang,
+            cur_row + 1,
+            total_lines,
+            status.queued_count,
+        );
+        left_title_w = u16::try_from(label.width()).unwrap_or(0);
         block = block.title_top(Line::styled(label, theme::dim()).left_aligned());
     } else if status.queued_count > 0 {
         let preview_budget = area
@@ -163,19 +201,17 @@ pub(super) fn draw_input_box(
         } else {
             String::new()
         };
-        block = block.title_top(
-            Line::styled(
-                format!(" 待发 {} 条{head} ", status.queued_count),
-                theme::accent(),
-            )
-            .left_aligned(),
-        );
+        let label = crate::i18n::ui_copy::input_queued_title(lang, status.queued_count, &head);
+        left_title_w = u16::try_from(label.width()).unwrap_or(0);
+        block = block.title_top(Line::styled(label, theme::accent()).left_aligned());
     } else if is_steer_busy {
-        block = block.title_top(Line::styled(" ▸ 即时插话 ", theme::warn()).left_aligned());
+        let label = crate::i18n::t(lang, " ▸ 即时插话 ", " ▸ Steer ");
+        left_title_w = u16::try_from(label.width()).unwrap_or(0);
+        block = block.title_top(Line::styled(label, theme::warn()).left_aligned());
     }
 
     if let Some((badge, style)) = right_title
-        && area.width >= right_w.saturating_add(10)
+        && area.width >= left_title_w.saturating_add(right_w).saturating_add(4)
     {
         block = block.title_top(Line::styled(badge, style).right_aligned());
     }
@@ -279,22 +315,13 @@ pub(super) fn draw_input_box(
     );
 
     if editor.is_empty() {
-        let placeholder = if is_home {
-            "/ 命令 · # Skill · @ 文件 · Ctrl+V 贴图 · 拖拽图片直传"
-        } else if status.queued_count > 1 {
-            "继续输入加入队尾 · /queue 管理待发队列"
-        } else if status.queued_count == 1 {
-            "队列中有 1 条待发 · ↑ 撤回编辑 · Ctrl+S 立即插话"
-        } else if status.busy {
-            match status.queued_mode {
-                QueuedMode::SendImmediately => {
-                    "即时插话：Enter 直接并发发送 · /queue queue 切回排队"
-                }
-                QueuedMode::Queue => "生成中：Enter 加入待发队列 · Ctrl+S 立即插话",
-            }
-        } else {
-            "/ 命令 · # Skill · @ 文件 · Shift+Enter 换行 · Ctrl+O 展开细节"
-        };
+        let placeholder = crate::i18n::ui_copy::input_placeholder(
+            lang,
+            is_home,
+            status.queued_count,
+            status.busy,
+            status.queued_mode == QueuedMode::SendImmediately,
+        );
         frame.render_widget(
             Paragraph::new(Line::styled(
                 linebreak::clip(placeholder, text_area.width),
@@ -327,8 +354,21 @@ pub(super) fn draw_input_box(
     let text = editor.text();
     let atoms = editor.atom_spans();
     let p = theme::palette();
-    let image_chip_style = theme::md_image().bg(p.surface);
-    let paste_chip_style = theme::accent().bg(p.surface);
+    let transparent = p.surface == ratatui::style::Color::Reset;
+    let image_chip_style = if transparent {
+        theme::md_image().add_modifier(
+            ratatui::style::Modifier::BOLD | ratatui::style::Modifier::UNDERLINED,
+        )
+    } else {
+        theme::md_image().bg(p.surface)
+    };
+    let paste_chip_style = if transparent {
+        theme::accent().add_modifier(
+            ratatui::style::Modifier::BOLD | ratatui::style::Modifier::UNDERLINED,
+        )
+    } else {
+        theme::accent().bg(p.surface)
+    };
     let lines: Vec<Line<'static>> = vlines
         .iter()
         .skip(scroll)

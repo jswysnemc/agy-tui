@@ -7,9 +7,10 @@ use crate::acp::{
     AcpCommand, AcpEvent, ConfigOption, ModeInfo, PermissionRequest, SessionUpdate,
 };
 use crate::worker::policy::{PermissionDecision, evaluate_permission};
-use crate::worker::{WorkerPermissionPolicy, WorkerRpcResponse, parse_worker_slot_key};
+use crate::worker::{WorkerPermissionPolicy, WorkerRpcResponse};
 
 use super::App;
+use super::worker_config_match::{resolve_config_value, resolve_mode_id};
 
 impl App {
     /// 【Worker 编排】【路由 Worker ACP 事件】按 `backend_id` 分发独立后端的 ACP 事件到前台或后台槽位。
@@ -23,18 +24,45 @@ impl App {
         };
         let is_fg = self.active_backend_id == backend_id
             && self.active_slot_key().as_deref() == Some(slot_key.as_str());
+        let is_worker = if is_fg {
+            self.active_worker.is_some()
+        } else {
+            self.parallel_sessions
+                .get(&slot_key)
+                .is_some_and(|s| s.worker.is_some())
+        };
 
         match ev {
+            AcpEvent::PermissionResolved { session_id, rpc_id } => {
+                    let pending = if is_fg {
+                    &mut self.permission
+                } else if let Some(slot) = self.parallel_sessions.get_mut(&slot_key) {
+                    &mut slot.permission
+                } else {
+                    return;
+                };
+                if pending.as_ref().is_some_and(|(req, _)| req.session_id == session_id && req.rpc_id == rpc_id) {
+                    *pending = None;
+                    self.sync_wechat_state();
+                }
+            }
             AcpEvent::Initialized { .. } => {
-                let cwd = if is_fg {
-                    self.cwd.clone()
+                let (cwd, resume_sid) = if is_fg {
+                    (self.cwd.clone(), self.pending_resume.clone())
                 } else if let Some(slot) = self.parallel_sessions.get(&slot_key) {
-                    slot.cwd.clone()
+                    (slot.cwd.clone(), slot.pending_resume.clone())
                 } else {
                     return;
                 };
                 if let Some(client) = self.client_for_backend(backend_id) {
-                    client.send(AcpCommand::NewSession { cwd });
+                    if let Some(sid) = resume_sid {
+                        client.send(AcpCommand::LoadSession {
+                            session_id: sid,
+                            cwd,
+                        });
+                    } else {
+                        client.send(AcpCommand::NewSession { cwd });
+                    }
                 }
             }
             AcpEvent::SessionReady {
@@ -43,6 +71,7 @@ impl App {
                 modes,
                 current_mode,
                 current_model_name,
+                is_load,
                 ..
             } => {
                 self.on_worker_session_ready(
@@ -54,11 +83,24 @@ impl App {
                     modes,
                     current_mode,
                     current_model_name,
+                    is_load,
                 );
             }
-            AcpEvent::SessionsListed(_) => {}
+            AcpEvent::SessionsListed(mut list) => {
+                if false && is_fg {
+                    list.sort_by(|a, b| {
+                        let ta = crate::ui::overlay::parse_timestamp_secs(&a.updated_at).unwrap_or(0);
+                        let tb = crate::ui::overlay::parse_timestamp_secs(&b.updated_at).unwrap_or(0);
+                        tb.cmp(&ta)
+                    });
+                    self.recent_sessions = list;
+                    self.refresh_resume_picker_items();
+                }
+            }
             AcpEvent::Update { update, .. } => {
-                self.record_worker_update_telemetry(&slot_key, is_fg, &update);
+                if is_worker {
+                    self.record_worker_update_telemetry(&slot_key, is_fg, &update);
+                }
                 if is_fg {
                     self.handle_session_update(update);
                 } else if let Some(slot) = self.parallel_sessions.get_mut(&slot_key) {
@@ -66,25 +108,71 @@ impl App {
                 }
             }
             AcpEvent::PermissionRequested(req) => {
-                self.on_worker_permission_requested(backend_id, &slot_key, is_fg, req);
+                if req.tool_call_id.starts_with("bot_review_") {
+                }
+                if is_worker {
+                    self.on_worker_permission_requested(backend_id, &slot_key, is_fg, req);
+                } else {
+                    let req_for_wechat = req.clone();
+                    if is_fg {
+                        self.selection = None;
+                        self.dragging = false;
+                        self.dragging_scrollbar = false;
+                        self.permission = Some((req, 0));
+                        self.permission_detail_scroll = 0;
+                        if !req_for_wechat.tool_call_id.starts_with("bot_review_") {
+                            self.notify_wechat_permission_for_slot(None, None, &req_for_wechat);
+                        }
+                    } else if let Some(slot) = self.parallel_sessions.get_mut(&slot_key) {
+                        let title = slot.display_title();
+                        slot.permission = Some((req, 0));
+                        slot.last_activity_at = Instant::now();
+                        self.toast(
+                            format!("后台会话「{title}」等待权限确认（点击右侧切换）"),
+                            false,
+                        );
+                        if !req_for_wechat.tool_call_id.starts_with("bot_review_") {
+                            self.notify_wechat_permission_for_slot(
+                                Some(&slot_key), Some(&format!("后台会话「{title}」")), &req_for_wechat,
+                            );
+                        }
+                    }
+                }
             }
             AcpEvent::ElicitationRequested(req) => {
+                let pending_record = crate::transcript::QuestionRecord::pending_from_request(&req);
                 if is_fg {
+                    self.selection = None;
+                    self.dragging = false;
+                    self.dragging_scrollbar = false;
+                    self.transcript.attach_pending_question(pending_record);
                     self.elicitation = Some(super::ElicitationState::new(req));
                     if let Some(w) = &mut self.active_worker {
                         w.waiting_approval_since = Some(Instant::now());
                         w.approval_alerted = false;
                         w.current_action = Some("等待提问回复".into());
+                    } else {
+                        self.sync_wechat_state();
+                        if let Some(state) = &self.elicitation {
+                            self.notify_wechat_elicitation(state);
+                        }
                     }
                 } else if let Some(slot) = self.parallel_sessions.get_mut(&slot_key) {
                     let name = slot.display_title();
+                    slot.transcript.attach_pending_question(pending_record);
                     slot.elicitation = Some(super::ElicitationState::new(req));
+                    slot.last_activity_at = Instant::now();
                     if let Some(w) = &mut slot.worker {
                         w.waiting_approval_since = Some(Instant::now());
                         w.approval_alerted = false;
                         w.current_action = Some("等待提问回复".into());
+                        self.toast(format!("Worker [{name}] 等待提问回复，点击右侧栏处理"), false);
+                    } else {
+                        self.toast(
+                            format!("后台会话「{name}」等待提问回复（点击右侧切换）"),
+                            false,
+                        );
                     }
-                    self.toast(format!("Worker [{name}] 等待提问回复，点击右侧栏处理"), false);
                 }
             }
             AcpEvent::PromptFinished {
@@ -94,23 +182,77 @@ impl App {
             } => {
                 if is_fg {
                     self.handle_prompt_finished(prompt_id, stop_reason.clone(), usage);
-                } else if let Some(slot) = self.parallel_sessions.get_mut(&slot_key) {
-                    let _ = slot.finish_prompt(prompt_id, &stop_reason, usage.as_ref());
+                    if is_worker && !self.busy {
+                        self.on_worker_turn_finished(&slot_key, &stop_reason, None);
+                    }
+                } else if let Some((title, still_busy, next_msg)) =
+                    self.parallel_sessions.get_mut(&slot_key).map(|slot| {
+                        let next = slot.finish_prompt(prompt_id, &stop_reason, usage.as_ref());
+                        (slot.display_title(), slot.busy, next)
+                    })
+                {
+                    if is_worker && !still_busy {
+                        self.on_worker_turn_finished(&slot_key, &stop_reason, None);
+                    }
+                    if let Some(msg) = next_msg {
+                        let can_dispatch = self
+                            .parallel_sessions
+                            .get(&slot_key)
+                            .is_some_and(|s| s.worker.as_ref().is_none_or(|w| !w.closed));
+                        if can_dispatch {
+                            self.dispatch_background_prompt(&slot_key, msg);
+                        }
+                    } else if !is_worker && !still_busy && stop_reason != "cancelled" {
+                        self.toast(format!("后台会话「{title}」已完成回复"), false);
+                    }
                 }
-                self.on_worker_turn_finished(&slot_key, &stop_reason, None);
                 self.dispatch_background_queued_prompts();
             }
             AcpEvent::PromptRejected { prompt_id, message } => {
+                let mut still_busy = false;
                 if is_fg {
                     self.handle_prompt_rejected(prompt_id, message.clone());
+                    still_busy = self.busy;
                 } else if let Some(slot) = self.parallel_sessions.get_mut(&slot_key) {
                     slot.reject_prompt(prompt_id, message.clone());
+                    still_busy = slot.busy;
                 }
-                self.on_worker_turn_finished(&slot_key, "rejected", Some(&message));
+                if is_worker && !still_busy {
+                    self.on_worker_turn_finished(&slot_key, "rejected", Some(&message));
+                }
                 self.dispatch_background_queued_prompts();
             }
             AcpEvent::ConfigUpdated(opts) => {
                 self.on_worker_config_updated(&slot_key, is_fg, opts);
+            }
+            AcpEvent::HostConfigReloaded => {
+                self.completion_cache.invalidate();
+            }
+            AcpEvent::SystemPromptSnapshot(snapshot) => {
+                self.route_prompt_snapshot(backend_id, snapshot);
+            }
+            AcpEvent::SessionTreeSnapshot(_) => {}
+            AcpEvent::SessionTreeNavigated(_) => {}
+            AcpEvent::BtwDelta {
+                btw_id,
+                text,
+                is_thought,
+                ..
+            } => {
+                if is_fg {
+                    self.handle_btw_delta(btw_id, text, is_thought);
+                }
+            }
+            AcpEvent::BtwFinished {
+                btw_id,
+                usage,
+                error,
+                cancelled,
+                ..
+            } => {
+                if is_fg {
+                    self.handle_btw_finished(btw_id, usage, error, cancelled);
+                }
             }
             AcpEvent::Error(msg) => {
                 self.on_worker_error(&slot_key, is_fg, msg);
@@ -122,7 +264,7 @@ impl App {
     }
 
     /// 采集 Worker 流式工具调用次数与最近动作摘要，供侧栏单行心跳与结构化契约使用。
-    fn record_worker_update_telemetry(
+    pub(super) fn record_worker_update_telemetry(
         &mut self,
         slot_key: &str,
         is_fg: bool,
@@ -181,22 +323,20 @@ impl App {
         modes: Vec<ModeInfo>,
         current_mode: Option<String>,
         current_model_name: Option<String>,
+        is_load: bool,
     ) {
-        // 1. 将会话 ID 与能力列表写入前台或后台 Worker 槽位
+        // 1. 将会话 ID 与能力列表写入前台或后台 Worker/独立后端槽位
         let (req_model, req_effort, req_mode, opts_ref, modes_ref) = if is_fg {
             self.connecting = false;
+            self.pending_resume = None;
             self.transcript.session_id = Some(session_id.clone());
-            if !config_options.is_empty() {
-                self.config_options = config_options;
-            }
-            if !modes.is_empty() {
-                self.modes = modes;
-            }
-            if let Some(m) = current_mode {
-                self.current_mode = m;
-            }
-            if let Some(name) = current_model_name {
-                self.fallback_model_name = name;
+            self.config_options = config_options;
+            self.modes = modes;
+            self.current_mode = current_mode.unwrap_or_else(|| "default".into());
+            self.fallback_model_name = current_model_name.unwrap_or_else(|| "—".into());
+            if is_load {
+                self.transcript.collapse_completed_turns();
+                self.auto_follow = true;
             }
             let w = self.active_worker.as_ref();
             (
@@ -208,19 +348,15 @@ impl App {
             )
         } else if let Some(slot) = self.parallel_sessions.get_mut(slot_key) {
             slot.connecting = false;
+            slot.pending_resume = None;
             slot.session_id = session_id.clone();
             slot.transcript.session_id = Some(session_id.clone());
-            if !config_options.is_empty() {
-                slot.config_options = config_options;
-            }
-            if !modes.is_empty() {
-                slot.modes = modes;
-            }
-            if let Some(m) = current_mode {
-                slot.current_mode = m;
-            }
-            if let Some(name) = current_model_name {
-                slot.fallback_model_name = name;
+            slot.config_options = config_options;
+            slot.modes = modes;
+            slot.current_mode = current_mode.unwrap_or_else(|| "default".into());
+            slot.fallback_model_name = current_model_name.unwrap_or_else(|| "—".into());
+            if is_load {
+                slot.transcript.collapse_completed_turns();
             }
             let w = slot.worker.as_ref();
             (
@@ -326,8 +462,17 @@ impl App {
         opts: Vec<ConfigOption>,
     ) {
         let ready_now = if is_fg {
-            if !opts.is_empty() {
+            let had_opts = !opts.is_empty();
+            if had_opts {
                 self.config_options = opts;
+            }
+            if had_opts && let Some(followup) = self.pending_model_config_followup.take() {
+                let label = if followup.model_label.trim().is_empty() {
+                    followup.target_model
+                } else {
+                    followup.model_label
+                };
+                self.open_post_model_config(&label);
             }
             if let Some(w) = &mut self.active_worker {
                 w.pending_config_acks = w.pending_config_acks.saturating_sub(1);
@@ -353,7 +498,7 @@ impl App {
         }
     }
 
-    fn on_worker_permission_requested(
+    pub(super) fn on_worker_permission_requested(
         &mut self,
         backend_id: u64,
         slot_key: &str,
@@ -407,13 +552,24 @@ impl App {
             }
             PermissionDecision::Ask => {
                 let req_title = req.title.clone();
+                let req_for_wechat = req.clone();
                 if is_fg {
+                    let worker_label = self
+                        .active_worker
+                        .as_ref()
+                        .map(|w| format!("Worker [{}]", w.name));
                     self.permission = Some((req, 0));
+                    self.permission_detail_scroll = 0;
                     if let Some(w) = &mut self.active_worker {
                         w.waiting_approval_since = Some(Instant::now());
                         w.approval_alerted = false;
                         w.current_action = Some(format!("待审: {req_title}"));
                     }
+                    self.notify_wechat_permission_for_slot(
+                        None,
+                        worker_label.as_deref(),
+                        &req_for_wechat,
+                    );
                 } else if let Some(slot) = self.parallel_sessions.get_mut(slot_key) {
                     let name = slot.display_title();
                     slot.permission = Some((req, 0));
@@ -425,6 +581,11 @@ impl App {
                     self.toast(
                         format!("Worker [{name}] 等待权限审批，按 Alt+1..9 或点击右侧栏处理"),
                         false,
+                    );
+                    self.notify_wechat_permission_for_slot(
+                        Some(slot_key),
+                        Some(&format!("Worker [{name}]")),
+                        &req_for_wechat,
                     );
                 }
             }
@@ -471,7 +632,9 @@ impl App {
         reason: String,
     ) {
         self.workers.backend_to_slot.remove(&backend_id);
+        self.workers.backend_info.remove(&backend_id);
         self.workers.clients.remove(&backend_id);
+        let wid = self.slot_worker_id(slot_key);
         let already_closed = if is_fg {
             self.active_worker.as_ref().is_some_and(|w| w.closed)
         } else {
@@ -513,15 +676,15 @@ impl App {
                 w.last_error = Some(reason.clone());
             }
         }
-        if let Some(wid) = parse_worker_slot_key(slot_key) {
+        if let Some(wid) = wid {
             self.workers.resolve_waiters(
-                wid,
+                &wid,
                 WorkerRpcResponse::Err {
                     message: format!("Worker {wid} 后端断开连接: {reason}"),
                 },
             );
+            self.check_barrier_waiters();
         }
-        self.check_barrier_waiters();
     }
 
     fn record_worker_notice(&mut self, slot_key: &str, is_fg: bool, msg: String, is_error: bool) {
@@ -553,91 +716,4 @@ impl App {
             self.dispatch_background_queued_prompts();
         }
     }
-}
-
-/// 在 ACP `config_options` 中按精确或子串匹配目标配置值（如 `model` 或 `thought_level`）。
-///
-/// 参数:
-/// - `opts`: ACP 返回的配置项列表
-/// - `target_kind`: 目标配置类别/ID（`"model"` 或 `"thought_level"`）
-/// - `query`: 用户输入的 ID 或名称关键词
-///
-/// 返回:
-/// - `Ok((config_id, resolved_value, already_active))` 或带可选值列表的 `Err`
-fn resolve_config_value(
-    opts: &[ConfigOption],
-    target_kind: &str,
-    query: &str,
-) -> Result<(String, String, bool), String> {
-    let q = query.trim();
-    let q_lower = q.to_ascii_lowercase();
-    let Some(opt) = opts.iter().find(|c| {
-        c.id == target_kind
-            || c.category == target_kind
-            || (target_kind == "thought_level" && c.id == "reasoning_effort")
-    }) else {
-        return Ok((target_kind.to_string(), q.to_string(), false));
-    };
-
-    if opt.options.is_empty() {
-        let same = opt.current_value.eq_ignore_ascii_case(q);
-        return Ok((opt.id.clone(), q.to_string(), same));
-    }
-    // 1. 优先精确匹配 value 或 name
-    if let Some(c) = opt
-        .options
-        .iter()
-        .find(|o| o.value.eq_ignore_ascii_case(q) || o.name.eq_ignore_ascii_case(q))
-    {
-        return Ok((
-            opt.id.clone(),
-            c.value.clone(),
-            opt.current_value == c.value,
-        ));
-    }
-    // 2. 其次按子串模糊匹配 value 或 name
-    if let Some(c) = opt.options.iter().find(|o| {
-        o.value.to_ascii_lowercase().contains(&q_lower)
-            || o.name.to_ascii_lowercase().contains(&q_lower)
-    }) {
-        return Ok((
-            opt.id.clone(),
-            c.value.clone(),
-            opt.current_value == c.value,
-        ));
-    }
-    let choices: Vec<String> = opt
-        .options
-        .iter()
-        .map(|o| {
-            if o.name.is_empty() || o.name == o.value {
-                o.value.clone()
-            } else {
-                format!("{} ({})", o.value, o.name)
-            }
-        })
-        .collect();
-    Err(format!(
-        "目标 ACP 后端未找到 {target_kind}='{q}'，可选项: {}",
-        choices.join(", ")
-    ))
-}
-
-fn resolve_mode_id(modes: &[ModeInfo], query: &str) -> Option<String> {
-    let q = query.trim();
-    if q.is_empty() {
-        return None;
-    }
-    let q_lower = q.to_ascii_lowercase();
-    modes
-        .iter()
-        .find(|m| m.id.eq_ignore_ascii_case(q) || m.name.eq_ignore_ascii_case(q))
-        .or_else(|| {
-            modes.iter().find(|m| {
-                m.id.to_ascii_lowercase().contains(&q_lower)
-                    || m.name.to_ascii_lowercase().contains(&q_lower)
-            })
-        })
-        .map(|m| m.id.clone())
-        .or_else(|| Some(q.to_string()))
 }

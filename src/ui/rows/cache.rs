@@ -1,7 +1,7 @@
 //! 【渲染缓存】【有界 LRU 缓存】为 Markdown 渲染结果、思考折行、Myers Diff 与本地读取预览文件
 //! 提供基于内容哈希、文件 mtime 与访问代际（LRU）的有界缓存，消除 512 条清空悬崖与每帧深拷贝。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -22,6 +22,7 @@ const MAX_CACHED_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Hash, PartialEq, Eq, Clone)]
 struct CacheKey {
+    scope: u64,
     entry_id: u64,
     width: u16,
     theme_revision: u64,
@@ -48,11 +49,23 @@ struct CachedReadFile {
     lines: Option<Arc<Vec<String>>>,
 }
 
+/// 思考正文折行缓存项：保留单行文本以及软折行无损复制元信息。
+#[derive(Debug, Clone)]
+pub struct WrappedThoughtLine {
+    pub text: String,
+    pub join_previous: bool,
+    pub wrap_core_width: u16,
+    pub wrap_trailing_ws: linebreak::SoftWrapSpace,
+}
+
 /// 渲染帧间复用的时间线多级有界 LRU 缓存。
 pub struct MdCache {
+    scope: u64,
+    focus: Option<(u64, usize)>,
+    source_modes: HashMap<(u64, u64), HashSet<usize>>,
     clock: u64,
     entries: HashMap<CacheKey, CachedEntry<MdRenderResult>>,
-    thoughts: HashMap<ThoughtCacheKey, CachedEntry<Vec<String>>>,
+    thoughts: HashMap<ThoughtCacheKey, CachedEntry<Vec<WrappedThoughtLine>>>,
     diffs: HashMap<(u64, usize), CachedEntry<Arc<diff::ComputedDiff>>>,
     read_files: HashMap<String, CachedReadFile>,
 }
@@ -61,12 +74,57 @@ impl MdCache {
     /// 创建空的多级渲染缓存。
     pub fn new() -> Self {
         Self {
+            scope: 0,
+            focus: None,
+            source_modes: HashMap::new(),
             clock: 0,
             entries: HashMap::new(),
             thoughts: HashMap::new(),
             diffs: HashMap::new(),
             read_files: HashMap::new(),
         }
+    }
+
+    /// 【终端】【预览隔离】用当前会话 session 和子标签 worker 区分相同的消息编号。
+    pub(crate) fn set_scope(&mut self, session: Option<&str>, worker: Option<&str>) {
+        let mut h = DefaultHasher::new();
+        (session, worker).hash(&mut h);
+        let scope = h.finish();
+        if self.scope != scope {
+            self.scope = scope;
+            self.focus = None;
+        }
+    }
+
+    /// 【终端】【预览焦点】返回当前会话选中的消息编号和块编号。
+    pub(crate) fn preview_focus(&self) -> Option<(u64, usize)> {
+        self.focus
+    }
+
+    /// 【终端】【预览焦点】将键盘焦点移至 entry_id 对应的 block，不改变排版。
+    pub(crate) fn focus_preview(&mut self, entry_id: u64, block: usize) {
+        self.focus = Some((entry_id, block));
+    }
+
+    /// 【终端】【切换预览】设置消息 entry_id 中 block 的源码模式，清除该消息各宽度的旧排版。
+    pub(crate) fn set_source(&mut self, entry_id: u64, block: usize, source: bool) {
+        self.focus_preview(entry_id, block);
+        let key = (self.scope, entry_id);
+        if source {
+            if self.source_modes.len() >= MD_CACHE_MAX && !self.source_modes.contains_key(&key)
+                && let Some(old) = self.source_modes.keys().copied().min_by_key(|k| (k.0 == self.scope, k.1))
+            {
+                self.source_modes.remove(&old);
+                self.entries.retain(|k, _| (k.scope, k.entry_id) != old);
+            }
+            self.source_modes.entry(key).or_default().insert(block);
+        } else if let Some(modes) = self.source_modes.get_mut(&key) {
+            modes.remove(&block);
+            if modes.is_empty() {
+                self.source_modes.remove(&key);
+            }
+        }
+        self.entries.retain(|k, _| (k.scope, k.entry_id) != key);
     }
 
     fn next_tick(&mut self) -> u64 {
@@ -131,6 +189,7 @@ impl MdCache {
     /// - 已渲染的 `MdRenderResult` 引用
     pub fn render(&mut self, entry_id: u64, text: &str, width: u16) -> &MdRenderResult {
         let key = CacheKey {
+            scope: self.scope,
             entry_id,
             width,
             theme_revision: theme::revision(),
@@ -150,7 +209,9 @@ impl MdCache {
         slot.last_used = tick;
         if slot.fingerprint != fp {
             slot.fingerprint = fp;
-            slot.value = markdown::render_rich(text, width);
+            let empty = HashSet::new();
+            let modes = self.source_modes.get(&(self.scope, entry_id)).unwrap_or(&empty);
+            slot.value = markdown::preview::render(text, width, modes);
         }
         &slot.value
     }
@@ -163,8 +224,13 @@ impl MdCache {
     /// - `inner_w`: 可用列宽
     ///
     /// 返回:
-    /// - 折行后的字符串切片
-    pub fn wrap_thought(&mut self, entry_id: u64, trimmed: &str, inner_w: usize) -> &[String] {
+    /// - 折行后的 `WrappedThoughtLine` 切片
+    pub fn wrap_thought(
+        &mut self,
+        entry_id: u64,
+        trimmed: &str,
+        inner_w: usize,
+    ) -> &[WrappedThoughtLine] {
         let key = ThoughtCacheKey {
             entry_id,
             width: u16::try_from(inner_w).unwrap_or(u16::MAX),
@@ -185,8 +251,17 @@ impl MdCache {
             let mut wrapped = Vec::new();
             for raw_line in clean.lines() {
                 let cells: Vec<&str> = raw_line.graphemes(true).collect();
-                for range in linebreak::lines(&cells, inner_w) {
-                    wrapped.push(cells[range].concat());
+                let ranges = linebreak::lines(&cells, inner_w);
+                let total = ranges.len();
+                for (wrap_idx, range) in ranges.into_iter().enumerate() {
+                    let (wrap_core_width, wrap_trailing_ws) =
+                        linebreak::soft_wrap_tail(&cells[range.clone()], wrap_idx + 1 < total);
+                    wrapped.push(WrappedThoughtLine {
+                        text: cells[range].concat(),
+                        join_previous: wrap_idx > 0,
+                        wrap_core_width,
+                        wrap_trailing_ws,
+                    });
                 }
             }
             slot.fingerprint = fp;

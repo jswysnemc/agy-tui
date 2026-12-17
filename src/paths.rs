@@ -7,6 +7,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 const APP_DIR_NAME: &str = "agy-tui";
+const LEGACY_AGY_TUI_DIR_NAME: &str = "agy-tui";
 const LEGACY_APP_DIR_NAME: &str = "litemiyu-acp";
 
 /// 返回用户偏好配置文件路径。
@@ -50,10 +51,13 @@ pub fn wechat_inbound_dir() -> PathBuf {
 /// 按优先级返回旧版配置文件候选路径（仅用于首次升级时的只读兼容迁移，不再写入）。
 ///
 /// 返回:
-/// - 依次包含旧版独立目录 `litemiyu-acp/prefs.json` 与早期 `~/.gemini/litemiyu-acp.json`
+/// - 依次包含旧版 `agy-tui/prefs.json`、`litemiyu-acp/prefs.json` 与 `~/.gemini/litemiyu-acp.json`
 pub fn legacy_prefs_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    // 1. 优先检查更名之前的独立配置目录 litemiyu-acp/prefs.json
+    // 1. 优先检查更名之前的 agy-tui/prefs.json 与 litemiyu-acp/prefs.json
+    if let Some(dir) = config_dir_for(LEGACY_AGY_TUI_DIR_NAME) {
+        paths.push(dir.join("prefs.json"));
+    }
     if let Some(dir) = config_dir_for(LEGACY_APP_DIR_NAME) {
         paths.push(dir.join("prefs.json"));
     }
@@ -121,6 +125,53 @@ pub fn rendered_media_dir() -> PathBuf {
         .map(|d| d.join("rendered"))
         .unwrap_or_else(|| std::env::temp_dir().join(APP_DIR_NAME).join("rendered"))
 }
+
+
+
+#[cfg(test)]
+thread_local! {
+    static TEST_KERNEL_MODELS_PATH: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 测试专用：为当前线程覆盖内核配置文件路径。
+#[cfg(test)]
+pub fn set_test_kernel_models_path(path: Option<PathBuf>) {
+    TEST_KERNEL_MODELS_PATH.with(|slot| *slot.borrow_mut() = path);
+}
+
+/// 返回旧版 `models.json` 配置文件路径（用于兼容回退读取历史 ACP 配置）。
+///
+/// 返回:
+/// - Unix: `$XDG_CONFIG_HOME/agy-tui/models.json` 或 `~/.config/agy-tui/models.json`
+/// - Windows: `%APPDATA%\agy-tui\models.json`
+pub fn kernel_models_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = TEST_KERNEL_MODELS_PATH.with(|slot| slot.borrow().clone()) {
+        return Some(path);
+    }
+    config_dir().map(|d| d.join("models.json"))
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 /// 折叠用户主目录前缀为 `~`（仅匹配完整路径边界，避免误替换相似前缀）。
 ///
@@ -344,6 +395,26 @@ fn percent_decode(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// 去除 Windows canonicalize 可能引入的 `\\?\` 前缀并执行跨平台路径规范化。
+pub(crate) fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(strip_windows_verbatim_prefix)
+}
+
+/// 去除 Windows canonicalize 可能引入的 `\\?\` 前缀。
+pub(crate) fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{stripped}"));
+        }
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
 fn config_dir() -> Option<PathBuf> {
     config_dir_for(APP_DIR_NAME)
 }
@@ -375,7 +446,7 @@ fn cache_dir() -> Option<PathBuf> {
     )
 }
 
-fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .filter(|s| !s.is_empty())

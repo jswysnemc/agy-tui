@@ -1,7 +1,7 @@
 //! 模态选择器、权限审批抽屉、代理提问表单与输入补全浮层的鼠标交互分发。
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-use serde_json::json;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::clipboard;
 use crate::completion::CompletionKind;
@@ -21,6 +21,13 @@ impl App {
     /// - `Some(redraw)` 表示事件已被浮层消费（`redraw` 指示是否需要重绘）
     /// - `None` 表示当前无活跃浮层拦截，交由主界面鼠标逻辑继续处理
     pub(super) fn handle_overlay_mouse(&mut self, mouse: MouseEvent) -> Option<bool> {
+        if self.inspecting_context() {
+            self.context_mouse(mouse);
+            return Some(true);
+        }
+        if self.prompt_viewer.is_some() {
+            return Some(self.handle_prompt_viewer_mouse(mouse));
+        }
         if self.wechat.login_overlay.is_some() {
             // 微信扫码模态层全量拦截鼠标事件，防止点击/拖拽/滚轮穿透到底层对话与侧栏
             let changed = self.selection.take().is_some() || self.hover != HoverTarget::None;
@@ -29,8 +36,45 @@ impl App {
             self.hover = HoverTarget::None;
             return Some(changed);
         }
+        if self.model_config_modal.is_some() {
+            return Some(self.handle_model_config_mouse(mouse));
+        }
+        if self.acp_config_modal.is_some() {
+            return Some(self.handle_acp_config_mouse(mouse));
+        }
+        if self.usage_modal.is_some() {
+            return Some(self.handle_usage_modal_mouse(mouse));
+        }
+        if self.btw_modal.is_some() {
+            return Some(self.handle_btw_mouse(mouse));
+        }
         if self.picker.is_some() {
             return Some(self.handle_picker_mouse(mouse));
+        }
+        if self
+            .last_hits
+            .footer
+            .hit_chip(mouse.column, mouse.row)
+            .is_some_and(|chip| {
+                matches!(
+                    chip,
+                    crate::ui::FooterChip::PersonalInbox | crate::ui::FooterChip::PersonalBots
+                )
+            })
+        {
+            return None;
+        }
+        if self.child_tabs.active.is_some() {
+            if self.child_waiting()
+                && rect_contains(
+                    self.last_hits.overlay.permission.area,
+                    mouse.column,
+                    mouse.row,
+                )
+            {
+                return self.with_child_permission(|app| app.handle_permission_mouse(mouse));
+            }
+            return None;
         }
         if self.permission.is_some() {
             return self.handle_permission_mouse(mouse);
@@ -171,114 +215,6 @@ impl App {
         }
     }
 
-    /// 处理底部权限审批抽屉的鼠标悬停、底栏按钮、单击确认与抽屉内滚轮切换。
-    fn handle_permission_mouse(&mut self, mouse: MouseEvent) -> Option<bool> {
-        let col = mouse.column;
-        let row = mouse.row;
-        let hits = self.last_hits.overlay.permission.clone();
-        let in_drawer = rect_contains(hits.area, col, row);
-
-        if !in_drawer
-            && (rect_contains(self.last_hits.sidebar.area, col, row)
-                || matches!(
-                    mouse.kind,
-                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                ))
-        {
-            return None;
-        }
-
-        let footer_hit = hits
-            .footer_actions
-            .iter()
-            .find(|(rect, _)| rect_contains(*rect, col, row))
-            .map(|(_, a)| *a);
-
-        let redraw = match mouse.kind {
-            MouseEventKind::ScrollUp => {
-                self.hover = HoverTarget::None;
-                if let Some((req, sel)) = &mut self.permission
-                    && !req.options.is_empty()
-                {
-                    let len = req.options.len();
-                    *sel = if *sel == 0 { len - 1 } else { *sel - 1 };
-                    return Some(true);
-                }
-                false
-            }
-            MouseEventKind::ScrollDown => {
-                self.hover = HoverTarget::None;
-                if let Some((req, sel)) = &mut self.permission
-                    && !req.options.is_empty()
-                {
-                    *sel = (*sel + 1) % req.options.len();
-                    return Some(true);
-                }
-                false
-            }
-            MouseEventKind::Moved | MouseEventKind::Down(MouseButton::Left) => {
-                let next_hover = footer_hit.map_or(HoverTarget::None, HoverTarget::OverlayAction);
-                let hover_changed = next_hover != self.hover;
-                self.hover = next_hover;
-                let mut sel_changed = false;
-                if let Some((_, idx)) = hits
-                    .options
-                    .iter()
-                    .find(|(rect, _)| rect_contains(*rect, col, row))
-                    && let Some((_, sel)) = &mut self.permission
-                    && *sel != *idx
-                {
-                    *sel = *idx;
-                    sel_changed = true;
-                }
-                hover_changed || sel_changed
-            }
-            MouseEventKind::Up(MouseButton::Left) => {
-                self.hover = HoverTarget::None;
-                if let Some(action) = footer_hit {
-                    match action {
-                        OverlayFooterAction::Confirm => {
-                            let opt_id = self
-                                .permission
-                                .as_ref()
-                                .and_then(|(req, sel)| req.options.get(*sel))
-                                .map(|o| o.option_id.clone());
-                            self.answer_permission(opt_id);
-                        }
-                        OverlayFooterAction::Close => {
-                            let opt_id = self
-                                .permission
-                                .as_ref()
-                                .and_then(|(req, _)| {
-                                    req.options.iter().find(|o| o.kind.contains("reject"))
-                                })
-                                .map(|o| o.option_id.clone());
-                            self.answer_permission(opt_id);
-                        }
-                        _ => {}
-                    }
-                    return Some(true);
-                }
-                if let Some((_, idx)) = hits
-                    .options
-                    .iter()
-                    .find(|(rect, _)| rect_contains(*rect, col, row))
-                {
-                    let opt_id = self
-                        .permission
-                        .as_ref()
-                        .and_then(|(req, _)| req.options.get(*idx))
-                        .map(|o| o.option_id.clone());
-                    self.answer_permission(opt_id);
-                    return Some(true);
-                }
-                false
-            }
-            _ => false,
-        };
-        Some(redraw)
-    }
-
     /// 处理 `elicitation/create` 代理提问表单抽屉的鼠标悬停、底栏按钮、页签切题与选项点击。
     fn handle_elicitation_mouse(&mut self, mouse: MouseEvent) -> Option<bool> {
         let col = mouse.column;
@@ -339,18 +275,16 @@ impl App {
                 hover_changed || sel_changed
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                let cleared_drag = self.dragging
+                    || self.dragging_scrollbar
+                    || self.selection.take().is_some();
+                self.dragging = false;
+                self.dragging_scrollbar = false;
                 self.hover = HoverTarget::None;
                 if let Some(action) = footer_hit {
                     match action {
                         OverlayFooterAction::Confirm => {
-                            let is_url = self.elicitation.as_ref().is_some_and(|s| {
-                                s.req.mode == "url" || s.req.fields.is_empty()
-                            });
-                            if is_url {
-                                self.answer_elicitation("accept", Some(json!({})));
-                            } else {
-                                self.try_submit_elicitation();
-                            }
+                            self.handle_elicitation_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
                         }
                         OverlayFooterAction::OpenUrl => {
                             if let Some(url) = self
@@ -359,24 +293,31 @@ impl App {
                                 .and_then(|s| s.req.url.clone())
                             {
                                 clipboard::open_target(&url);
-                                self.toast("已在浏览器打开确认链接", false);
+                                let msg = crate::i18n::t(self.tool_labels, "已在浏览器打开确认链接", "Opened verification URL in browser");
+                                self.toast(msg, false);
                             }
                         }
                         OverlayFooterAction::Close => {
-                            self.answer_elicitation("cancel", None);
+                            self.handle_elicitation_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
                         }
                         _ => {}
                     }
                     return Some(true);
                 }
+                if hits.review_tab.is_some_and(|r| rect_contains(r, col, row))
+                    && let Some(state) = &mut self.elicitation
+                {
+                    state.show_step(state.req.fields.len());
+                    return Some(true);
+                }
                 if let Some((_, tab_idx)) = hits
                     .tabs
                     .iter()
+                    .chain(&hits.review_rows)
                     .find(|(rect, _)| rect_contains(*rect, col, row))
                     && let Some(state) = &mut self.elicitation
-                    && *tab_idx < state.req.fields.len()
                 {
-                    state.active_field = *tab_idx;
+                    state.show_step(*tab_idx);
                     return Some(true);
                 }
                 if let Some((_, opt_idx, is_other)) = hits
@@ -395,10 +336,11 @@ impl App {
                         .and_then(|s| s.req.url.clone())
                 {
                     clipboard::open_target(&url);
-                    self.toast("已在浏览器打开确认链接", false);
+                    let msg = crate::i18n::t(self.tool_labels, "已在浏览器打开确认链接", "Opened verification URL in browser");
+                    self.toast(msg, false);
                     return Some(true);
                 }
-                false
+                cleared_drag
             }
             _ => false,
         };
@@ -423,6 +365,16 @@ impl App {
         let Some(state) = &mut self.elicitation else {
             return false;
         };
+        if let Some(scroll) = &mut state.review_scroll {
+            let next = if down {
+                (*scroll + 2).min(max_scroll)
+            } else {
+                scroll.saturating_sub(2)
+            };
+            let changed = next != *scroll;
+            *scroll = next;
+            return changed;
+        }
         let Some(ans) = state.answers.get_mut(state.active_field) else {
             return false;
         };
@@ -453,7 +405,7 @@ impl App {
         let Some(ans) = state.answers.get_mut(state.active_field) else {
             return false;
         };
-        if ans.editing_text {
+        if ans.editing_text || state.review_scroll.is_some() {
             return false;
         }
         let opt_len = match &field.kind {
@@ -489,13 +441,15 @@ impl App {
         let in_input = rect_contains(self.last_hits.input_area, col, row);
 
         if !in_menu {
-            if matches!(self.hover, HoverTarget::OverlayAction(_)) {
-                self.hover = HoverTarget::None;
-            }
             if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) && !in_input {
                 self.completion_dismissed_text = Some(self.editor.text().to_string());
                 self.completion_selected = 0;
+                if matches!(self.hover, HoverTarget::OverlayAction(_)) {
+                    self.hover = HoverTarget::None;
+                }
+                return Some(true);
             }
+            // 不在离开时提前吞掉 OverlayAction 悬停状态，交由 handle_mouse 统一 diff 确保清除后立刻重绘
             return None;
         }
 
@@ -545,7 +499,15 @@ impl App {
                     match action {
                         OverlayFooterAction::AcceptCompletion => {
                             let idx = self.completion_selected.min(len - 1);
-                            self.accept_completion_item(&menu, idx);
+                            if menu.kind == CompletionKind::Command {
+                                let _ = self.handle_command_completion_key(
+                                    &menu,
+                                    idx,
+                                    crossterm::event::KeyCode::Tab,
+                                );
+                            } else {
+                                self.accept_completion_item(&menu, idx);
+                            }
                         }
                         OverlayFooterAction::Close => {
                             self.completion_dismissed_text = Some(self.editor.text().to_string());
@@ -570,19 +532,12 @@ impl App {
     }
 
     fn accept_completion_item(&mut self, menu: &crate::completion::CompletionMenu, idx: usize) {
-        if let Some(item) = menu.items.get(idx) {
-            match menu.kind {
-                CompletionKind::Command => {
-                    let cmd = item
-                        .command_name
-                        .as_deref()
-                        .map(|n| format!("/{n}"))
-                        .unwrap_or_else(|| item.label.clone());
-                    self.editor.clear();
-                    self.completion_selected = 0;
-                    self.submit_text(cmd);
-                }
-                CompletionKind::Skill | CompletionKind::File => {
+        match menu.kind {
+            CompletionKind::Command => {
+                self.accept_command_completion_click(menu, idx);
+            }
+            CompletionKind::Skill | CompletionKind::File => {
+                if let Some(item) = menu.items.get(idx) {
                     self.editor
                         .replace_before_cursor(menu.replace_start, &item.insert_text);
                     self.completion_selected = 0;
@@ -607,6 +562,11 @@ impl App {
             return false;
         };
 
+        use crate::ui::rows::InlineAction;
+        if let InlineAction::CopySource { block } = btn.action {
+            self.copy_preview_source(entry_id, block);
+            return true;
+        }
         // 1. 固定视口起点，避免展开或收起时将当前阅读位置推离屏幕
         if self.auto_follow {
             self.scroll = self
@@ -620,6 +580,11 @@ impl App {
 
         // 2. 按按钮语义执行对应操作
         match btn.action {
+            InlineAction::Preview { block, source } => {
+                self.md_cache.set_source(entry_id, block, source);
+                self.hover = crate::ui::HoverTarget::PreviewRow(row);
+            }
+            InlineAction::CopySource { .. } => unreachable!(),
             crate::ui::rows::InlineAction::RevealStep { section, step } => {
                 self.transcript.reveal_fold_by(entry_id, section, step, false);
             }

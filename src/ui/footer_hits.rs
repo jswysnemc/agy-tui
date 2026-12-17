@@ -8,7 +8,11 @@ pub enum FooterChip {
     Model,
     Effort,
     Mode,
+    QueueMode,
     Queue,
+    Goal,
+    PersonalInbox,
+    PersonalBots,
 }
 
 /// 底部单行状态栏全部鼠标命中热区快照。
@@ -18,7 +22,11 @@ pub struct FooterHits {
     pub model: Rect,
     pub effort: Rect,
     pub mode: Rect,
+    pub queue_mode: Rect,
     pub queue: Rect,
+    pub goal: Rect,
+    pub personal_inbox: Rect,
+    pub personal_bots: Rect,
 }
 
 impl FooterHits {
@@ -45,8 +53,16 @@ impl FooterHits {
             Some(FooterChip::Effort)
         } else if contains(self.mode) {
             Some(FooterChip::Mode)
+        } else if contains(self.queue_mode) {
+            Some(FooterChip::QueueMode)
         } else if contains(self.queue) {
             Some(FooterChip::Queue)
+        } else if contains(self.goal) {
+            Some(FooterChip::Goal)
+        } else if contains(self.personal_bots) {
+            Some(FooterChip::PersonalBots)
+        } else if contains(self.personal_inbox) {
+            Some(FooterChip::PersonalInbox)
         } else {
             None
         }

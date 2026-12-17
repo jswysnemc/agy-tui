@@ -14,7 +14,7 @@ use crate::sanitize;
 use crate::theme;
 use crate::transcript::{QuestionAnswer, QuestionRecord, Transcript};
 
-use super::{RenderRow, RowAction, RowCopyMeta, SPINNER, ToolLabelStyle};
+use super::{RenderRow, RowAction, RowCopyMeta, ToolLabelStyle};
 
 /// 构建向用户提问工具的时间线渲染行（默认展开展示全部问题、说明与用户回答，不截断）。
 ///
@@ -29,7 +29,7 @@ use super::{RenderRow, RowAction, RowCopyMeta, SPINNER, ToolLabelStyle};
 /// - `output`: 工具输出文本（历史回放兜底解析）
 /// - `expanded`: 当前是否展开细则
 /// - `width`: 正文区可用列宽
-/// - `tick`: 动画帧计数
+/// - `elapsed_ms`: 应用运行时长（毫秒）
 /// - `tool_labels`: 中英文语义标签风格
 /// - `out`: 目标渲染行列表
 #[allow(clippy::too_many_arguments)]
@@ -44,7 +44,7 @@ pub(super) fn build_question_tool(
     output: &str,
     expanded: bool,
     width: u16,
-    tick: usize,
+    elapsed_ms: u64,
     tool_labels: ToolLabelStyle,
     out: &mut Vec<RenderRow>,
 ) {
@@ -56,8 +56,14 @@ pub(super) fn build_question_tool(
         });
 
     let effective_cancelled = record.as_ref().is_some_and(|r| r.cancelled)
-        || matches!(status.trim().to_ascii_lowercase().as_str(), "cancelled" | "canceled");
-    let is_error = matches!(status.trim().to_ascii_lowercase().as_str(), "failed" | "error");
+        || matches!(
+            status.trim().to_ascii_lowercase().as_str(),
+            "cancelled" | "canceled"
+        );
+    let is_error = matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "failed" | "error"
+    );
     let is_pending = record.as_ref().is_some_and(|r| r.pending)
         || (!effective_cancelled
             && !is_error
@@ -71,13 +77,13 @@ pub(super) fn build_question_tool(
     } else if effective_cancelled {
         ("✕", theme::warn(), theme::warn())
     } else if is_pending {
-        (SPINNER[tick % SPINNER.len()], theme::accent(), theme::accent())
+        let cell = crate::ui::motion::ask_indicator(elapsed_ms);
+        (cell.glyph, cell.style, theme::accent())
     } else {
         ("✓", theme::good(), theme::model())
     };
 
     let verb = tool_labels.tool_verb(kind, name, status);
-    let summary_detail = build_header_summary(record.as_deref(), title, tool_labels);
     let has_detail = record.is_some();
     let fold_mark = if !has_detail {
         ""
@@ -86,20 +92,51 @@ pub(super) fn build_question_tool(
     } else {
         " ▸"
     };
+    let used = 2 + verb.width() + 3 + fold_mark.width();
+    let mut rest_room = usize::from(width).saturating_sub(used).max(6);
+    // 【代理提问】【已答进度】仅在展开且有足够空间时显示答题数量，折叠态保留首题摘要
+    let progress = record
+        .as_deref()
+        .filter(|r| {
+            expanded && !is_pending && !is_error && !effective_cancelled && r.items.len() > 1
+        })
+        .and_then(|r| {
+            let done = r
+                .items
+                .iter()
+                .filter(|item| match &item.answer {
+                    QuestionAnswer::Selected(items) => !items.is_empty(),
+                    QuestionAnswer::Boolean(_) => true,
+                    QuestionAnswer::Text(s) => !s.trim().is_empty(),
+                    _ => false,
+                })
+                .count();
+            let label = match tool_labels {
+                ToolLabelStyle::Zh => format!(" · 已答 {done}/{}", r.items.len()),
+                ToolLabelStyle::Semantic => format!(" · {done}/{} answered", r.items.len()),
+            };
+            (rest_room >= label.width() + 15).then_some(label)
+        });
+    if let Some(label) = &progress {
+        rest_room -= label.width();
+    }
+    let (summary_detail, top_msg_in_header) =
+        build_header_summary(record.as_deref(), title, expanded, rest_room, tool_labels);
 
-    // 1. 卡片标题行（支持点击手动收起/展开，默认保持展开）
+    // 1. 卡片标题行（支持点击手动收起/展开，默认保持展开且避免与展开正文重复题干/说明）
     let mut header_spans = vec![
         Span::styled(format!("{icon} "), icon_style),
         Span::styled(verb.to_string(), verb_style),
     ];
     if !summary_detail.is_empty() {
-        let used = 2 + verb.width() + 3 + fold_mark.width();
-        let rest_room = usize::from(width).saturating_sub(used).max(6);
         header_spans.push(Span::styled(" · ", theme::faint()));
         header_spans.push(Span::styled(
             linebreak::clip(&summary_detail, rest_room as u16),
             theme::dim(),
         ));
+    }
+    if let Some(label) = progress {
+        header_spans.push(Span::styled(label, theme::good()));
     }
     if !fold_mark.is_empty() {
         header_spans.push(Span::styled(fold_mark, theme::faint()));
@@ -126,14 +163,22 @@ pub(super) fn build_question_tool(
 
     let inner_w = usize::from(width.saturating_sub(2)).max(8);
 
-    // 2. 顶层背景说明与可选 URL（如独立说明文案或 URL 确认请求）
+    // 2. 顶层背景说明与可选 URL（已在标题行完整呈现或与首题重复时跳过，避免重复文字）
     let top_msg = rec.message.trim();
     let dup_first = rec
         .items
         .first()
         .is_some_and(|it| it.question.trim() == top_msg);
-    if !top_msg.is_empty() && !dup_first {
-        push_rail_wrapped(entry_id, "", theme::faint(), top_msg, theme::dim(), inner_w, out);
+    if !top_msg_in_header && !top_msg.is_empty() && !dup_first {
+        push_rail_wrapped(
+            entry_id,
+            "",
+            theme::faint(),
+            top_msg,
+            theme::dim(),
+            inner_w,
+            out,
+        );
     }
     if let Some(url) = &rec.url {
         let clean_url = sanitize::sanitize_inline(url.trim());
@@ -149,11 +194,7 @@ pub(super) fn build_question_tool(
                 links: vec![(2, 2 + url_w, clean_url)],
                 buttons: Vec::new(),
                 action: RowAction::None,
-                copy_meta: RowCopyMeta {
-                    content_left: 2,
-                    decorative: false,
-                    join_previous: false,
-                },
+                copy_meta: RowCopyMeta::content(2),
             });
         }
     }
@@ -169,11 +210,7 @@ pub(super) fn build_question_tool(
                 links: Vec::new(),
                 buttons: Vec::new(),
                 action: RowAction::None,
-                copy_meta: RowCopyMeta {
-                    content_left: 2,
-                    decorative: true,
-                    join_previous: false,
-                },
+                copy_meta: RowCopyMeta::decorative_line(2),
             });
         }
         let q_prefix = match (multi, is_en) {
@@ -184,7 +221,10 @@ pub(super) fn build_question_tool(
         };
         let label_w = q_prefix.width();
         let a_base = if is_en { "A" } else { "答" };
-        let a_prefix = format!("{a_base}{}", " ".repeat(label_w.saturating_sub(a_base.width()).max(1)));
+        let a_prefix = format!(
+            "{a_base}{}",
+            " ".repeat(label_w.saturating_sub(a_base.width()).max(1))
+        );
         let sub_indent = " ".repeat(label_w);
 
         push_rail_wrapped(
@@ -197,7 +237,7 @@ pub(super) fn build_question_tool(
             out,
         );
 
-        if !item.description.trim().is_empty() {
+        if !item.description.trim().is_empty() && item.description.trim() != item.question.trim() {
             push_rail_wrapped(
                 entry_id,
                 &sub_indent,
@@ -212,12 +252,13 @@ pub(super) fn build_question_tool(
         // 等待回答态顺带列出全部候选项，便于在时间线中对照阅读
         if item.answer == QuestionAnswer::Pending && !item.options.is_empty() {
             for (opt_i, opt) in item.options.iter().enumerate() {
-                let opt_prefix = format!("{sub_indent}[{}] ", opt_i + 1);
+                let opt_prefix = format!("{sub_indent}{}. ", opt_i + 1);
+                let opt_text = localize_question_token(opt, is_en);
                 push_rail_wrapped(
                     entry_id,
                     &opt_prefix,
                     theme::faint(),
-                    opt,
+                    &opt_text,
                     theme::dim(),
                     inner_w,
                     out,
@@ -244,7 +285,11 @@ pub(super) fn build_question_tool(
             (if is_en { "Cancelled" } else { "已取消" }, theme::warn())
         } else if is_pending {
             (
-                if is_en { "Waiting for confirmation…" } else { "等待确认…" },
+                if is_en {
+                    "Waiting for confirmation…"
+                } else {
+                    "等待确认…"
+                },
                 theme::dim(),
             )
         } else {
@@ -262,11 +307,7 @@ pub(super) fn build_question_tool(
                 links: Vec::new(),
                 buttons: Vec::new(),
                 action: RowAction::None,
-                copy_meta: RowCopyMeta {
-                    content_left: 2,
-                    decorative: true,
-                    join_previous: false,
-                },
+                copy_meta: RowCopyMeta::decorative_line(2),
             });
         }
         let a_prefix = if is_en { "A " } else { "答 " };
@@ -297,11 +338,23 @@ fn render_answer_rows(
     let good_bold = theme::good().add_modifier(Modifier::BOLD);
     match answer {
         QuestionAnswer::Selected(picks) => {
-            if picks.len() <= 1 {
-                let text = picks.first().map(String::as_str).unwrap_or("");
-                push_rail_wrapped(entry_id, a_prefix, good_bold, text, theme::text(), inner_w, out);
+            let localized: Vec<String> = picks
+                .iter()
+                .map(|p| localize_question_token(p, is_en))
+                .collect();
+            if localized.len() <= 1 {
+                let text = localized.first().map(String::as_str).unwrap_or("");
+                push_rail_wrapped(
+                    entry_id,
+                    a_prefix,
+                    good_bold,
+                    text,
+                    theme::text(),
+                    inner_w,
+                    out,
+                );
             } else {
-                let joined = picks.join(" · ");
+                let joined = localized.join(if is_en { ", " } else { "、" });
                 let avail = inner_w.saturating_sub(a_prefix.width());
                 if !joined.contains('\n') && joined.width() <= avail {
                     push_rail_wrapped(
@@ -314,7 +367,7 @@ fn render_answer_rows(
                         out,
                     );
                 } else {
-                    for (p_idx, pick) in picks.iter().enumerate() {
+                    for (p_idx, pick) in localized.iter().enumerate() {
                         let lead = if p_idx == 0 {
                             a_prefix.to_string()
                         } else {
@@ -335,7 +388,15 @@ fn render_answer_rows(
             }
         }
         QuestionAnswer::Text(text) => {
-            push_rail_wrapped(entry_id, a_prefix, good_bold, text, theme::text(), inner_w, out);
+            push_rail_wrapped(
+                entry_id,
+                a_prefix,
+                good_bold,
+                text,
+                theme::text(),
+                inner_w,
+                out,
+            );
         }
         QuestionAnswer::Boolean(val) => {
             let label = match (val, is_en) {
@@ -344,11 +405,27 @@ fn render_answer_rows(
                 (true, false) => "是 (Yes)",
                 (false, false) => "否 (No)",
             };
-            push_rail_wrapped(entry_id, a_prefix, good_bold, label, theme::text(), inner_w, out);
+            push_rail_wrapped(
+                entry_id,
+                a_prefix,
+                good_bold,
+                label,
+                theme::text(),
+                inner_w,
+                out,
+            );
         }
         QuestionAnswer::Cancelled => {
             let label = if is_en { "Cancelled" } else { "已取消" };
-            push_rail_wrapped(entry_id, a_prefix, theme::warn(), label, theme::warn(), inner_w, out);
+            push_rail_wrapped(
+                entry_id,
+                a_prefix,
+                theme::warn(),
+                label,
+                theme::warn(),
+                inner_w,
+                out,
+            );
         }
         QuestionAnswer::Pending => {
             let label = if is_en {
@@ -356,7 +433,15 @@ fn render_answer_rows(
             } else {
                 "等待回答…"
             };
-            push_rail_wrapped(entry_id, a_prefix, theme::dim(), label, theme::dim(), inner_w, out);
+            push_rail_wrapped(
+                entry_id,
+                a_prefix,
+                theme::dim(),
+                label,
+                theme::dim(),
+                inner_w,
+                out,
+            );
         }
         QuestionAnswer::Unanswered => {
             if !has_raw_fallback {
@@ -376,35 +461,103 @@ fn render_answer_rows(
 }
 
 /// 生成提问卡片标题行的紧凑摘要文案。
+fn localize_question_token(raw: &str, is_en: bool) -> String {
+    if !is_en {
+        return raw.to_string();
+    }
+    if raw == "是 (Yes)" {
+        return "Yes".to_string();
+    }
+    if raw == "否 (No)" {
+        return "No".to_string();
+    }
+    if let Some(rest) = raw.strip_prefix("自定义: ") {
+        return format!("Custom: {rest}");
+    }
+    raw.to_string()
+}
+
+/// 生成提问卡片标题行摘要，并标注是否已在标题行完整呈现了顶层 `message`（避免展开正文重复）。
+///
+/// 参数:
+/// - `record`: 结构化问答记录
+/// - `fallback_title`: 工具原始标题兜底
+/// - `expanded`: 当前卡片是否处于展开态
+/// - `rest_room`: 标题行摘要区可用列宽
+/// - `tool_labels`: 中英文语义标签风格
+///
+/// 返回:
+/// - `(标题行摘要文案, 顶层 message 是否已完整展示在标题行中)`
 fn build_header_summary(
     record: Option<&QuestionRecord>,
     fallback_title: &str,
+    expanded: bool,
+    rest_room: usize,
     tool_labels: ToolLabelStyle,
-) -> String {
+) -> (String, bool) {
     if let Some(rec) = record {
         let count = rec.items.len();
-        if count > 1 {
-            let first = sanitize::sanitize_inline(&rec.items[0].question);
-            return match tool_labels {
-                ToolLabelStyle::Zh => format!("{count} 个问题 · {first}"),
-                ToolLabelStyle::Semantic => format!("{count} questions · {first}"),
-            };
-        }
-        if count == 1 {
-            return sanitize::sanitize_inline(&rec.items[0].question);
-        }
-        if !rec.message.trim().is_empty() {
-            return sanitize::sanitize_inline(&rec.message);
+        if expanded {
+            // 1. 展开多题时标题仅保留题数，正文逐题展示完整 Q1..QN，杜绝首题重复
+            if count > 1 {
+                let label = match tool_labels {
+                    ToolLabelStyle::Zh => format!("{count} 个问题"),
+                    ToolLabelStyle::Semantic => format!("{count} questions"),
+                };
+                return (label, false);
+            }
+            // 2. 展开单题时不在标题重复题干；若顶层背景说明单行完整放得下则上移至标题行
+            if count == 1 {
+                let raw_msg = rec.message.trim();
+                let first_q = rec.items[0].question.trim();
+                if !raw_msg.is_empty() && raw_msg != first_q && !raw_msg.contains('\n') {
+                    let clean_msg = sanitize::sanitize_inline(raw_msg);
+                    if !clean_msg.is_empty() && clean_msg.width() <= rest_room {
+                        return (clean_msg, true);
+                    }
+                }
+                return (String::new(), false);
+            }
+            // 3. 无结构化题目（URL/确认态）时优先单行无裁切放标题行，否则全部交由正文折行
+            let raw_msg = rec.message.trim();
+            if !raw_msg.is_empty() {
+                if !raw_msg.contains('\n') {
+                    let clean_msg = sanitize::sanitize_inline(raw_msg);
+                    if !clean_msg.is_empty() && clean_msg.width() <= rest_room {
+                        return (clean_msg, true);
+                    }
+                }
+                return (String::new(), false);
+            }
+        } else {
+            if count > 1 {
+                let first = sanitize::sanitize_inline(&rec.items[0].question);
+                let label = match tool_labels {
+                    ToolLabelStyle::Zh => format!("{count} 个问题 · {first}"),
+                    ToolLabelStyle::Semantic => format!("{count} questions · {first}"),
+                };
+                return (label, false);
+            }
+            if count == 1 {
+                return (sanitize::sanitize_inline(&rec.items[0].question), false);
+            }
+            if !rec.message.trim().is_empty() {
+                return (sanitize::sanitize_inline(&rec.message), false);
+            }
         }
     }
     let clean = sanitize::sanitize_inline(fallback_title);
     if matches!(
         clean.trim().to_ascii_lowercase().as_str(),
-        "" | "ask_question" | "askuserquestion" | "ask_user_question" | "ask user question"
+        "" | "ask_user"
+            | "ask_question"
+            | "askuserquestion"
+            | "ask_user_question"
+            | "ask user question"
     ) {
-        String::new()
+        (String::new(), false)
     } else {
-        clean
+        (clean, false)
     }
 }
 
@@ -427,15 +580,25 @@ fn push_rail_wrapped(
 
     for raw in clean.split('\n') {
         let cells: Vec<&str> = raw.graphemes(true).collect();
-        for (wrap_idx, range) in linebreak::lines(&cells, body_w).into_iter().enumerate() {
+        let ranges = linebreak::lines(&cells, body_w);
+        let total_wraps = ranges.len();
+        for (wrap_idx, range) in ranges.into_iter().enumerate() {
+            let (mut wrap_core_width, wrap_trailing_ws) =
+                linebreak::soft_wrap_tail(&cells[range.clone()], wrap_idx + 1 < total_wraps);
             let chunk = cells[range].concat();
             let mut spans = Vec::with_capacity(3);
             spans.push(Span::styled("│ ", theme::faint()));
-            if is_first_line && !prefix.is_empty() {
+            let content_left = if is_first_line && !prefix.is_empty() {
                 spans.push(Span::styled(prefix.to_string(), prefix_style));
+                wrap_core_width =
+                    wrap_core_width.saturating_add(u16::try_from(prefix_w).unwrap_or(0));
+                2
             } else if !indent.is_empty() {
                 spans.push(Span::raw(indent.clone()));
-            }
+                u16::try_from(2 + prefix_w).unwrap_or(u16::MAX)
+            } else {
+                2
+            };
             spans.push(Span::styled(chunk, text_style));
             out.push(RenderRow {
                 entry_id,
@@ -443,252 +606,14 @@ fn push_rail_wrapped(
                 links: Vec::new(),
                 buttons: Vec::new(),
                 action: RowAction::None,
-                copy_meta: RowCopyMeta {
-                    content_left: 2,
-                    decorative: false,
-                    join_previous: wrap_idx > 0,
-                },
+                copy_meta: RowCopyMeta::wrapped(
+                    content_left,
+                    wrap_idx > 0,
+                    wrap_core_width,
+                    wrap_trailing_ws,
+                ),
             });
             is_first_line = false;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
-    use serde_json::json;
-    use unicode_width::UnicodeWidthStr;
-
-    use crate::acp::{
-        AcpEvent, ElicitationField, ElicitationFieldKind, ElicitationOption, ElicitationRequest,
-        SessionUpdate,
-    };
-    use crate::app::App;
-    use crate::theme::{self, ThemePreset};
-
-    fn screen_text(term: &Terminal<TestBackend>) -> String {
-        let buf = term.backend().buffer();
-        let area = buf.area;
-        let mut out = String::new();
-        for y in 0..area.height {
-            let mut x = 0;
-            while x < area.width {
-                let sym = buf[(x, y)].symbol();
-                out.push_str(sym);
-                x += u16::try_from(sym.width()).unwrap_or(1).max(1);
-            }
-            out.push('\n');
-        }
-        out
-    }
-
-    #[test]
-    fn answering_elicitation_renders_expanded_qa_details_in_transcript_without_truncation() {
-        theme::init(ThemePreset::MiyuLavender, true);
-        let mut app = App::new(None, "/tmp/agy-tui".into(), None, true, false);
-        app.connecting = false;
-        app.busy = true;
-        app.transcript.session_id = Some("sess-qa".into());
-        app.transcript.push_user("帮我规划发布方案".into(), Vec::new());
-
-        // 1. 收到 ask_question 工具调用与 elicitation/create 请求
-        app.handle_acp_event(AcpEvent::Update {
-            session_id: "sess-qa".into(),
-            update: SessionUpdate::ToolCall {
-                call_id: "ask_qa_1".into(),
-                name: "ask_question".into(),
-                title: "Ask User Question".into(),
-                kind: "other".into(),
-                status: "in_progress".into(),
-                raw_input: None,
-                output: None,
-                diffs: Vec::new(),
-                images: Vec::new(),
-            },
-        });
-        app.handle_acp_event(AcpEvent::ElicitationRequested(ElicitationRequest {
-            rpc_id: json!(17),
-            session_id: "sess-qa".into(),
-            elicitation_id: "el-qa".into(),
-            mode: "form".into(),
-            message: "The agent has 2 questions.".into(),
-            url: None,
-            fields: vec![
-                ElicitationField {
-                    key: "q0".into(),
-                    title: "请选择目标发布环境？".into(),
-                    description: "用于确定灰度比例与回滚策略".into(),
-                    required: true,
-                    kind: ElicitationFieldKind::SingleSelect(vec![
-                        ElicitationOption {
-                            value: "prod".into(),
-                            label: "生产环境".into(),
-                            description: String::new(),
-                        },
-                        ElicitationOption {
-                            value: "Other".into(),
-                            label: "Other".into(),
-                            description: String::new(),
-                        },
-                    ]),
-                    other_key: Some("q0_other".into()),
-                    other_title: "自定义".into(),
-                },
-                ElicitationField {
-                    key: "q1".into(),
-                    title: "需要附带哪些自动化检查？".into(),
-                    description: String::new(),
-                    required: true,
-                    kind: ElicitationFieldKind::MultiSelect {
-                        options: vec![
-                            ElicitationOption {
-                                value: "unit".into(),
-                                label: "单元测试".into(),
-                                description: String::new(),
-                            },
-                            ElicitationOption {
-                                value: "lint".into(),
-                                label: "静态检查".into(),
-                                description: String::new(),
-                            },
-                        ],
-                        min_items: Some(1),
-                        max_items: None,
-                    },
-                    other_key: None,
-                    other_title: String::new(),
-                },
-            ],
-        }));
-
-        // 2. 第 1 题选自定义并输入灰度说明，第 2 题勾选两项并回车提交
-        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
-        for ch in "预发灰度5%".chars() {
-            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
-        }
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(app.elicitation.is_none());
-
-        // 3. 模拟服务端稍后回传极简 ToolCallUpdate，不应覆盖已归档的完整问答细则
-        app.handle_acp_event(AcpEvent::Update {
-            session_id: "sess-qa".into(),
-            update: SessionUpdate::ToolCallUpdate {
-                call_id: "ask_qa_1".into(),
-                name: None,
-                title: None,
-                kind: None,
-                status: Some("completed".into()),
-                raw_input: None,
-                output: Some("ok".into()),
-                diffs: Vec::new(),
-                images: Vec::new(),
-            },
-        });
-
-        let mut term = Terminal::new(TestBackend::new(100, 32)).unwrap();
-        term.draw(|f| app.render(f)).unwrap();
-        let text = screen_text(&term);
-        for expected in [
-            "提问",
-            "2 个问题",
-            "问1 请选择目标发布环境？",
-            "用于确定灰度比例与回滚策略",
-            "自定义: 预发灰度5%",
-            "问2 需要附带哪些自动化检查？",
-            "单元测试",
-            "静态检查",
-        ] {
-            assert!(
-                text.contains(expected),
-                "post-answer transcript card must render expanded Q&A detail {expected:?}:\n{text}"
-            );
-        }
-
-        // 4. 点击提问卡片标题行支持手动收起与再展开
-        let header_y = app
-            .last_hits
-            .body_rows
-            .iter()
-            .find(|(_, _, toggleable, _)| *toggleable)
-            .map(|(y, _, _, _)| *y)
-            .expect("question card header should be toggleable");
-        let click_x = app.last_hits.body.x + 2;
-        for kind in [
-            MouseEventKind::Down(MouseButton::Left),
-            MouseEventKind::Up(MouseButton::Left),
-        ] {
-            app.handle_mouse(MouseEvent {
-                kind,
-                column: click_x,
-                row: header_y,
-                modifiers: KeyModifiers::NONE,
-            });
-        }
-        term.draw(|f| app.render(f)).unwrap();
-        let collapsed = screen_text(&term);
-        assert!(
-            !collapsed.contains("预发灰度5%"),
-            "clicking header should collapse Q&A details:\n{collapsed}"
-        );
-    }
-
-    #[test]
-    fn resumed_ask_question_tool_renders_full_questions_and_long_answers_without_folding() {
-        theme::init(ThemePreset::MiyuLavender, true);
-        let mut app = App::new(None, "/tmp/agy-tui".into(), None, true, false);
-        app.connecting = false;
-        app.auto_follow = false;
-        app.transcript.session_id = Some("sess-resume-qa".into());
-        app.transcript.push_user("继续历史会话".into(), Vec::new());
-
-        // 构造 12 道问答（超过普通工具 24 行截断上限），模拟会话恢复时仅收到 ToolCall
-        let questions: Vec<_> = (0..12)
-            .map(|i| {
-                json!({
-                    "question": format!("历史确认问题第 {:02} 题", i + 1),
-                    "options": ["选项A", "选项B"]
-                })
-            })
-            .collect();
-        let mut ans_map = serde_json::Map::new();
-        for i in 0..12 {
-            ans_map.insert(format!("q{i}"), json!(format!("历史回答内容_{:02}", i + 1)));
-        }
-        app.handle_acp_event(AcpEvent::Update {
-            session_id: "sess-resume-qa".into(),
-            update: SessionUpdate::ToolCall {
-                call_id: "ask_hist_1".into(),
-                name: "ask_question".into(),
-                title: "Ask User Question".into(),
-                kind: "question".into(),
-                status: "completed".into(),
-                raw_input: Some(json!({ "questions": questions })),
-                output: Some(serde_json::Value::Object(ans_map).to_string()),
-                diffs: Vec::new(),
-                images: Vec::new(),
-            },
-        });
-
-        let mut term = Terminal::new(TestBackend::new(100, 64)).unwrap();
-        term.draw(|f| app.render(f)).unwrap();
-        let text = screen_text(&term);
-        assert!(
-            text.contains("历史确认问题第 01 题")
-                && text.contains("历史回答内容_01")
-                && text.contains("历史确认问题第 12 题")
-                && text.contains("历史回答内容_12"),
-            "resumed ask_question card must expand all 12 Q&A pairs without 24-line folding:\n{text}"
-        );
-        assert!(
-            !text.contains("剩余"),
-            "question details must never be auto-folded:\n{text}"
-        );
     }
 }

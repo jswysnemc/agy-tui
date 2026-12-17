@@ -162,8 +162,8 @@ fn build_left_spans(
             return;
         }
         let shown = if text.width() > avail {
-            if chip == Some(FooterChip::Model) {
-                linebreak::clip(text, avail.max(6) as u16)
+            if matches!(chip, Some(FooterChip::Model | FooterChip::PersonalInbox | FooterChip::PersonalBots)) {
+                linebreak::clip(text, avail as u16)
             } else {
                 return;
             }
@@ -192,25 +192,86 @@ fn build_left_spans(
                 FooterChip::Model => hits.model = rect,
                 FooterChip::Effort => hits.effort = rect,
                 FooterChip::Mode => hits.mode = rect,
+                FooterChip::QueueMode => hits.queue_mode = rect,
                 FooterChip::Queue => hits.queue = rect,
+                FooterChip::Goal => hits.goal = rect,
+                FooterChip::PersonalInbox => hits.personal_inbox = rect,
+                FooterChip::PersonalBots => hits.personal_bots = rect,
             }
         }
         left_spans.push(Span::styled(shown, style));
         used += w;
     };
 
-    push_item(view.model_label, theme::model(), Some(FooterChip::Model));
+    let lang = view.tool_labels;
+    if let Some(tab) = view.child_tabs.current() {
+        // 【子会话】【底栏】共用普通会话的排版、悬停和点击区域，配置来自当前 Worker
+        for (key, chip) in [
+            ("model", FooterChip::Model),
+            ("thought_level", FooterChip::Effort),
+        ] {
+            if let Some(opt) = tab.controls.option(key).filter(|o| !o.options.is_empty()) {
+                let text = opt
+                    .options
+                    .iter()
+                    .find(|o| o.value == opt.current_value && !o.name.is_empty())
+                    .map_or(opt.current_value.as_str(), |o| o.name.as_str());
+                let label = if text.is_empty() {
+                    opt.name.as_str()
+                } else {
+                    text
+                };
+                let budget = if chip == FooterChip::Model {
+                    (area.width / 2).max(8)
+                } else {
+                    16
+                };
+                push_item(&linebreak::clip(label, budget), theme::model(), Some(chip));
+            } else if chip == FooterChip::Model {
+                push_item(
+                    &linebreak::clip(&tab.controls.model, area.width / 2),
+                    theme::model(),
+                    None,
+                );
+            }
+        }
+        let hint = if view.permission.is_some() {
+            "等待审批"
+        } else if tab.pending_send.is_some() {
+            "正在发送"
+        } else if tab.kind == crate::app::child_tabs::ChildKind::Interactive {
+            "Enter 发送给 Worker"
+        } else {
+            "只读"
+        };
+        push_item(
+            &format!("{hint} {}", tab.worker_id.as_deref().unwrap_or_default()),
+            theme::dim(),
+            None,
+        );
+        push_item("Esc 返回", theme::faint(), None);
+        return (left_spans, used);
+    }
+    let model_shown = crate::i18n::localize_banner(view.model_label, lang);
+    push_item(&model_shown, theme::model(), Some(FooterChip::Model));
     push_item(view.effort_label, theme::dim(), Some(FooterChip::Effort));
-    push_item(view.mode_label, theme::faint(), Some(FooterChip::Mode));
+    let mode_style = if view.mode_label.eq_ignore_ascii_case("yolo") {
+        theme::warn().add_modifier(Modifier::BOLD)
+    } else if view.mode_label.eq_ignore_ascii_case("plan") {
+        theme::accent()
+    } else {
+        theme::faint()
+    };
+    push_item(view.mode_label, mode_style, Some(FooterChip::Mode));
     if view.queued_mode == QueuedMode::SendImmediately {
         push_item(
-            view.queued_mode.short_label(),
+            view.queued_mode.short_label_styled(lang),
             theme::warn(),
-            Some(FooterChip::Queue),
+            Some(FooterChip::QueueMode),
         );
     }
     if view.queued_count > 0 {
-        let q_label = format!("队列 {}", view.queued_count);
+        let q_label = crate::i18n::ui_copy::footer_queue_chip(lang, view.queued_count);
         push_item(&q_label, theme::accent(), Some(FooterChip::Queue));
     }
     if !view.background_tasks.is_empty() {
@@ -411,5 +472,15 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// 【终端界面】【收件箱入口】按待处理数 count 返回底栏标签与强调样式
+#[allow(dead_code)]
+pub(super) fn inbox_label(count: usize) -> (String, Style) {
+    if count == 0 {
+        ("Needs You".into(), theme::dim())
+    } else {
+        (format!("Needs You ({count})"), theme::warn().add_modifier(Modifier::BOLD))
     }
 }

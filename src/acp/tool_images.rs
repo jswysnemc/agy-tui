@@ -1,17 +1,24 @@
 //! ACP 工具事件图片提取器：解析内联 Base64 图像块、`file://` 图片资源及 `rawOutput` 路径。
 
+use std::path::Path;
+
 use serde_json::Value;
 
 use super::parse::decode_acp_cwd;
 use super::types::ToolImage;
 
+/// 判断路径扩展名是否属于可预览的栅格图像格式。
+pub fn is_supported_image_path(path: &str) -> bool {
+    let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+    )
+}
+
 /// 从任意 ACP `content` 节点（单对象或数组）中提取可预览图片块与本地图片资源（自动去重）。
-///
-/// 参数:
-/// - `content`: ACP `content` 字段 JSON 值
-///
-/// 返回:
-/// - 去重后的 `Vec<ToolImage>`
 pub(super) fn extract_content_images(content: &Value) -> Vec<ToolImage> {
     let mut out = Vec::new();
     let mut push_unique = |img: ToolImage| {
@@ -71,9 +78,7 @@ fn extract_single_content_image(item: &Value, push_unique: &mut impl FnMut(ToolI
             .map(String::from);
         let local = uri_or_path_to_local(uri);
         let is_img = mime.to_ascii_lowercase().starts_with("image/")
-            || local
-                .as_deref()
-                .is_some_and(crate::term_image::is_supported_image_path);
+            || local.as_deref().is_some_and(is_supported_image_path);
         if is_img && (blob.is_some() || local.is_some()) {
             push_unique(ToolImage {
                 path: local,
@@ -85,12 +90,6 @@ fn extract_single_content_image(item: &Value, push_unique: &mut impl FnMut(ToolI
 }
 
 /// 从 ACP `tool_call` / `tool_call_update` 报文中提取所有可预览图片（自动去重）。
-///
-/// 参数:
-/// - `u`: ACP `sessionUpdate` JSON 对象
-///
-/// 返回:
-/// - 去重后的 `Vec<ToolImage>`
 pub(super) fn extract_tool_images(u: &Value) -> Vec<ToolImage> {
     let mut out = extract_content_images(&u["content"]);
     let mut push_unique = |img: ToolImage| {
@@ -99,7 +98,6 @@ pub(super) fn extract_tool_images(u: &Value) -> Vec<ToolImage> {
         }
     };
 
-    // 2. 提取 `rawOutput` 中的结构化生图/保存路径（兼容 SAI `image_generation` 与常见工具 JSON）
     if let Some(raw) = u.get("rawOutput") {
         collect_images_from_json(raw, &mut push_unique);
     }
@@ -112,7 +110,7 @@ fn uri_or_path_to_local(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+    if super::tool_norm::strip_prefix_ignore_ascii_case(trimmed, "file://").is_some() {
         return crate::paths::parse_file_uri(trimmed).map(|p| p.to_string_lossy().into_owned());
     }
     Some(decode_acp_cwd(trimmed))
@@ -136,9 +134,7 @@ fn collect_images_from_json(val: &Value, push: &mut impl FnMut(ToolImage)) {
                 .or_else(|| item["mime_type"].as_str())
                 .map(String::from);
             if data.is_some()
-                || path
-                    .as_deref()
-                    .is_some_and(crate::term_image::is_supported_image_path)
+                || path.as_deref().is_some_and(is_supported_image_path)
             {
                 push(ToolImage {
                     path,
@@ -150,7 +146,7 @@ fn collect_images_from_json(val: &Value, push: &mut impl FnMut(ToolImage)) {
     }
     for key in ["image_path", "local_path", "saved_path", "path"] {
         if let Some(p) = val[key].as_str().and_then(uri_or_path_to_local)
-            && crate::term_image::is_supported_image_path(&p)
+            && is_supported_image_path(&p)
         {
             push(ToolImage {
                 path: Some(p),

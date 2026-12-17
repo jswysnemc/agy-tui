@@ -13,9 +13,10 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::acp::{
-    AcpClient, AcpCommand, AcpEvent, ConfigChoice, ConfigOption, PermissionOption,
-    PermissionRequest, SessionUpdate,
+    AcpCommand, AcpEvent, ConfigChoice, ConfigOption, PermissionOption, PermissionRequest,
+    SessionUpdate,
 };
+use crate::backend::BackendHandle;
 use crate::background::BackgroundTracker;
 use crate::input::InputEditor;
 use crate::theme::{self, ThemePreset};
@@ -46,7 +47,7 @@ fn insert_test_worker(
     let (tx, rx) = mpsc::unbounded_channel::<AcpCommand>();
     let backend_id = app
         .workers
-        .register_test_backend(AcpClient::dummy_for_test(tx), slot_key.clone());
+        .register_test_backend(BackendHandle::dummy_for_test(tx), slot_key.clone());
 
     let mut queued = VecDeque::new();
     if let Some(p) = initial_prompt {
@@ -54,10 +55,12 @@ fn insert_test_worker(
             text: p.to_string(),
             images: Vec::new(),
             already_displayed: false,
+            from_user: false,
         });
     }
     let meta = WorkerMeta {
         worker_id: worker_id.clone(),
+        slot_key: slot_key.clone(),
         name: name.to_string(),
         parent_session_id: parent_session_id.to_string(),
         acp_label: acp_label.to_string(),
@@ -70,7 +73,6 @@ fn insert_test_worker(
         requested_mode: None,
         permission_policy,
         timeout_secs: None,
-        worktree: None,
         oneshot,
         depth: 1,
         pending_config_acks: 0,
@@ -89,6 +91,7 @@ fn insert_test_worker(
         current_action: None,
         last_reply: None,
         last_error: None,
+        recent_human_messages: Vec::new(),
     };
     let mut transcript = Transcript::new();
     transcript.title = Some(name.to_string());
@@ -96,6 +99,7 @@ fn insert_test_worker(
         session_id: String::new(),
         backend_id,
         worker: Some(meta),
+        worktree: None,
         cwd: "/tmp/worker-proj".into(),
         transcript,
         editor: InputEditor::new(),
@@ -126,6 +130,31 @@ fn insert_test_worker(
     };
     app.parallel_sessions.insert(slot_key.clone(), slot);
     (worker_id, slot_key, backend_id, rx)
+}
+
+/// 【子代理】【终端并行上限】无参数，验证启动中占用名额、拒绝时队列不变，空闲后允许投递，无返回值。
+#[test]
+fn parallel_limit_refuses_before_enqueue() {
+    let root = std::env::temp_dir().join(format!("sai-parallel-{:x}", rand::random::<u64>()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("agent.json"), r#"{"subagent":{"maxParallel":1}}"#).unwrap();
+    let mut app = App::new(None, "/tmp".into(), None, false, false);
+    crate::paths::set_test_kernel_models_path(Some(root.join("models.json")));
+    let (id, key, _, _rx) = insert_test_worker(&mut app, "worker", "builtin", None, "parent", WorkerPermissionPolicy::Ask, false, None);
+    let send = |app: &mut App| {
+        let (reply, mut rx) = oneshot::channel();
+        let request = WorkerRpcRequest::Send {target:id.clone(), prompt:"任务".into(), timeout_secs:None, wait:false};
+        app.handle_worker_control_call(WorkerControlCall {request, reply});
+        rx.try_recv().unwrap()
+    };
+    assert!(matches!(send(&mut app), WorkerRpcResponse::Err {message} if message.contains("maxParallel=1")));
+    let slot = app.parallel_sessions.get_mut(&key).unwrap();
+    assert!(slot.queued_messages.is_empty());
+    slot.connecting = false;
+    slot.session_id = "worker-session".into();
+    assert!(matches!(send(&mut app), WorkerRpcResponse::Ok {..}));
+    assert_eq!(app.running_workers(), 1);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -211,7 +240,7 @@ fn worker_model_config_turn_reply_and_sidebar_separation() {
     theme::init(ThemePreset::CatppuccinMocha, true);
     let (primary_tx, mut primary_rx) = mpsc::unbounded_channel::<AcpCommand>();
     let mut app = App::new(
-        Some(AcpClient::dummy_for_test(primary_tx)),
+        Some(BackendHandle::dummy_for_test(primary_tx)),
         "/tmp/main-repo".into(),
         None,
         true,
@@ -342,6 +371,7 @@ fn worker_model_config_turn_reply_and_sidebar_separation() {
                     kind: "reject_once".into(),
                 },
             ],
+            audit_escalation: None,
         }),
     );
     match worker_rx.try_recv().unwrap() {
@@ -474,7 +504,7 @@ fn worker_model_config_turn_reply_and_sidebar_separation() {
 fn worker_wait_and_oneshot_do_not_duplicate_parent_reply() {
     let (primary_tx, mut primary_rx) = mpsc::unbounded_channel::<AcpCommand>();
     let mut app = App::new(
-        Some(AcpClient::dummy_for_test(primary_tx)),
+        Some(BackendHandle::dummy_for_test(primary_tx)),
         "/tmp/main-repo".into(),
         None,
         true,
@@ -550,4 +580,116 @@ fn worker_wait_and_oneshot_do_not_duplicate_parent_reply() {
     let slot = app.parallel_sessions.get(&slot_key).unwrap();
     assert!(slot.worker.as_ref().unwrap().closed);
     assert_eq!(slot.live_status(), SessionLiveStatus::Inactive);
+}
+
+#[test]
+fn direct_user_takeover_in_worker_tab_attaches_recent_user_messages_to_parent_callback() {
+    let (primary_tx, mut primary_rx) = mpsc::unbounded_channel::<AcpCommand>();
+    let mut app = App::new(
+        Some(BackendHandle::dummy_for_test(primary_tx)),
+        "/tmp/main-repo".into(),
+        None,
+        true,
+        false,
+    );
+    app.handle_acp_event(AcpEvent::SessionReady {
+        session_id: "sess-main".into(),
+        config_options: Vec::new(),
+        modes: Vec::new(),
+        current_mode: None,
+        current_model_name: None,
+        tier: None,
+        is_load: false,
+    });
+    while primary_rx.try_recv().is_ok() {}
+    let (wid, slot_key, backend_id, mut worker_rx) = insert_test_worker(
+        &mut app,
+        "coder",
+        "codex",
+        None,
+        "sess-main",
+        WorkerPermissionPolicy::Ask,
+        false,
+        None,
+    );
+    app.handle_worker_acp_event(
+        backend_id,
+        AcpEvent::SessionReady {
+            session_id: "codex-sess-1".into(),
+            config_options: Vec::new(),
+            modes: Vec::new(),
+            current_mode: None,
+            current_model_name: Some("Codex".into()),
+            tier: None,
+            is_load: false,
+        },
+    );
+
+    // 1. 父会话经 RPC Send 下发任务完成：不应误附带用户接管消息区块
+    let (tx, _rx) = oneshot::channel();
+    app.handle_worker_control_call(WorkerControlCall {
+        request: WorkerRpcRequest::Send {
+            target: wid,
+            prompt: "按原计划实现接口".into(),
+            timeout_secs: None,
+            wait: false,
+        },
+        reply: tx,
+    });
+    let pid1 = match worker_rx.try_recv().unwrap() {
+        AcpCommand::Prompt { prompt_id, .. } => prompt_id,
+        other => panic!("expected Prompt, got {other:?}"),
+    };
+    app.handle_worker_acp_event(
+        backend_id,
+        AcpEvent::Update {
+            session_id: "codex-sess-1".into(),
+            update: SessionUpdate::AgentMessageChunk("接口已完成".into()),
+        },
+    );
+    app.handle_worker_acp_event(
+        backend_id,
+        AcpEvent::PromptFinished {
+            prompt_id: pid1,
+            stop_reason: "end_turn".into(),
+            usage: None,
+        },
+    );
+    let rpc_callback = match primary_rx.try_recv().expect("父会话应收到首轮回调") {
+        AcpCommand::Prompt { text, .. } => text,
+        other => panic!("expected Prompt callback, got {other:?}"),
+    };
+    assert!(!rpc_callback.contains("近期用户直接接管消息"));
+    app.in_flight_prompts.clear();
+    app.busy = false;
+
+    // 2. 用户切入 Worker 标签页直接发送人工指令并完成回合：回传父会话必须附带该近期用户消息
+    app.switch_or_load_session(slot_key);
+    app.submit_text("先别改登录了，帮我查支付回调超时日志".into());
+    let pid2 = match worker_rx.try_recv().unwrap() {
+        AcpCommand::Prompt { prompt_id, .. } => prompt_id,
+        other => panic!("expected user takeover Prompt, got {other:?}"),
+    };
+    app.handle_worker_acp_event(
+        backend_id,
+        AcpEvent::Update {
+            session_id: "codex-sess-1".into(),
+            update: SessionUpdate::AgentMessageChunk("已定位到支付回调超时原因".into()),
+        },
+    );
+    app.handle_worker_acp_event(
+        backend_id,
+        AcpEvent::PromptFinished {
+            prompt_id: pid2,
+            stop_reason: "end_turn".into(),
+            usage: None,
+        },
+    );
+    let parent_msg = match primary_rx.try_recv().expect("父会话应收到用户接管后的 Worker 回执") {
+        AcpCommand::Prompt { text, .. } => text,
+        other => panic!("expected Prompt callback, got {other:?}"),
+    };
+    assert!(parent_msg.contains("近期用户直接接管消息"));
+    assert!(parent_msg.contains("先别改登录了，帮我查支付回调超时日志"));
+    assert!(parent_msg.contains("已定位到支付回调超时原因"));
 }

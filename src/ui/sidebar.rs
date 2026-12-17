@@ -14,25 +14,28 @@ use crate::app::{SessionLiveStatus, SidebarSessionItem, SidebarWorkerItem};
 use crate::background::BackgroundTask;
 use crate::linebreak;
 use crate::theme;
-use crate::transcript::{Transcript, short_id};
+use crate::transcript::{FileChangeSummary, Transcript, short_id};
 use crate::ui::HoverTarget;
 use crate::ui::activity;
 use crate::ui::format::format_compact_time_styled;
+use crate::ui::motion;
 use crate::ui::rows::ToolLabelStyle;
+use crate::ui::sidebar_changes::{SidebarChangesHits, SidebarChangesState};
 
-/// 后台任务旋转指示符（4 帧顺时针几何圆点，避免 Emoji）。
-const BG_SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
 /// 最近会话默认展示条数上限（活跃/运行中会话不受此上限限制，超出时底部显示 `+N more`）。
 const MAX_DEFAULT_SESSIONS: usize = 6;
 
 #[derive(Default, Debug, Clone)]
 pub struct SidebarHits {
     pub area: Rect,
+    pub goal_area: Rect,
     pub context_area: Rect,
     pub todo_area: Rect,
     pub todo_entry_id: Option<u64>,
     pub bg_rows: Vec<(u16, u64)>,         // (screen_y, entry_id)
     pub subagent_rows: Vec<(u16, u64)>,
+    pub changes: SidebarChangesHits,
+    pub bot_rows: Vec<(u16, String)>,     // (screen_y, bot_id)
     pub session_rows: Vec<(u16, String)>, // (screen_y, session_id)
     /// 侧边栏最大可滚动行数（`total_lines - visible_height`）
     pub max_scroll: usize,
@@ -42,9 +45,9 @@ pub struct SidebarData<'a> {
     pub transcript: &'a Transcript,
     pub cwd: &'a str,
     pub mode_label: &'a str,
+    pub code_mode_badge: Option<&'a str>,
     pub tier: Option<&'a str>,
     pub busy: bool,
-    pub tick: usize,
     pub background_tasks: &'a [BackgroundTask],
     pub subagents: &'a [crate::subagent::Agent],
     pub started_at: Instant,
@@ -54,6 +57,8 @@ pub struct SidebarData<'a> {
     pub tool_labels: ToolLabelStyle,
     pub hover: &'a HoverTarget,
     pub sidebar_scroll: usize,
+    pub changes_state: SidebarChangesState,
+    pub changes_items: &'a [FileChangeSummary],
 }
 
 pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHits {
@@ -86,8 +91,8 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
     let w = inner.width;
     let hover_bg = theme::palette().row_focus_bg;
     let transparent_hover = hover_bg == Color::Reset;
-    let spin_idx = ((data.started_at.elapsed().as_millis() / 250) as usize) % BG_SPINNER.len();
-    let spinner = BG_SPINNER[spin_idx];
+    let bg_cell = motion::background_indicator(motion::elapsed_ms(data.started_at.elapsed()));
+    let bg_sym_padded = if bg_cell.glyph == "•" { "• " } else { "∙ " };
     let divider_line = Line::styled("─".repeat(usize::from(w)), theme::faint());
 
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -141,10 +146,13 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
             hover_bg,
         ));
         lines.push(Line::styled(short_cwd, theme::dim()));
-        let meta = match data.tier {
+        let mut meta = match data.tier {
             Some(tier) if !tier.trim().is_empty() => format!("{} · {tier}", data.mode_label),
             _ => data.mode_label.to_string(),
         };
+        if let Some(badge) = data.code_mode_badge {
+            meta.push_str(&format!(" · {badge}"));
+        }
         lines.push(Line::styled(linebreak::clip(&meta, w), theme::faint()));
     }
     lines.push(divider_line.clone());
@@ -193,13 +201,8 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
                 crate::subagent::Phase::Stopped => ("○ ", theme::faint().patch(row_bg)),
                 crate::subagent::Phase::Launched => ("◌ ", theme::dim().patch(row_bg)),
                 crate::subagent::Phase::Launching | crate::subagent::Phase::Running => (
-                    match spinner {
-                        "◐" => "◐ ",
-                        "◓" => "◓ ",
-                        "◑" => "◑ ",
-                        _ => "◒ ",
-                    },
-                    theme::accent().patch(row_bg),
+                    bg_sym_padded,
+                    bg_cell.style.patch(row_bg),
                 ),
             };
             let text_style = if hovered {
@@ -273,7 +276,7 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
             } else {
                 Style::new()
             };
-            let lead = Span::styled(format!("{spinner} "), theme::accent().patch(row_bg));
+            let lead = bg_cell.padded_span(row_bg);
             let text_style = if is_hover {
                 let s = theme::text().add_modifier(Modifier::BOLD).patch(row_bg);
                 if transparent_hover {
@@ -323,16 +326,26 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
     // 2.6 待办 Todos（始终保持多行排版）
     let todo_rows = super::sidebar_telemetry::append_todos_section(&mut lines, data, w, hover_bg);
 
-    // 3. 当前会话遥测成组（Context 默认样式 + 紧邻 Usage）
+    // 3. 当前会话遥测与改动成组（Context + Usage + Changes）
     let context_rows =
         super::sidebar_telemetry::append_context_section(&mut lines, data, w, hover_bg);
     super::sidebar_telemetry::append_usage_section(&mut lines, data, w);
+    let changes_marks = super::sidebar_changes::append_changes_section(
+        &mut lines,
+        data,
+        w,
+        inner.height,
+        hover_bg,
+    );
 
     // 4. 跨会话切换区（发丝线隔开当前会话与切换面板：Workers + Sessions）
     let has_switch_sections =
         !data.sidebar_workers.is_empty() || !data.sidebar_sessions.is_empty();
     if has_switch_sections && lines.len() > 4 {
-        lines.push(Line::default());
+        // 矮视口且展示了改动单行摘要时紧贴分隔线，确保首屏可直达最近会话
+        if inner.height >= 26 || changes_marks.header_row.is_none() {
+            lines.push(Line::default());
+        }
         lines.push(divider_line);
     }
 
@@ -341,7 +354,7 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
         &mut session_marks,
         data.sidebar_workers,
         w,
-        spinner,
+        bg_cell,
         data.tool_labels,
         data.hover,
         hover_bg,
@@ -428,16 +441,11 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
                     theme::warn().add_modifier(Modifier::BOLD).patch(row_bg),
                 ),
                 SessionLiveStatus::Running => (
-                    match spinner {
-                        "◐" => "◐ ",
-                        "◓" => "◓ ",
-                        "◑" => "◑ ",
-                        _ => "◒ ",
-                    },
+                    bg_sym_padded,
                     if is_cur {
-                        theme::accent_bold().patch(row_bg)
+                        bg_cell.style.add_modifier(Modifier::BOLD).patch(row_bg)
                     } else {
-                        theme::accent().patch(row_bg)
+                        bg_cell.style.patch(row_bg)
                     },
                     match data.tool_labels {
                         ToolLabelStyle::Zh => "运行中".to_string(),
@@ -597,6 +605,7 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
             hits.bg_rows.push((inner.y + (row_idx - scroll) as u16, eid));
         }
     }
+    hits.changes = changes_marks.project_to_hits(scroll, visible_end, inner.y);
     for (row_idx, sid) in session_marks {
         if row_idx >= scroll && row_idx < visible_end {
             hits.session_rows

@@ -17,10 +17,19 @@ impl App {
     /// 返回:
     /// - 界面状态实际发生变化（需要重绘）时返回 `true`，空白区移动等无效事件返回 `false`
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
+        if self.should_quit {
+            return false;
+        }
         if let Some(redraw) = self.handle_overlay_mouse(mouse) {
             return redraw;
         }
 
+        if let Some(changed) = self.handle_overview_mouse(mouse) {
+            return changed;
+        }
+        if let Some(changed) = self.handle_child_mouse(mouse) {
+            return changed;
+        }
         match mouse.kind {
             MouseEventKind::Moved => {
                 if self.dragging || self.dragging_scrollbar {
@@ -63,8 +72,12 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 let col = mouse.column;
                 let row = mouse.row;
-                self.hover = HoverTarget::None;
-                // 1. 点击「↓ 回到底部」按钮：立即回到最底部并恢复自动跟随
+                // 1. 【终端】【预览操作】按下后保持按钮可见，避免下一帧丢失松开时的点击目标
+                self.hover = match self.resolve_hover_target(col, row) {
+                    target @ HoverTarget::InlineButton { .. } => target,
+                    _ => HoverTarget::None,
+                };
+                // 2. 点击「↓ 回到底部」按钮：立即回到最底部并恢复自动跟随
                 if rect_contains(self.last_hits.bottom_button, col, row) {
                     self.selection = None;
                     self.dragging = false;
@@ -104,6 +117,9 @@ impl App {
                     return true;
                 }
                 if let Some(sel) = &mut self.selection {
+                    if sel.head == (col, row) {
+                        return false;
+                    }
                     if (col, row) != sel.anchor {
                         self.dragging = true;
                     }
@@ -130,7 +146,12 @@ impl App {
                         if !extracted.is_empty() {
                             let chars = extracted.chars().count();
                             clipboard::copy_text(&extracted);
-                            self.toast(format!("已复制选中内容 ({chars} 字符)"), false);
+                            let msg = if crate::i18n::is_en(self.tool_labels) {
+                                format!("Copied selection ({chars} chars)")
+                            } else {
+                                format!("已复制选中内容 ({chars} 字符)")
+                            };
+                            self.toast(msg, false);
                         } else {
                             self.selection = None;
                         }
@@ -188,6 +209,11 @@ impl App {
         {
             return HoverTarget::StickyUserPrompt(eid);
         }
+        if self.last_hits.sticky_fold.action.is_some()
+            && rect_contains(self.last_hits.sticky_fold.area, col, row)
+        {
+            return HoverTarget::StickyFold;
+        }
         if rect_contains(self.last_hits.scrollbar, col, row) {
             return HoverTarget::Scrollbar;
         }
@@ -215,8 +241,23 @@ impl App {
             if let Some((_, eid)) = side.bg_rows.iter().find(|(y, _)| *y == row) {
                 return HoverTarget::SidebarBackground(*eid);
             }
+            if rect_contains(side.goal_area, col, row) {
+                return HoverTarget::SidebarGoal;
+            }
             if rect_contains(side.context_area, col, row) {
                 return HoverTarget::SidebarContext;
+            }
+            if side.changes.header_row == Some(row) {
+                return HoverTarget::SidebarChangesHeader;
+            }
+            if let Some(hit) = side.changes.file_rows.iter().find(|h| h.row == row) {
+                return HoverTarget::SidebarChangeFile(hit.index);
+            }
+            if side.changes.more_row == Some(row) {
+                return HoverTarget::SidebarChangesMore;
+            }
+            if let Some((_, bid)) = side.bot_rows.iter().find(|(y, _)| *y == row) {
+                return HoverTarget::SidebarBot(bid.clone());
             }
             if let Some((_, sid)) = side.session_rows.iter().find(|(y, _)| *y == row) {
                 return HoverTarget::SidebarSession(sid.clone());
@@ -258,6 +299,11 @@ impl App {
                     col_end: self.last_hits.body.x.saturating_add(*b),
                 };
             }
+        }
+        if rect_contains(self.last_hits.body_text, col, row)
+            && self.last_hits.previews.iter().any(|p| p.visible.contains(&row))
+        {
+            return HoverTarget::PreviewRow(row);
         }
         HoverTarget::None
     }
@@ -301,62 +347,7 @@ impl App {
         ratatui::layout::Rect::new(0, 0, cols, rows)
     }
 
-    /// 右键点击输入框缩略图快捷移除对应图片及其原子芯片。
-    fn remove_composer_image_at(&mut self, col: u16, row: u16) -> bool {
-        let Some(label) = self
-            .last_hits
-            .composer_images
-            .iter()
-            .find(|hit| rect_contains(hit.rect, col, row))
-            .map(|hit| hit.label.clone())
-        else {
-            return false;
-        };
-        let removed_atom = self.editor.remove_image_atom(&label);
-        let before = self.pending_images.len();
-        self.pending_images.retain(|p| p.label != label);
-        if removed_atom || self.pending_images.len() < before {
-            self.toast(format!("已移除附加图片：{label}"), false);
-            return true;
-        }
-        false
-    }
-
-    /// 左键点击输入框缩略图调用系统默认看图器打开原图。
-    fn open_composer_image_at(&mut self, col: u16, row: u16) -> bool {
-        let Some(hit) = self
-            .last_hits
-            .composer_images
-            .iter()
-            .find(|hit| rect_contains(hit.rect, col, row))
-            .cloned()
-        else {
-            return false;
-        };
-        if let Some(path) = hit.source.local_path() {
-            let display = path.to_string_lossy().into_owned();
-            clipboard::open_target(&display);
-            self.toast(format!("已打开图片：{}", hit.label), false);
-            return true;
-        }
-        if let crate::term_image::ImageSource::Base64 { data, .. } = &hit.source
-            && let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data.trim())
-        {
-            let tmp = std::env::temp_dir().join(format!(
-                "agy-tui-preview-{}.png",
-                hit.source.cache_key()
-            ));
-            if std::fs::write(&tmp, bytes).is_ok() {
-                clipboard::open_target(&tmp.to_string_lossy());
-                self.toast(format!("已打开图片预览：{}", hit.label), false);
-                return true;
-            }
-        }
-        self.toast("图片原文件不可用", true);
-        true
-    }
-
-    fn handle_left_click(&mut self, col: u16, row: u16) {
+    pub(super) fn handle_left_click(&mut self, col: u16, row: u16) {
         // 0.0 输入框顶部图片缩略图左键点击直接用系统看图器打开
         if self.open_composer_image_at(col, row) {
             return;
@@ -371,9 +362,14 @@ impl App {
             .copied()
         {
             match action {
-                HomeAction::Model => self.open_config_picker("model", "选择模型", PickerKind::Model),
+                HomeAction::PersonalInbox => {}
+                HomeAction::Model => {
+                    let title = crate::i18n::t(self.tool_labels, "选择模型", "Select Model");
+                    self.open_config_picker("model", title, PickerKind::Model);
+                }
                 HomeAction::Effort => {
-                    self.open_config_picker("thought_level", "选择思考等级", PickerKind::Effort)
+                    let title = crate::i18n::t(self.tool_labels, "选择思考等级", "Select Reasoning Effort");
+                    self.open_config_picker("thought_level", title, PickerKind::Effort);
                 }
                 HomeAction::Mode => self.open_mode_picker(),
                 HomeAction::Queue => self.open_queue_picker(),
@@ -416,6 +412,31 @@ impl App {
             }
             return;
         }
+        // 0.45 顶部超长展开块吸顶折叠标题条：一键收起该块并将滚动平滑锚定回原标题行
+        if let Some(action) = self.last_hits.sticky_fold.action
+            && rect_contains(self.last_hits.sticky_fold.area, col, row)
+        {
+            let anchor_row = self.last_hits.sticky_fold.anchor_row;
+            match action {
+                crate::ui::sticky_fold::StickyFoldAction::Entry(eid)
+                | crate::ui::sticky_fold::StickyFoldAction::UserFold(eid) => {
+                    self.transcript.set_entry_expanded(eid, false);
+                }
+                crate::ui::sticky_fold::StickyFoldAction::ReadGroup(gid) => {
+                    if self.transcript.is_read_group_expanded(gid) {
+                        self.transcript.toggle_read_group(gid);
+                    }
+                }
+                crate::ui::sticky_fold::StickyFoldAction::TurnFold(aid) => {
+                    if !self.transcript.is_turn_fold_collapsed(aid) {
+                        self.transcript.toggle_turn_fold(aid);
+                    }
+                }
+            }
+            self.auto_follow = false;
+            self.scroll = anchor_row;
+            return;
+        }
         // 0.5 底部停靠任务条点击切换展开/收起
         if rect_contains(self.last_hits.todo_bar_toggle, col, row) {
             self.toggle_todo_bar();
@@ -432,6 +453,10 @@ impl App {
             return;
         }
         if let HoverTarget::SidebarSubagent(entry) = self.resolve_hover_target(col, row) {
+            if self.open_bot_subagent(entry) {
+                return;
+            }
+            self.select_child_tab(None);
             self.transcript.set_entry_expanded(entry, true);
             if let Some(start) = self.last_hits.entry_starts.get(&entry) {
                 self.scroll = *start;
@@ -450,28 +475,69 @@ impl App {
         if let Some(chip) = self.last_hits.footer.hit_chip(col, row) {
             match chip {
                 crate::ui::FooterChip::Model => {
-                    self.open_config_picker("model", "选择模型", PickerKind::Model)
+                    let title = crate::i18n::t(self.tool_labels, "选择模型", "Select Model");
+                    self.open_config_picker("model", title, PickerKind::Model);
                 }
                 crate::ui::FooterChip::Effort => {
-                    self.open_config_picker("thought_level", "选择思考等级", PickerKind::Effort)
+                    let title = crate::i18n::t(self.tool_labels, "选择思考等级", "Select Reasoning Effort");
+                    self.open_config_picker("thought_level", title, PickerKind::Effort);
                 }
                 crate::ui::FooterChip::Mode => self.open_mode_picker(),
-                crate::ui::FooterChip::Queue => self.open_queue_picker(),
+                crate::ui::FooterChip::QueueMode | crate::ui::FooterChip::Queue => {
+                    self.open_queue_picker()
+                }
+                crate::ui::FooterChip::PersonalInbox
+                | crate::ui::FooterChip::PersonalBots
+                | crate::ui::FooterChip::Goal => {}
             }
             return;
         }
         if rect_contains(self.last_hits.footer.usage_cell, col, row)
             || rect_contains(self.last_hits.sidebar.context_area, col, row)
         {
-            self.open_status_picker();
+            self.open_context_inspector();
             return;
         }
 
-        // 1. 点击侧边栏后台任务 / 切换最近会话
+        // 1. 点击侧边栏后台任务 / 改动面板 / 切换最近会话
         if self.last_hits.sidebar.area.width > 0
             && col >= self.last_hits.sidebar.area.x
             && col < self.last_hits.sidebar.area.right()
         {
+            if self.last_hits.sidebar.changes.header_row == Some(row) {
+                let next_collapsed = !self.last_hits.sidebar.changes.effectively_collapsed;
+                self.sidebar_changes.collapsed = Some(next_collapsed);
+                self.request_git_changes_refresh(true);
+                return;
+            }
+            if self.last_hits.sidebar.changes.more_row == Some(row) {
+                self.sidebar_changes.show_all = !self.sidebar_changes.show_all;
+                return;
+            }
+            if let Some(hit) = self
+                .last_hits
+                .sidebar
+                .changes
+                .file_rows
+                .iter()
+                .find(|h| h.row == row)
+                .cloned()
+            {
+                if let Some(eid) = hit.entry_id {
+                    self.transcript.set_entry_expanded(eid, true);
+                    self.auto_follow = false;
+                    self.pending_scroll_to_entry = Some(eid);
+                } else {
+                    crate::clipboard::copy_text(&hit.path);
+                    let msg = if crate::i18n::is_en(self.tool_labels) {
+                        format!("Copied changed path: {}", hit.path)
+                    } else {
+                        format!("已复制改动路径：{}", hit.path)
+                    };
+                    self.toast(msg, false);
+                }
+                return;
+            }
             if let Some((_, eid)) = self
                 .last_hits
                 .sidebar
@@ -479,7 +545,9 @@ impl App {
                 .iter()
                 .find(|(y, _)| *y == row)
             {
-                if let Some(&target_row) = self.last_hits.entry_starts.get(eid) {
+                let eid = *eid;
+                self.transcript.expand_turn_containing_entry(eid);
+                if let Some(&target_row) = self.last_hits.entry_starts.get(&eid) {
                     self.auto_follow = false;
                     self.scroll = target_row;
                 }
@@ -513,7 +581,16 @@ impl App {
                     .find(|(a, b, _)| rel_col >= *a && rel_col < *b)
                 {
                     clipboard::open_target(url);
-                    self.toast(format!("已打开 {url}"), false);
+                    let msg = if crate::i18n::is_en(self.tool_labels) {
+                        format!("Opened {url}")
+                    } else {
+                        format!("已打开 {url}")
+                    };
+                    self.toast(msg, false);
+                    return;
+                }
+                if let Some(&anchor_id) = self.last_hits.turn_fold_rows.get(&row) {
+                    self.transcript.toggle_turn_fold(anchor_id);
                     return;
                 }
                 if let Some(&group_id) = self.last_hits.read_group_rows.get(&row) {
@@ -525,97 +602,6 @@ impl App {
                 }
             }
         }
-    }
-
-
-    /// 打开指定用户消息中的图片（优先打开本地原路径，仅有内存 Base64 时自动落盘临时文件再交由 xdg-open）。
-    pub(super) fn open_user_image_entry(&mut self, entry_id: u64, image_index: usize) {
-        let Some(chip) = self.transcript.user_image_chip(entry_id, image_index).cloned() else {
-            return;
-        };
-        if let Some(path) = chip.path.as_deref() {
-            clipboard::open_target(path);
-            self.toast(format!("已打开 {path}"), false);
-            return;
-        }
-        if let Some(data) = chip.base64_data.as_deref()
-            && let Ok(bytes) =
-                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data.trim())
-        {
-            let ext = match chip
-                .mime_type
-                .as_deref()
-                .unwrap_or("image/png")
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "image/jpeg" | "image/jpg" => "jpg",
-                "image/webp" => "webp",
-                "image/gif" => "gif",
-                _ => "png",
-            };
-            let source = crate::term_image::ImageSource::Base64 {
-                mime_type: chip
-                    .mime_type
-                    .clone()
-                    .unwrap_or_else(|| "image/png".to_string()),
-                data: std::sync::Arc::from(data),
-                path: None,
-            };
-            let tmp = std::env::temp_dir()
-                .join(format!("agy-tui-user-{}.{ext}", source.cache_key()));
-            if std::fs::write(&tmp, bytes).is_ok() {
-                clipboard::open_target(&tmp.to_string_lossy());
-                self.toast(format!("已打开图片：{}", chip.label), false);
-                return;
-            }
-        }
-        self.toast("图片原文件不可用", true);
-    }
-
-    /// 打开指定工具条目中的图片（优先打开本地路径，仅有内存 Base64 时落盘临时文件交由 xdg-open 打开）。
-    pub(super) fn open_tool_image_entry(&mut self, entry_id: u64, image_index: usize) {
-        let Some(img) = self.transcript.tool_image_item(entry_id, image_index).cloned() else {
-            return;
-        };
-        if let Some(path) = img.path.as_deref() {
-            clipboard::open_target(path);
-            self.toast(format!("已打开 {path}"), false);
-            return;
-        }
-        if let Some(data) = img.base64_data.as_deref()
-            && let Ok(bytes) =
-                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data.trim())
-        {
-            let ext = match img
-                .mime_type
-                .as_deref()
-                .unwrap_or("image/png")
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "image/jpeg" | "image/jpg" => "jpg",
-                "image/webp" => "webp",
-                "image/gif" => "gif",
-                _ => "png",
-            };
-            let source = crate::term_image::ImageSource::Base64 {
-                mime_type: img
-                    .mime_type
-                    .clone()
-                    .unwrap_or_else(|| "image/png".to_string()),
-                data: std::sync::Arc::from(data),
-                path: None,
-            };
-            let tmp = std::env::temp_dir()
-                .join(format!("agy-tui-tool-{}.{ext}", source.cache_key()));
-            if std::fs::write(&tmp, bytes).is_ok() {
-                clipboard::open_target(&tmp.to_string_lossy());
-                self.toast("已打开工具图片", false);
-                return;
-            }
-        }
-        self.toast("图片原文件不可用", true);
     }
 
     fn jump_to_bottom(&mut self) {

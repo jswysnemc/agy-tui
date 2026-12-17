@@ -67,6 +67,7 @@ pub(super) fn normalize_tool_title(
         "question" => normalize_question_title(&cleaned_raw, name, raw_input),
         "skill" => normalize_skill_title(&cleaned_raw, name, raw_input),
         "switch_mode" => normalize_switch_mode_title(&cleaned_raw, name, raw_input),
+        "jev_route" | "jev_audit" | "code_mode" => cleaned_raw,
         _ => normalize_other_title(&cleaned_raw, name, raw_input),
     }
 }
@@ -321,7 +322,7 @@ fn normalize_question_title(raw: &str, name: &str, raw_input: Option<&Value>) ->
     if !is_vague_title(raw, name)
         && !matches!(
             raw.to_ascii_lowercase().as_str(),
-            "askuserquestion" | "ask_user_question" | "ask_question" | "ask user question"
+            "ask_user" | "askuserquestion" | "ask_user_question" | "ask_question" | "ask user question"
         )
     {
         return raw.to_string();

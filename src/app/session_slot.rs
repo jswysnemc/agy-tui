@@ -31,14 +31,21 @@ impl SessionLiveStatus {
     ///
     /// 返回:
     /// - 对应状态的简短标签文本
-    pub const fn badge_label(self) -> &'static str {
+    /// 按当前界面语言返回会话实时状态短徽标文案。
+    pub const fn badge_label_styled(self, lang: crate::i18n::UiLang) -> &'static str {
+        use crate::i18n::t;
         match self {
-            Self::WaitingInput => "待输入",
-            Self::Running => "运行中",
-            Self::ActiveIdle { unread_done: true } => "已完成",
-            Self::ActiveIdle { unread_done: false } => "已激活",
-            Self::Inactive => "未激活",
+            Self::WaitingInput => t(lang, "待输入", "Waiting"),
+            Self::Running => t(lang, "运行中", "Running"),
+            Self::ActiveIdle { unread_done: true } => t(lang, "已完成", "Done"),
+            Self::ActiveIdle { unread_done: false } => t(lang, "已激活", "Active"),
+            Self::Inactive => t(lang, "未激活", "Idle"),
         }
+    }
+
+    #[allow(dead_code)]
+    pub const fn badge_label(self) -> &'static str {
+        self.badge_label_styled(crate::i18n::UiLang::Zh)
     }
 
     /// 返回排序优先级（数值越小越靠前，确保待输入与运行中会话始终置顶可见）。
@@ -53,10 +60,12 @@ impl SessionLiveStatus {
     }
 }
 
-/// 由 `agy-tui worker spawn` 创建的 Worker 会话专属元数据。
+/// 由 `agy-tui worker spawn` 创建或通过 `attach` 纳管的 Worker 会话专属元数据。
 #[derive(Debug, Clone)]
 pub struct WorkerMeta {
     pub worker_id: String,
+    /// 该 Worker 在 `parallel_sessions` / 前台中的稳定槽位键（派生 Worker 为 `worker:<id>`，纳管普通会话沿用原 `session_id`）
+    pub slot_key: String,
     pub name: String,
     pub parent_session_id: String,
     pub acp_label: String,
@@ -69,7 +78,6 @@ pub struct WorkerMeta {
     pub requested_mode: Option<String>,
     pub permission_policy: WorkerPermissionPolicy,
     pub timeout_secs: Option<u64>,
-    pub worktree: Option<WorktreeHandle>,
     pub oneshot: bool,
     pub depth: usize,
     /// 等待 `SetConfigOption` 返回的确认计数，归零后自动派发待发指令
@@ -99,6 +107,33 @@ pub struct WorkerMeta {
     pub current_action: Option<String>,
     pub last_reply: Option<String>,
     pub last_error: Option<String>,
+    /// 用户直接接管该 Worker 标签页发言时的近期人工消息（已脱敏与裁剪，最多保留 5 条）
+    pub recent_human_messages: Vec<String>,
+}
+
+impl WorkerMeta {
+    /// 记录一条用户直接向该 Worker 标签页发送的人工接管消息（自动脱敏、单行裁剪与相邻去重）。
+    ///
+    /// 参数:
+    /// - `raw`: 用户发送的原始展示文本
+    pub(super) fn record_human_takeover(&mut self, raw: &str) {
+        let single = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if single.is_empty() {
+            return;
+        }
+        let redacted = crate::compat::personal::redact_secrets(&single);
+        let mut clipped: String = redacted.chars().take(400).collect();
+        if redacted.chars().count() > 400 {
+            clipped.push_str("...");
+        }
+        if self.recent_human_messages.last().map(String::as_str) == Some(clipped.as_str()) {
+            return;
+        }
+        if self.recent_human_messages.len() >= 5 {
+            self.recent_human_messages.remove(0);
+        }
+        self.recent_human_messages.push(clipped);
+    }
 }
 
 /// 右侧边栏「Workers」独立分区单条展示快照。
@@ -115,6 +150,18 @@ pub struct SidebarWorkerItem {
     pub has_error: bool,
     pub elapsed_secs: Option<u64>,
     pub current_action: Option<String>,
+    pub status: SessionLiveStatus,
+}
+
+/// 右侧边栏「Bots」独立分区单条展示快照（常驻 Personal Bot 名称、在线态与活跃 Worker 数）。
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct SidebarBotItem {
+    pub bot_id: String,
+    pub name: String,
+    pub online: bool,
+    pub active_workers: usize,
+    pub is_current: bool,
     pub status: SessionLiveStatus,
 }
 
@@ -135,6 +182,9 @@ pub struct SessionSlot {
     pub backend_id: u64,
     /// 若该槽位为 Worker 会话则携带其编排元数据
     pub worker: Option<WorkerMeta>,
+    /// 若该会话绑定隔离 Git Worktree 则持有的工作树句柄（脱离 Worker 后保留）
+    pub worktree: Option<WorktreeHandle>,
+    /// 若该槽位绑定常驻 Personal Bot，保留其 `(bot_id, bot_name)` 身份
     pub cwd: String,
     pub transcript: Transcript,
     pub editor: InputEditor,
@@ -214,6 +264,13 @@ impl SessionSlot {
             .unwrap_or_else(|| format!("#{}", short_id(&self.session_id)))
     }
 
+    /// 当后台槽位属于 Worker 且该消息来自用户主动输入时，登记近期人工接管消息。
+    pub(super) fn record_user_takeover_if_worker(&mut self, display_text: &str, is_user: bool) {
+        if is_user && let Some(w) = &mut self.worker {
+            w.record_human_takeover(display_text);
+        }
+    }
+
     pub(super) fn model_label(&self) -> String {
         if let Some(opt) = self
             .config_options
@@ -272,8 +329,8 @@ impl SessionSlot {
         self.last_activity_at = Instant::now();
         self.updated_at = chrono::Utc::now().to_rfc3339();
         match update {
-            SessionUpdate::UserMessageChunk { text, images } => {
-                self.transcript.append_user_chunk(&text, images);
+            SessionUpdate::UserMessageChunk { text, images, sent_at_ms } => {
+                self.transcript.append_user_chunk_at(&text, images, sent_at_ms);
             }
             SessionUpdate::AgentThoughtChunk(text) => {
                 if !text.is_empty() {
@@ -386,6 +443,10 @@ impl SessionSlot {
                 });
                 if !is_terminal {
                     self.mark_async_turn_activity();
+                } else if !self.busy && self.async_turn_last_event.is_some() {
+                    // 工具刚返回终态时刷新异步计时并清除旧 usage 标记，防止等待模型下一轮 TTFT 时过早收尾
+                    self.async_turn_last_event = Some(Instant::now());
+                    self.async_turn_saw_usage = false;
                 }
                 let entry_id = self.transcript.upsert_tool(
                     call_id.clone(),
@@ -445,6 +506,31 @@ impl SessionSlot {
                 }
                 if self.async_turn_last_event.is_some() {
                     self.async_turn_saw_usage = true;
+                    self.async_turn_last_event = Some(Instant::now());
+                }
+            }
+            SessionUpdate::GoalUpdated(_) => {}
+            SessionUpdate::GoalTurnStarted {
+                round,
+                objective,
+                tokens_used,
+                token_budget,
+                time_used_seconds,
+            } => {
+                if !self.connecting && !self.busy && self.async_turn_last_event.take().is_some() {
+                    self.async_turn_saw_usage = false;
+                    let label = self.turn_done_model_label();
+                    self.transcript.finish_turn(&label, "end_turn", None);
+                }
+                self.transcript.push_goal_turn(
+                    round,
+                    objective,
+                    tokens_used,
+                    token_budget,
+                    time_used_seconds,
+                );
+                if !self.connecting {
+                    self.mark_async_turn_activity();
                 }
             }
         }
@@ -523,11 +609,8 @@ impl SessionSlot {
             && !self.busy
             && !self.background.has_foreground_tool()
         {
-            let idle_limit = if self.async_turn_saw_usage {
-                Duration::from_millis(500)
-            } else {
-                Duration::from_millis(1500)
-            };
+            let idle_limit =
+                async_turn_idle_limit(self.async_turn_saw_usage, &self.transcript.entries);
             if last_ev.elapsed() >= idle_limit {
                 self.async_turn_last_event = None;
                 self.async_turn_saw_usage = false;
@@ -547,14 +630,42 @@ impl SessionSlot {
             && !self.busy
             && !self.background.has_foreground_tool()
         {
-            let limit = if self.async_turn_saw_usage {
-                Duration::from_millis(500)
-            } else {
-                Duration::from_millis(1500)
-            };
+            let limit =
+                async_turn_idle_limit(self.async_turn_saw_usage, &self.transcript.entries);
             return Some(limit.saturating_sub(last_ev.elapsed()));
         }
         None
+    }
+}
+
+/// 根据是否已收到本步 `Usage` 及时间线尾部条目类型计算异步续答静默收尾阈值。
+///
+/// 参数:
+/// - `saw_usage`: 当前异步续答回合是否已收到最新一次模型 `Usage`
+/// - `entries`: 当前会话时间线条目切片
+///
+/// 返回:
+/// - 距离最后一次流式活动后判定回合已自然结束的等待时长
+pub(super) fn async_turn_idle_limit(
+    saw_usage: bool,
+    entries: &[crate::transcript::Entry],
+) -> Duration {
+    if saw_usage {
+        return Duration::from_millis(500);
+    }
+    // 1. 工具刚结束、尚在思考或刚启动新一轮 Goal 续跑且未收到新一轮 Usage，拉长兜底窗口防中途误切
+    let waiting_llm_after_tool = entries.last().is_some_and(|e| {
+        matches!(
+            e.kind,
+            crate::transcript::EntryKind::Tool { .. }
+                | crate::transcript::EntryKind::Thought { .. }
+                | crate::transcript::EntryKind::GoalTurn { .. }
+        )
+    });
+    if waiting_llm_after_tool {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_millis(1500)
     }
 }
 
@@ -574,7 +685,7 @@ pub(super) fn last_turn_assistant_text(transcript: &Transcript) -> Option<String
                     return Some(text.to_string());
                 }
             }
-            EntryKind::User { .. } => break,
+            EntryKind::User { .. } | EntryKind::GoalTurn { .. } => break,
             _ => {}
         }
     }

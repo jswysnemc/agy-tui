@@ -8,7 +8,8 @@ use std::time::Instant;
 use anyhow::Result;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::acp::{AcpClient, AcpCommand, AcpEvent};
+use crate::acp::{AcpCommand, AcpEvent, merge_acp_env};
+use crate::backend::BackendHandle;
 use crate::worker::artifacts::new_run_id;
 use crate::worker::{
     DEFAULT_MAX_DEPTH, DEFAULT_MAX_WORKERS, ENV_CALLER_SESSION, ENV_CTL_ADDR, ENV_CTL_TOKEN,
@@ -47,6 +48,8 @@ pub struct PendingCallbackEntry {
     pub changed_files: Vec<String>,
     pub artifact_path: Option<String>,
     pub body: String,
+    /// 用户直接接管该 Worker 标签页发言时的近期人工消息（已脱敏与裁剪）
+    pub recent_user_messages: Vec<String>,
 }
 
 /// 正在蓄积合批推送的回调批次。
@@ -66,10 +69,12 @@ pub struct WorkerManager {
     pub ctl_token: Option<String>,
     /// 汇集所有 Worker 后端事件的带标签通道 `(backend_id, AcpEvent)`
     pub event_tx: Option<mpsc::UnboundedSender<(u64, AcpEvent)>>,
-    /// 存活的 Worker ACP 客户端映射（`backend_id >= 1`）
-    pub clients: HashMap<u64, AcpClient>,
-    /// 后端 ID 到并行槽位键（`worker:<id>`）的反向索引
+    /// 存活的 Worker 后端句柄映射（`backend_id >= 1`，兼容外置 ACP 与进程内内置内核）
+    pub clients: HashMap<u64, BackendHandle>,
+    /// 后端 ID 到并行槽位键的反向索引（支持 Worker 脱离为普通会话后原地更新）
     pub backend_to_slot: HashMap<u64, String>,
+    /// 独立后端的协议标签与启动命令记录 `(acp_label, acp_cmd)`，便于 detach 后再 attach 无损还原
+    pub backend_info: HashMap<u64, (String, String)>,
     next_backend_id: u64,
     next_worker_seq: u64,
     /// 正在通过 `--wait` 阻塞等待对应 Worker 本轮结束的 CLI 请求回复通道
@@ -95,6 +100,7 @@ impl Default for WorkerManager {
             event_tx: None,
             clients: HashMap::new(),
             backend_to_slot: HashMap::new(),
+            backend_info: HashMap::new(),
             next_backend_id: 1,
             next_worker_seq: 1,
             wait_replies: HashMap::new(),
@@ -170,10 +176,14 @@ impl WorkerManager {
     ///
     /// 返回:
     /// - 成功时返回新分配的 `backend_id`
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_backend(
         &mut self,
         program: String,
         args: Vec<String>,
+        configured_env: Vec<(String, String)>,
+        acp_label: String,
+        acp_cmd: String,
         cwd: String,
         slot_key: String,
         depth: usize,
@@ -182,8 +192,8 @@ impl WorkerManager {
         self.next_backend_id = self.next_backend_id.saturating_add(1);
 
         let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<AcpEvent>();
-        let env = self.build_worker_env(&slot_key, depth);
-        let client = AcpClient::spawn_with_env(program, args, cwd, env, raw_tx)?;
+        let env = merge_acp_env(self.build_worker_env(&slot_key, depth), &configured_env);
+        let client = BackendHandle::spawn_external_with_env(program, args, cwd, env, raw_tx)?;
 
         if let Some(agg_tx) = self.event_tx.clone() {
             tokio::spawn(async move {
@@ -197,25 +207,32 @@ impl WorkerManager {
 
         self.clients.insert(backend_id, client);
         self.backend_to_slot.insert(backend_id, slot_key);
+        self.backend_info.insert(backend_id, (acp_label, acp_cmd));
         Ok(backend_id)
     }
 
-    /// 注册测试用模拟 ACP 后端（仅单元测试使用）。
+    /// 注册测试用模拟后端（仅单元测试使用）。
     #[cfg(test)]
-    pub fn register_test_backend(&mut self, client: AcpClient, slot_key: String) -> u64 {
+    pub fn register_test_backend(&mut self, client: BackendHandle, slot_key: String) -> u64 {
         let backend_id = self.next_backend_id;
         self.next_backend_id = self.next_backend_id.saturating_add(1);
         self.clients.insert(backend_id, client);
         self.backend_to_slot.insert(backend_id, slot_key);
+        self.backend_info
+            .insert(backend_id, ("test-acp".into(), "test-acp".into()));
         backend_id
     }
 
-    /// 停止并移除指定 `backend_id` 对应的 ACP 子进程。
+    /// 停止并移除指定 `backend_id` 对应的 ACP 子进程（忽略主后端 `0`）。
     ///
     /// 参数:
     /// - `backend_id`: 要释放的后端编号
     pub fn close_backend(&mut self, backend_id: u64) {
+        if backend_id == 0 {
+            return;
+        }
         self.backend_to_slot.remove(&backend_id);
+        self.backend_info.remove(&backend_id);
         if let Some(client) = self.clients.remove(&backend_id) {
             client.send(AcpCommand::Shutdown);
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -229,9 +246,10 @@ impl WorkerManager {
     /// 优雅关闭全部存活的 Worker ACP 后端进程（TUI 退出时调用）。
     pub async fn shutdown_all(&mut self) {
         self.backend_to_slot.clear();
+        self.backend_info.clear();
         self.barrier_waiters.clear();
         self.pending_batches.clear();
-        let clients: Vec<AcpClient> = self.clients.drain().map(|(_, c)| c).collect();
+        let clients: Vec<BackendHandle> = self.clients.drain().map(|(_, c)| c).collect();
         for client in clients {
             client.shutdown().await;
         }

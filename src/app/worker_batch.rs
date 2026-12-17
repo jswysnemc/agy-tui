@@ -8,12 +8,13 @@ use tokio::sync::oneshot;
 
 use crate::acp::AcpCommand;
 use crate::worker::artifacts::{WorkerTimelineEvent, append_timeline_event};
-use crate::worker::{WorkerRpcResponse, WorkerSummary, parse_worker_slot_key, worker_slot_key};
+use crate::worker::{WorkerRpcResponse, WorkerSummary};
 
 use super::App;
 use super::acp_pool::{
     BarrierWaiter, CallbackBatchKey, PendingCallbackBatch, PendingCallbackEntry,
 };
+use super::worker_callback_fmt::format_callback_envelope;
 
 /// 未分组并行 Worker 完成时的短窗口合批去抖时长（毫秒）。
 const UNGROUPED_DEBOUNCE_MS: u64 = 1200;
@@ -44,10 +45,10 @@ impl App {
                 });
                 return;
             };
-            if let Some(wid) = parse_worker_slot_key(&slot_key)
-                && !target_ids.iter().any(|x| x == wid)
+            if let Some(wid) = self.slot_worker_id(&slot_key)
+                && !target_ids.iter().any(|x| x == &wid)
             {
-                target_ids.push(wid.to_string());
+                target_ids.push(wid);
             }
         }
         // 2. 按分组补充同组全部 Worker
@@ -132,26 +133,39 @@ impl App {
     ) -> WorkerRpcResponse {
         let mut summaries: Vec<WorkerSummary> = Vec::with_capacity(target_ids.len());
         let mut settled_count = 0usize;
+        let mut missing_count = 0usize;
         for wid in target_ids {
-            let key = worker_slot_key(wid);
-            if self.is_worker_settled(wid) {
+            if let Some(key) = self.find_worker_slot_key(wid) {
+                if self.is_worker_settled(wid) {
+                    settled_count += 1;
+                    self.mark_worker_turn_consumed(&key);
+                }
+                if let Some(s) = self.worker_summary_for_key(&key, true) {
+                    summaries.push(s);
+                }
+            } else {
                 settled_count += 1;
-                self.mark_worker_turn_consumed(&key);
-            }
-            if let Some(s) = self.worker_summary_for_key(&key, true) {
-                summaries.push(s);
+                missing_count += 1;
             }
         }
         let group_note = group
             .map(|g| format!("（分组 {g}）"))
             .unwrap_or_default();
+        let detached_note = if missing_count > 0 {
+            format!("（其中 {missing_count} 个已脱离或关闭）")
+        } else {
+            String::new()
+        };
         let message = if timed_out {
             format!(
-                "等待超时{group_note}：已完成 {settled_count}/{} 个 Worker",
+                "等待超时{group_note}：已完成 {settled_count}/{} 个 Worker{detached_note}",
                 target_ids.len()
             )
         } else {
-            format!("全部 {} 个 Worker 已完成{group_note}", summaries.len())
+            format!(
+                "全部 {} 个 Worker 已完成{group_note}{detached_note}",
+                summaries.len()
+            )
         };
         WorkerRpcResponse::Ok {
             message,
@@ -226,6 +240,17 @@ impl App {
             group: group.clone(),
         };
 
+        // 【子任务】【回合内回报】忙碌父会话直接接收已完成的条目，不等待其他子任务或去抖计时
+        if self.busy_parent_target(parent_key).is_some() {
+            let batch = self.workers.pending_batches.entry(key.clone()).or_insert_with(|| {
+                PendingCallbackBatch { entries: Vec::new(), flush_at: Instant::now() }
+            });
+            batch.entries.retain(|e| e.worker_id != entry.worker_id || e.turn != entry.turn);
+            batch.entries.push(entry);
+            self.flush_callback_batch(&key);
+            return;
+        }
+
         // 2. 分组模式：蓄积到同组批次，待组内全部未完成 Worker 结束后一次性合并投递
         if let Some(g) = group.as_deref() {
             let batch = self
@@ -250,10 +275,12 @@ impl App {
         let has_peers = self.has_other_running_ungrouped_workers(parent_key, &entry.worker_id);
         let has_existing_batch = self.workers.pending_batches.contains_key(&key);
         if !has_peers && !has_existing_batch {
-            let slot_key = worker_slot_key(&entry.worker_id);
+            let wid = entry.worker_id.clone();
             let name = entry.name.clone();
             let envelope = format_callback_envelope(&[entry], None);
-            self.mark_worker_turn_consumed(&slot_key);
+            if let Some(slot_key) = self.find_worker_slot_key(&wid) {
+                self.mark_worker_turn_consumed(&slot_key);
+            }
             if self.deliver_reply_to_parent(parent_key, envelope) {
                 self.toast(format!("Worker [{name}] 已完成并回复创建者"), false);
             }
@@ -289,7 +316,9 @@ impl App {
             return false;
         }
         for e in &batch.entries {
-            self.mark_worker_turn_consumed(&worker_slot_key(&e.worker_id));
+            if let Some(slot_key) = self.find_worker_slot_key(&e.worker_id) {
+                self.mark_worker_turn_consumed(&slot_key);
+            }
         }
         let count = batch.entries.len();
         let envelope = format_callback_envelope(&batch.entries, key.group.as_deref());
@@ -580,9 +609,11 @@ impl App {
         ids
     }
 
-    /// 判断某个 Worker 是否已处于非运行稳态（已关闭、或无连接/无生成/无排队任务）。
+    /// 判断某个 Worker 是否已处于非运行稳态（已关闭、已脱离、或无连接/无生成/无排队任务）。
     pub(super) fn is_worker_settled(&self, worker_id: &str) -> bool {
-        let key = worker_slot_key(worker_id);
+        let Some(key) = self.find_worker_slot_key(worker_id) else {
+            return true;
+        };
         if self.active_slot_key().as_deref() == Some(key.as_str()) {
             let Some(w) = &self.active_worker else {
                 return true;
@@ -611,7 +642,9 @@ impl App {
     }
 
     fn is_worker_turn_consumed(&self, worker_id: &str, turn: usize) -> bool {
-        let key = worker_slot_key(worker_id);
+        let Some(key) = self.find_worker_slot_key(worker_id) else {
+            return true;
+        };
         if self.active_slot_key().as_deref() == Some(key.as_str()) {
             return self
                 .active_worker
@@ -626,7 +659,7 @@ impl App {
 
     fn has_other_running_workers_in_group(&self, parent_key: &str, group: &str) -> bool {
         for key in self.all_worker_slot_keys() {
-            let Some(wid) = parse_worker_slot_key(&key) else {
+            let Some(wid) = self.slot_worker_id(&key) else {
                 continue;
             };
             let matches_group = if self.active_slot_key().as_deref() == Some(key.as_str()) {
@@ -647,7 +680,7 @@ impl App {
                                 .is_some_and(|g| g.eq_ignore_ascii_case(group))
                     })
             };
-            if matches_group && !self.is_worker_settled(wid) {
+            if matches_group && !self.is_worker_settled(&wid) {
                 return true;
             }
         }
@@ -656,7 +689,7 @@ impl App {
 
     fn has_other_running_ungrouped_workers(&self, parent_key: &str, exclude_wid: &str) -> bool {
         for key in self.all_worker_slot_keys() {
-            let Some(wid) = parse_worker_slot_key(&key) else {
+            let Some(wid) = self.slot_worker_id(&key) else {
                 continue;
             };
             if wid == exclude_wid {
@@ -672,54 +705,10 @@ impl App {
                     .and_then(|s| s.worker.as_ref())
                     .is_some_and(|w| w.parent_session_id == parent_key && w.group.is_none())
             };
-            if matches_parent && !self.is_worker_settled(wid) {
+            if matches_parent && !self.is_worker_settled(&wid) {
                 return true;
             }
         }
         false
     }
-}
-
-/// 将单条或多条 Worker 回执格式化为送达父会话的统一信封文本。
-fn format_callback_envelope(entries: &[PendingCallbackEntry], group: Option<&str>) -> String {
-    if entries.len() == 1 {
-        let e = &entries[0];
-        let mut header = format!(
-            "[Worker 回复] name={} id={} acp={} model={} status={}",
-            e.name, e.worker_id, e.acp_label, e.model_label, e.status_word
-        );
-        if let Some(ms) = e.duration_ms {
-            header.push_str(&format!(" duration={ms}ms"));
-        }
-        if !e.changed_files.is_empty() {
-            header.push_str(&format!(" changed={}", e.changed_files.join(",")));
-        }
-        if let Some(art) = &e.artifact_path {
-            header.push_str(&format!(" artifact={art}"));
-        }
-        return format!("{header}\n{}", e.body);
-    }
-
-    let group_tag = group
-        .map(|g| format!(" group={g}"))
-        .unwrap_or_default();
-    let mut out = format!("[Worker 汇总] count={}{group_tag}", entries.len());
-    for e in entries {
-        out.push_str(&format!(
-            "\n\n--- {} ({}) [acp={} model={} status={}",
-            e.name, e.worker_id, e.acp_label, e.model_label, e.status_word
-        ));
-        if let Some(ms) = e.duration_ms {
-            out.push_str(&format!(" duration={ms}ms"));
-        }
-        if !e.changed_files.is_empty() {
-            out.push_str(&format!(" changed={}", e.changed_files.join(",")));
-        }
-        if let Some(art) = &e.artifact_path {
-            out.push_str(&format!(" artifact={art}"));
-        }
-        out.push_str("] ---\n");
-        out.push_str(&e.body);
-    }
-    out
 }

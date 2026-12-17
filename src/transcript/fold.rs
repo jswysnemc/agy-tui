@@ -114,4 +114,98 @@ impl Transcript {
         self.fold_reveals.retain(|(id, _), _| *id != entry_id);
         self.full_file_reads.remove(&entry_id);
     }
+
+    /// 登记指定最终助手正文条目为已完成回合并写入本轮耗时（供 `worked Xs` 折叠条展示）。
+    pub(super) fn record_completed_turn(&mut self, entry_id: u64, elapsed: std::time::Duration) {
+        self.completed_turns.insert(entry_id);
+        if elapsed > std::time::Duration::ZERO {
+            self.turn_elapsed.insert(entry_id, elapsed);
+        }
+    }
+
+    /// 回溯当前回合最后一条非空助手正文并登记完成态与耗时。
+    pub(super) fn record_latest_turn_completed(&mut self, elapsed: std::time::Duration) {
+        if let Some(prose_id) = self
+            .entries
+            .iter()
+            .rev()
+            .take_while(|e| !e.kind.is_turn_start())
+            .find(|e| {
+                matches!(e.kind, super::EntryKind::Assistant { .. }) && !e.text.trim().is_empty()
+            })
+            .map(|e| e.id)
+        {
+            self.record_completed_turn(prose_id, elapsed);
+        }
+    }
+
+    /// 将历史会话恢复（`LoadSession`）载入的全部已完成回合标记为可折叠最终答复（含以工具结尾的历史回合）。
+    #[allow(dead_code)]
+    pub fn mark_loaded_turns_finished(&mut self) {
+        let mut turn_start = 0usize;
+        while turn_start < self.entries.len() {
+            let mut turn_end = turn_start + 1;
+            while turn_end < self.entries.len()
+                && !self.entries[turn_end].kind.is_turn_start()
+            {
+                turn_end += 1;
+            }
+            let slice = &self.entries[turn_start..turn_end];
+            // 1. 标记该历史回合的最后一条非空助手正文为已完成
+            if let Some(final_id) = slice
+                .iter()
+                .rev()
+                .find(|e| {
+                    matches!(e.kind, super::EntryKind::Assistant { .. })
+                        && !e.text.trim().is_empty()
+                })
+                .map(|e| e.id)
+            {
+                self.completed_turns.insert(final_id);
+            }
+            // 2. 若历史回合末尾停留在工具/思考/空结束行，同步登记末尾条目 ID，确保 Code Mode 工具结尾回合同样可收起
+            if let Some(tail) = slice.last()
+                && !tail.kind.is_turn_start()
+            {
+                self.completed_turns.insert(tail.id);
+            }
+            turn_start = turn_end;
+        }
+    }
+}
+
+impl Transcript {
+    /// 【对话记录】【同步子会话】从旧快照 previous 恢复同一 Worker 的界面状态，不覆盖新输出
+    #[allow(dead_code)]
+    pub fn restore_worker_folds(&mut self, previous: &Self) {
+        use super::EntryKind;
+
+        // 1. 新回合展示工具，已有回合沿用用户选择
+        self.expand_all_turn_folds();
+        if self.session_id != previous.session_id {
+            return;
+        }
+        for (id, collapsed) in &mut self.turn_process_folds {
+            *collapsed = previous.is_turn_fold_collapsed(*id);
+        }
+
+        // 2. 工具以调用标识对齐，避免插入新条目后展开错误的输出
+        let tools: std::collections::HashMap<_, _> = previous.entries.iter().filter_map(|entry| {
+            if let EntryKind::Tool { call_id, expanded, image_collapsed, .. } = &entry.kind {
+                Some((call_id, (*expanded, *image_collapsed)))
+            } else {
+                None
+            }
+        }).collect();
+        for entry in &mut self.entries {
+            if let EntryKind::Tool { call_id, expanded, image_collapsed, .. } = &mut entry.kind
+                && let Some(&state) = tools.get(call_id)
+            {
+                (*expanded, *image_collapsed) = state;
+            }
+        }
+        self.expanded_read_groups.clone_from(&previous.expanded_read_groups);
+        self.fold_reveals.clone_from(&previous.fold_reveals);
+        self.full_file_reads.clone_from(&previous.full_file_reads);
+    }
 }

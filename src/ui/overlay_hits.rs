@@ -4,6 +4,8 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
+use crate::app::acp_config_modal::AcpConfigFocus;
+use crate::app::prompt_viewer::PromptViewerTab;
 use crate::theme;
 
 use super::HoverTarget;
@@ -22,6 +24,10 @@ pub enum OverlayFooterAction {
     OpenUrl,
     /// 补全菜单接受当前高亮项（等效 `Enter`）
     AcceptCompletion,
+    /// 刷新当前弹窗数据（等效 `R`）
+    Refresh,
+    /// 复制当前弹窗整理后的纯文本摘要（等效 `C`）
+    Copy,
 }
 
 /// 模态选择器（模型/思考等级/模式/状态/恢复会话/主题/队列/帮助）鼠标热区。
@@ -42,6 +48,10 @@ pub struct PickerHits {
 pub struct PermissionHits {
     /// 审批抽屉外框区域
     pub area: Rect,
+    /// 命令/参数明细预览区热区（用于滚轮定位滚动长命令）
+    pub detail_area: Rect,
+    /// 命令/参数明细最大可垂直滚动行数（大于 0 时支持滚轮与 `PgUp`/`PgDn` 滚动）
+    pub detail_max_scroll: usize,
     /// 可点击选项行热区：`(选项行区域, options 索引)`
     pub options: Vec<(Rect, usize)>,
     /// 底部边框提示动作按钮热区（如 `Enter 确认`、`Esc 拒绝`）
@@ -55,6 +65,9 @@ pub struct ElicitationHits {
     pub area: Rect,
     /// 多题页签热区：`(页签区域, field 索引)`
     pub tabs: Vec<(Rect, usize)>,
+    /// 【代理提问】【核对】核对入口与可返回修改的答案行
+    pub review_tab: Option<Rect>,
+    pub review_rows: Vec<(Rect, usize)>,
     /// 选项与自定义输入行热区：`(行区域, cursor_opt 索引, 是否为自定义输入行)`
     pub options: Vec<(Rect, usize, bool)>,
     /// URL 确认模式下的可点击链接区域
@@ -78,10 +91,114 @@ pub struct CompletionHits {
     pub footer_actions: Vec<(Rect, OverlayFooterAction)>,
 }
 
+/// 模型/上下文配置弹窗鼠标热区（支持单栏 `/context` 与双栏「思考等级 + 上下文窗口」）。
+#[derive(Default, Debug, Clone)]
+pub struct ModelConfigHits {
+    /// 弹窗外框整体区域（点击外部关闭）
+    pub popup: Rect,
+    /// 思考等级列区域（用于滚轮定位）
+    pub thinking_col: Rect,
+    /// 上下文窗口列区域（用于滚轮定位）
+    pub context_col: Rect,
+    /// 思考等级可点击项热区：`(行区域, thinking_choices 下标)`
+    pub thinking_items: Vec<(Rect, usize)>,
+    /// 上下文窗口可点击项热区：`(行区域, 上下文选项 0..6 下标)`
+    pub context_items: Vec<(Rect, usize)>,
+    /// 底部边框动作按钮热区（`Enter 确认` / `Esc 跳过`）
+    pub footer_actions: Vec<(Rect, OverlayFooterAction)>,
+}
+
+
+/// `/acp config` 共享 ACP 入口与启动命令配置弹窗鼠标热区。
+#[derive(Default, Debug, Clone)]
+pub struct AcpConfigHits {
+    /// 弹窗外框整体区域（点击外部关闭）
+    pub popup: Rect,
+    /// 左侧后端列表项热区：`(行区域, items 下标)`
+    pub backend_items: Vec<(Rect, usize)>,
+    /// 右侧各文本输入框热区：`(输入框区域, 焦点目标)`
+    pub field_boxes: Vec<(Rect, AcpConfigFocus)>,
+    /// 「设为默认」快捷按钮热区
+    pub set_default_btn: Rect,
+    /// 「恢复默认 / 删除」快捷按钮热区
+    pub reset_btn: Rect,
+    /// 底部边框动作按钮热区（保存 / 关闭）
+    pub footer_actions: Vec<(Rect, OverlayFooterAction)>,
+}
+
+
+/// `/system-prompt` 全屏离屏阅读器顶栏与底栏可交互动作按钮标识。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptViewerAction {
+    /// 切换顶部内容页签
+    SelectTab(PromptViewerTab),
+    /// 展开或折叠工具 JSON Schema
+    ToggleSchemas,
+    /// 开关自动软折行
+    ToggleWrap,
+    /// 从内置内核原地刷新快照
+    Refresh,
+    /// 复制当前页签完整正文到剪贴板
+    Copy,
+    /// 关闭全屏离屏阅读器返回主界面
+    Close,
+}
+
+/// `/system-prompt` 全屏离屏阅读器单帧鼠标热区与滚动布局元数据。
+#[derive(Default, Debug, Clone)]
+pub struct PromptViewerHits {
+    /// 顶栏页签与操作按钮热区列表
+    pub actions: Vec<(Rect, PromptViewerAction)>,
+    /// 右侧竖向滚动条可点击与拖拽热区（宽度 2 列便于精准命中）
+    pub scrollbar: Rect,
+    /// 本帧正文区实际可见行数（供 `PgUp`/`PgDn` 精准翻页）
+    pub visible_rows: usize,
+    /// 本帧正文区最大合法垂直滚动偏移
+    pub max_scroll: usize,
+    /// 本帧正文纯文本列宽（供缓存键与搜索折行对齐）
+    pub text_width: u16,
+}
+
+
+
+
+
+/// `/usage` AGY 账号额度弹窗鼠标热区与滚动元数据。
+#[derive(Default, Debug, Clone)]
+pub struct UsageModalHits {
+    /// 弹窗外框整体区域（点击外部关闭）
+    pub popup: Rect,
+    /// 底部边框动作按钮热区（`R 刷新` / `C 复制` / `Esc 关闭`）
+    pub footer_actions: Vec<(Rect, OverlayFooterAction)>,
+    /// 内容区可视行数
+    pub visible_rows: usize,
+    /// 内容区最大垂直滚动偏移
+    pub max_scroll: usize,
+}
+
+/// `/btw` 旁路追问浮窗鼠标热区与滚动元数据。
+#[derive(Default, Debug, Clone)]
+pub struct BtwModalHits {
+    /// 弹窗外框整体区域（点击外部关闭）
+    pub popup: Rect,
+    /// 底部边框动作按钮热区（`n 追问` / `c 复制` / `Esc 关闭`）
+    pub footer_actions: Vec<(Rect, OverlayFooterAction)>,
+    /// 内容区可视行数
+    pub visible_rows: usize,
+    /// 内容区最大垂直滚动偏移
+    pub max_scroll: usize,
+}
+
+
 /// 单帧内所有活跃浮层与抽屉的鼠标命中热区汇总。
 #[derive(Default, Debug, Clone)]
 pub struct OverlayHits {
     pub picker: PickerHits,
+    pub model_config: ModelConfigHits,
+    pub acp_config: AcpConfigHits,
+    pub usage_modal: UsageModalHits,
+    pub btw_modal: BtwModalHits,
+    pub prompt_viewer: PromptViewerHits,
     pub permission: PermissionHits,
     pub elicitation: ElicitationHits,
     pub completion: CompletionHits,
@@ -103,23 +220,41 @@ pub fn build_right_hint_line(
     segments: &[(&str, Option<OverlayFooterAction>)],
     hover: &HoverTarget,
 ) -> (Line<'static>, Vec<(Rect, OverlayFooterAction)>) {
-    let mut spans = Vec::with_capacity(segments.len() + 2);
-    let mut hits = Vec::new();
-    let content_w: usize = segments.iter().map(|(t, _)| t.width()).sum();
-    let total_w = u16::try_from(content_w + 2).unwrap_or(u16::MAX);
-
     let inner_left = block_area.x.saturating_add(1);
     let inner_right = block_area.right().saturating_sub(1);
     let inner_w = inner_right.saturating_sub(inner_left);
+
+    // 1. 窄屏下从左侧逐段裁剪前导说明，优先保留尾部核心动作按钮（如 Enter / Esc）防止热区被右侧截断
+    let mut start_idx = 0usize;
+    while start_idx + 1 < segments.len() {
+        let content_w: usize = segments[start_idx..].iter().map(|(t, _)| t.width()).sum();
+        if content_w + 2 <= usize::from(inner_w) {
+            break;
+        }
+        start_idx += 1;
+        while start_idx + 1 < segments.len()
+            && segments[start_idx].1.is_none()
+            && segments[start_idx].0.trim() == "·"
+        {
+            start_idx += 1;
+        }
+    }
+    let active_segments = &segments[start_idx..];
+
+    let mut spans = Vec::with_capacity(active_segments.len() + 2);
+    let mut hits = Vec::new();
+    let content_w: usize = active_segments.iter().map(|(t, _)| t.width()).sum();
+    let total_w = u16::try_from(content_w + 2).unwrap_or(u16::MAX);
     let start_x = if total_w >= inner_w {
         inner_left
     } else {
         inner_right.saturating_sub(total_w)
     };
 
+    // 2. 按精确屏幕坐标写入样式与动作热区
     spans.push(Span::styled(" ", theme::faint()));
     let mut cursor_x = start_x.saturating_add(1);
-    for &(text, action) in segments {
+    for &(text, action) in active_segments {
         let seg_w = u16::try_from(text.width()).unwrap_or(0);
         if let Some(act) = action {
             let hovered = matches!(hover, HoverTarget::OverlayAction(a) if *a == act);

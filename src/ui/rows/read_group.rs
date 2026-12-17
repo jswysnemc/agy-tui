@@ -1,5 +1,5 @@
-//! 连续读取工具归并模块：将连续多条纯文本文件读取折叠为紧凑单行「探索 aa bb cc」，
-//! 点击后原地展开为逐条「读取 aa」「读取 bb」并支持再次点击收起。
+//! 连续文件探索工具归并模块：将连续多条纯文本文件读取与 grep/find/ls 文件搜索折叠为紧凑单行「探索 aa bb cc」，
+//! 点击后原地展开为逐条「读取 aa」「搜索 foo」并支持再次点击收起。
 
 use ratatui::text::Span;
 use unicode_width::UnicodeWidthStr;
@@ -9,12 +9,15 @@ use crate::theme;
 use crate::transcript::{Entry, EntryKind};
 
 use super::read_preview::{extract_read_path, file_basename, is_read_tool_call};
+use super::search::is_file_search_tool;
+use super::search_request::file_search_label;
 use super::tool_image::resolve_tool_images;
-use super::{RenderRow, RowAction, RowCopyMeta, SPINNER, ToolLabelStyle};
+use super::{RenderRow, RowAction, RowCopyMeta, ToolLabelStyle};
 
-/// 判断单条时间线记录是否可并入连续读取「探索」分组。
+/// 判断单条时间线记录是否可并入连续文件探索「探索」分组。
 ///
-/// 规则：仅归并无 Diff、无图片预览且非子代理的普通读取工具，确保读图工具仍直接展示小图。
+/// 规则：归并无 Diff、无图片预览且非子代理的纯文本读取与文件搜索（grep/find/ls），
+/// 确保读图工具仍直接展示小图、Web 搜索保持独立搜索卡片。
 ///
 /// 参数:
 /// - `entry`: 待判断的时间线条目
@@ -39,7 +42,9 @@ pub(super) fn is_groupable_read_entry(
     else {
         return false;
     };
-    if !is_read_tool_call(name, kind) || !diffs.is_empty() {
+    let is_file_search = is_file_search_tool(name, kind);
+    let is_read = !is_file_search && is_read_tool_call(name, kind);
+    if (!is_read && !is_file_search) || !diffs.is_empty() {
         return false;
     }
     if crate::subagent::is_subagent_family_tool(name)
@@ -47,10 +52,17 @@ pub(super) fn is_groupable_read_entry(
     {
         return false;
     }
-    let clean_title = crate::sanitize::sanitize_inline(title);
-    let read_path = extract_read_path(&clean_title, raw_input.as_ref());
-    // 读图工具需保留小图直出体验，不收进纯文本探索条
-    resolve_tool_images(images, read_path.as_deref(), output, raw_input.as_ref()).is_empty()
+    if is_read {
+        let clean_title = crate::sanitize::sanitize_inline(title);
+        let read_path = extract_read_path(&clean_title, raw_input.as_ref());
+        // 读图工具需保留小图直出体验，不收进纯文本探索条
+        if !resolve_tool_images(images, read_path.as_deref(), output, raw_input.as_ref()).is_empty() {
+            return false;
+        }
+    } else if !images.is_empty() {
+        return false;
+    }
+    true
 }
 
 /// 判断单条读取工具是否处于失败/错误/取消态。
@@ -64,10 +76,11 @@ fn is_entry_failed(entry: &Entry) -> bool {
 
 /// 聚合连续读取组的状态图标、样式、失败条数与运行态标志。
 ///
-/// 视觉策略：全部成功打绿勾，部分失败使用琥珀色警告 `△` 避免整行变红，全部失败才使用红色 `✕`。
+/// 视觉策略：全部成功打绿勾，部分失败使用橙色（`theme::warn()`）对勾 `✓` 替代警告三角，全部失败才使用红色 `✕`。
 fn aggregate_status(
     entries: &[Entry],
-    tick: usize,
+    busy: bool,
+    elapsed_ms: u64,
 ) -> (&'static str, ratatui::style::Style, usize, bool) {
     let mut any_running = false;
     let mut failed_count = 0usize;
@@ -84,11 +97,16 @@ fn aggregate_status(
     }
     let all_failed = failed_count > 0 && failed_count == entries.len();
     if any_running {
-        (SPINNER[tick % SPINNER.len()], theme::accent(), failed_count, true)
+        let cell = if busy {
+            crate::ui::motion::tool_indicator(elapsed_ms)
+        } else {
+            crate::ui::motion::background_indicator(elapsed_ms)
+        };
+        (cell.glyph, cell.style, failed_count, true)
     } else if all_failed {
         ("✕", theme::error(), failed_count, false)
     } else if failed_count > 0 {
-        ("△", theme::warn(), failed_count, false)
+        ("✓", theme::warn(), failed_count, false)
     } else if any_pending {
         ("◌", theme::warn(), 0, true)
     } else {
@@ -101,6 +119,7 @@ fn read_entry_label(entry: &Entry) -> String {
     let EntryKind::Tool {
         name,
         title,
+        kind,
         raw_input,
         ..
     } = &entry.kind
@@ -108,18 +127,41 @@ fn read_entry_label(entry: &Entry) -> String {
         return String::new();
     };
     let clean_title = crate::sanitize::sanitize_inline(title);
-    let read_path = extract_read_path(&clean_title, raw_input.as_ref());
-    read_path
-        .as_deref()
-        .map(file_basename)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            if clean_title.eq_ignore_ascii_case(name) || clean_title.is_empty() {
-                name.clone()
-            } else {
-                clean_title
-            }
-        })
+    if is_file_search_tool(name, kind) {
+        let label = file_search_label(name, kind, &clean_title, raw_input.as_ref());
+        if !label.is_empty() {
+            return label;
+        }
+    }
+    if !is_file_search_tool(name, kind) {
+        let read_path = extract_read_path(&clean_title, raw_input.as_ref());
+        read_path
+            .as_deref()
+            .map(file_basename)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if clean_title.eq_ignore_ascii_case(name) || clean_title.is_empty() {
+                    name.clone()
+                } else {
+                    clean_title
+                }
+            })
+    } else {
+        name.to_string()
+    }
+}
+
+/// 【终端】【探索计数】根据 entries 中工具类型和 labels 语言返回计数后缀，混合组按操作次数统计。
+fn group_count(entries: &[Entry], labels: ToolLabelStyle) -> String {
+    let total = entries.len();
+    if entries.iter().any(|entry| matches!(&entry.kind, EntryKind::Tool { name, kind, .. } if is_file_search_tool(name, kind))) {
+        match labels {
+            ToolLabelStyle::Zh => format!(" · {total} 项操作"),
+            ToolLabelStyle::Semantic => format!(" · {total} actions"),
+        }
+    } else {
+        labels.read_group_count_suffix(total)
+    }
 }
 
 /// 将连续读取组渲染为收起态单行摘要：`✓ 探索 aa bb cc ▸` 或 `✓ Explored aa bb cc ▸`。
@@ -127,20 +169,21 @@ fn read_entry_label(entry: &Entry) -> String {
 /// 参数:
 /// - `entries`: 连续可归并的读取条目切片（长度 >= 2）
 /// - `width`: 正文可用列宽
-/// - `tick`: 动效帧计数
+/// - `elapsed_ms`: 应用运行时长（毫秒）
 /// - `tool_labels`: 当前工具标签语言风格
 /// - `out`: 正文渲染行向量
 pub(super) fn build_collapsed_read_group(
     entries: &[Entry],
     width: u16,
-    tick: usize,
+    busy: bool,
+    elapsed_ms: u64,
     tool_labels: ToolLabelStyle,
     out: &mut Vec<RenderRow>,
 ) {
     let Some(first) = entries.first() else {
         return;
     };
-    let (icon, icon_style, failed_count, any_running) = aggregate_status(entries, tick);
+    let (icon, icon_style, failed_count, any_running) = aggregate_status(entries, busy, elapsed_ms);
     let all_failed = failed_count > 0 && failed_count == entries.len();
 
     // 1. 收集展示文件名并记录每个文件名是否失败（同一文件仅保留首次出现位置，仅失败文件名标红）
@@ -160,7 +203,7 @@ pub(super) fn build_collapsed_read_group(
     }
     let total_reads = entries.len();
     let count_suffix = if names.len() < total_reads {
-        tool_labels.read_group_count_suffix(total_reads)
+        group_count(entries, tool_labels)
     } else {
         String::new()
     };
@@ -246,27 +289,32 @@ pub(super) fn build_collapsed_read_group(
 /// 参数:
 /// - `entries`: 连续读取条目切片
 /// - `width`: 正文可用列宽
-/// - `tick`: 动效帧计数
+/// - `elapsed_ms`: 应用运行时长（毫秒）
 /// - `tool_labels`: 当前工具标签语言风格
 /// - `out`: 正文渲染行向量
 pub(super) fn build_expanded_read_group_header(
     entries: &[Entry],
     width: u16,
-    tick: usize,
+    busy: bool,
+    elapsed_ms: u64,
     tool_labels: ToolLabelStyle,
     out: &mut Vec<RenderRow>,
 ) {
     let Some(first) = entries.first() else {
         return;
     };
-    let (icon, icon_style, failed_count, any_running) = aggregate_status(entries, tick);
+    let (icon, icon_style, failed_count, any_running) = aggregate_status(entries, busy, elapsed_ms);
     let all_failed = failed_count > 0 && failed_count == entries.len();
     let failed_suffix = if failed_count > 0 {
         tool_labels.read_group_failed_suffix(failed_count)
     } else {
         String::new()
     };
-    let label = tool_labels.read_group_expanded_header(entries.len(), any_running);
+    let label = if entries.iter().all(|e| matches!(&e.kind, EntryKind::Tool { name, kind, .. } if !is_file_search_tool(name, kind))) {
+        tool_labels.read_group_expanded_header(entries.len(), any_running)
+    } else {
+        format!("{}{}", tool_labels.read_group_prefix(any_running).trim_end(), group_count(entries, tool_labels))
+    };
     let budget = width
         .saturating_sub(4 + u16::try_from(failed_suffix.width()).unwrap_or(0))
         .max(6);
@@ -288,11 +336,7 @@ pub(super) fn build_expanded_read_group_header(
         links: Vec::new(),
         buttons: Vec::new(),
         action: RowAction::ToggleReadGroup,
-        copy_meta: RowCopyMeta {
-            content_left: 0,
-            decorative: true,
-            join_previous: false,
-        },
+        copy_meta: RowCopyMeta::decorative_line(0),
     });
 }
 

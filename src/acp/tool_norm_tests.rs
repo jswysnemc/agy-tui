@@ -1,33 +1,11 @@
-//! 【ACP 适配】【Codex / Claude 归一化与渲染测试】验证 Claude/Codex 工具名、MCP、Shell 数组、
-//! Diff 提取、流式增量输出以及中英文双风格渲染效果。
+//! ACP 工具归一化与增量参数提取单元测试。
 
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
 use serde_json::json;
-use unicode_width::UnicodeWidthStr;
 
-use crate::acp::parse::parse_session_update;
 use crate::acp::tool_norm::{
     extract_locations, extract_raw_tool_name, is_non_shell_tool, normalize_tool_call,
 };
-use crate::acp::{AcpEvent, ToolDiff};
-use crate::app::App;
-use crate::theme::{self, ThemePreset};
-
-fn screen_text(term: &Terminal<TestBackend>) -> String {
-    let buf = term.backend().buffer();
-    let mut out = String::new();
-    for y in 0..buf.area.height {
-        let mut x = 0u16;
-        while x < buf.area.width {
-            let sym = buf[(x, y)].symbol();
-            out.push_str(sym);
-            x += u16::try_from(sym.width()).unwrap_or(1).max(1);
-        }
-        out.push('\n');
-    }
-    out
-}
+use crate::acp::ToolDiff;
 
 #[test]
 fn normalizes_claude_acp_meta_tool_names_and_mcp_acp_wrappers() {
@@ -142,7 +120,7 @@ fn normalizes_codex_acp_shell_array_mcp_and_file_change() {
     let mcp = json!({
         "title": "context7: get-library-docs",
         "kind": "execute",
-        "rawInput": { "server": "context7", "tool": "get-library-docs", "arguments": { "query": "ratatui" } },
+        "rawInput": { "server": "context7", "tool": "get-library-docs", "arguments": { "query": "acp" } },
         "_meta": { "is_mcp_tool_call": true }
     });
     let mnorm = normalize_tool_call(
@@ -156,7 +134,7 @@ fn normalizes_codex_acp_shell_array_mcp_and_file_change() {
     );
     assert_eq!(mnorm.name, "context7/get-library-docs");
     assert_eq!(mnorm.kind, "mcp");
-    assert_eq!(mnorm.title, "context7/get-library-docs · ratatui");
+    assert_eq!(mnorm.title, "context7/get-library-docs · ratatui".replace("ratatui", "acp"));
     assert!(is_non_shell_tool(&mnorm.name, &mnorm.kind));
 
     let diffs = vec![ToolDiff {
@@ -176,77 +154,4 @@ fn normalizes_codex_acp_shell_array_mcp_and_file_change() {
     assert_eq!(enorm.name, "edit_file");
     assert_eq!(enorm.kind, "edit");
     assert_eq!(enorm.title, "/repo/src/lib.rs");
-}
-
-#[test]
-fn renders_codex_and_claude_tools_semantically_without_raw_tool_or_fake_shell() {
-    theme::init(ThemePreset::CatppuccinMocha, true);
-    let mut app = App::new(None, "/repo".into(), None, false, false);
-    app.connecting = false;
-    app.transcript.session_id = Some("s-acp".into());
-    app.transcript
-        .push_user("测试 Codex 与 Claude 工具渲染".into(), Vec::new());
-
-    let updates = [
-        json!({
-            "sessionUpdate": "tool_call",
-            "toolCallId": "c_mcp",
-            "title": "context7: query-docs",
-            "kind": "execute",
-            "status": "completed",
-            "rawInput": { "server": "context7", "tool": "query-docs", "arguments": { "query": "acp" } },
-            "_meta": { "is_mcp_tool_call": true }
-        }),
-        json!({
-            "sessionUpdate": "tool_call",
-            "toolCallId": "c_cmd",
-            "title": "Running command",
-            "kind": "execute",
-            "status": "completed",
-            "rawInput": { "command": ["/bin/zsh", "-lc", "cargo check"] }
-        }),
-        json!({
-            "sessionUpdate": "tool_call",
-            "toolCallId": "c_kill",
-            "title": "Kill Process",
-            "kind": "execute",
-            "status": "completed",
-            "rawInput": { "shell_id": "bash_9" },
-            "_meta": { "claudeCode": { "toolName": "KillShell" } }
-        }),
-        json!({
-            "sessionUpdate": "tool_call",
-            "toolCallId": "c_agent",
-            "title": "Agent",
-            "kind": "other",
-            "status": "completed",
-            "rawInput": { "subagent_type": "Explore", "description": "Audit protocol" },
-            "_meta": { "claudeCode": { "toolName": "Agent" } }
-        }),
-    ];
-    for raw in updates {
-        let update = parse_session_update(&raw).expect("update should parse");
-        app.handle_acp_event(AcpEvent::Update {
-            session_id: "s-acp".into(),
-            update,
-        });
-    }
-
-    let mut term = Terminal::new(TestBackend::new(110, 24)).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-    let zh = screen_text(&term);
-    assert!(zh.contains("MCP · context7/query-docs · acp"), "zh:\n{zh}");
-    assert!(!zh.contains("$ context7"), "MCP must not show $ prompt:\n{zh}");
-    assert!(zh.contains("执行 · $ cargo check"), "zh shell:\n{zh}");
-    assert!(zh.contains("终止进程 · bash_9"), "zh kill:\n{zh}");
-    assert!(!zh.contains("$ Kill Process"), "KillShell must not show $ prompt:\n{zh}");
-    assert!(zh.contains("✓ 子代理 · Explore: Audit protocol"), "zh agent:\n{zh}");
-
-    app.submit_text("/tools en".into());
-    term.draw(|f| app.render(f)).unwrap();
-    let en = screen_text(&term);
-    assert!(en.contains("Called MCP · context7/query-docs · acp"), "en:\n{en}");
-    assert!(en.contains("Ran · $ cargo check"), "en shell:\n{en}");
-    assert!(en.contains("Stopped · bash_9"), "en kill:\n{en}");
-    assert!(en.contains("✓ Delegated · Explore: Audit protocol"), "en agent:\n{en}");
 }

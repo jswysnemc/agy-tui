@@ -1,58 +1,12 @@
 //! 运行中用户输入的消息队列与并发插话（steer）调度逻辑。
 
-use serde::{Deserialize, Serialize};
-
 use crate::acp::{AcpCommand, ImagePayload, TurnUsage};
 use crate::transcript::ImageChip;
 use crate::ui::overlay::{PickerItem, PickerKind, PickerState};
 
+pub use crate::prefs::QueuedMode;
+
 use super::{App, PendingImage};
-
-/// Agent 运行期间新提交消息的处理策略。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum QueuedMode {
-    /// 先进入本地待发队列，等待当前回合结束后自动发送
-    #[default]
-    Queue,
-    /// 不阻塞等待，直接并发发出 Prompt（由支持 steer 的后端中途融合）
-    SendImmediately,
-}
-
-impl QueuedMode {
-    /// 返回用于选择器展示的完整中文标签。
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Queue => "排队等待 (queue)",
-            Self::SendImmediately => "即时插话 (steer)",
-        }
-    }
-
-    /// 返回用于底栏紧凑徽标的简短中文标签。
-    pub fn short_label(self) -> &'static str {
-        match self {
-            Self::Queue => "排队",
-            Self::SendImmediately => "即时插话",
-        }
-    }
-
-    /// 解析 `/queue` 命令参数。
-    ///
-    /// 参数:
-    /// - `raw`: 用户传入的子参数
-    ///
-    /// 返回:
-    /// - 匹配时返回目标 `QueuedMode`，无法识别返回 `None`
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "queue" | "q" | "wait" | "排队" => Some(Self::Queue),
-            "steer" | "immediate" | "send-immediately" | "now" | "插话" | "即时" => {
-                Some(Self::SendImmediately)
-            }
-            _ => None,
-        }
-    }
-}
 
 /// 一条已提交但等待发出或在途并发发送的用户消息。
 #[derive(Debug, Clone)]
@@ -61,9 +15,29 @@ pub struct QueuedMessage {
     pub images: Vec<PendingImage>,
     /// 并发插话被后端拒绝并回退队列后若已插入记录，不再重复写入一条用户气泡
     pub already_displayed: bool,
+    /// 是否由用户通过输入框或微信直接主动提交（用于区分人工接管 Worker 与父会话/Bot 下发指令）
+    pub from_user: bool,
 }
 
 impl QueuedMessage {
+    /// 【终端会话】【图片输入】从发往 Bot 的正文 text 移除本条消息的界面标签，返回真实问题
+    pub(super) fn bot_prompt(&self, mut text: String) -> String {
+        if self.images.is_empty() {
+            return text;
+        }
+        for image in &self.images {
+            if !image.label.is_empty() {
+                text = text.replacen(&image.label, "", 1);
+            }
+        }
+        let question = text.trim();
+        if question.is_empty() {
+            "请查看并描述随消息附上的图片。".to_owned()
+        } else {
+            question.to_owned()
+        }
+    }
+
     /// 生成单行队列预览文本（折叠换行并在仅附带图片时展示数量占位）。
     ///
     /// 返回:
@@ -135,24 +109,62 @@ impl App {
     ///
     /// 参数:
     /// - `msg`: 待发送的消息载荷（含文本与附加图片）
-    pub(super) fn dispatch_prompt(&mut self, msg: QueuedMessage) {
+    pub(crate) fn dispatch_prompt(&mut self, msg: QueuedMessage) {
         if self.active_worker.as_ref().is_some_and(|w| w.closed) {
-            self.toast("该 Worker 已关闭，无法继续发送消息", true);
+            self.toast(
+                crate::i18n::t(
+                    self.tool_labels,
+                    "该 Worker 已关闭，无法继续发送消息",
+                    "This Worker is closed and cannot accept messages",
+                ),
+                true,
+            );
             return;
         }
         let Some(sid) = self.transcript.session_id.clone() else {
             self.queued_messages.push_front(msg);
-            self.toast("ACP 会话尚未就绪，消息已暂存队列", true);
+            self.toast(
+                crate::i18n::t(
+                    self.tool_labels,
+                    "ACP 会话尚未就绪，消息已暂存队列",
+                    "Session not ready yet; message queued",
+                ),
+                true,
+            );
             return;
         };
 
         // 1. 构建用户可见文本、图片标签与协议二进制载荷，并透明转译 #skill 引用
         let (display_text, chips, payloads) = Self::build_prompt_payloads(&msg);
         let prompt_text = if msg.text.contains('#') {
+            let is_builtin_backend = if self.active_backend_id == 0 {
+                self.primary_host.is_builtin
+            } else {
+                self.workers
+                    .clients
+                    .get(&self.active_backend_id)
+                    .is_some_and(crate::backend::BackendHandle::is_builtin)
+            };
             let skills = self.completion_cache.skills_for(&self.cwd);
-            crate::completion::rewrite_skill_mentions(&msg.text, skills, &self.available_commands)
+            crate::completion::rewrite_skill_mentions_for_backend(
+                &msg.text,
+                skills,
+                &self.available_commands,
+                is_builtin_backend,
+            )
         } else {
             msg.text.clone()
+        };
+
+        let prompt_text = if self
+            .transcript
+            .session_id
+            .as_deref()
+            .is_some_and(|sid| sid.starts_with("bot_"))
+        {
+            msg.bot_prompt(prompt_text)
+        } else {
+            prompt_text
         };
 
         // 2. 非并发新回合前闭合遗留异步续答并重置回合计时；并发插话保持现有回合计时
@@ -162,10 +174,15 @@ impl App {
             self.transcript.begin_turn();
         }
 
-        // 3. 写入对话用户消息记录（拒绝回滚保留条目时不重复追加）
+        // 3. 写入对话用户消息记录（拒绝回滚保留条目时不重复追加），若为用户直接接管 Worker 则记录近期人工消息
         let user_entry_id = if msg.already_displayed {
             None
         } else {
+            if msg.from_user
+                && let Some(w) = &mut self.active_worker
+            {
+                w.record_human_takeover(&display_text);
+            }
             self.transcript.push_user(display_text, chips);
             self.transcript.entries.last().map(|e| e.id)
         };
@@ -192,12 +209,25 @@ impl App {
                 });
             }
             if was_concurrent {
-                self.toast("已并发插话发送，等待 Agent 融合处理", false);
+                self.toast(
+                    crate::i18n::t(
+                        self.tool_labels,
+                        "已并发插话发送，等待 Agent 融合处理",
+                        "Steer message sent concurrently",
+                    ),
+                    false,
+                );
             }
         } else {
             self.busy = false;
-            self.transcript
-                .push_notice("当前为 --demo 离线预览模式，去掉 --demo 即可连接 agy acp", false);
+            self.transcript.push_notice(
+                crate::i18n::t(
+                    self.tool_labels,
+                    "当前为 --demo 离线预览模式，去掉 --demo 即可连接后端",
+                    "Offline --demo preview mode; remove --demo to connect a backend",
+                ),
+                false,
+            );
         }
     }
 
@@ -208,10 +238,12 @@ impl App {
     pub(super) fn enqueue_message(&mut self, msg: QueuedMessage) {
         self.queued_messages.push_back(msg);
         let count = self.queued_messages.len();
-        self.toast(
-            format!("已加入待发队列（第 {count} 条 · Ctrl+S 立即插话 · ↑ 撤回）"),
-            false,
-        );
+        let msg = if crate::i18n::is_en(self.tool_labels) {
+            format!("Queued (#{count} · Ctrl+S steer now · ↑ recall)")
+        } else {
+            format!("已加入待发队列（第 {count} 条 · Ctrl+S 立即插话 · ↑ 撤回）")
+        };
+        self.toast(msg, false);
     }
 
     /// 当处于纯空闲且无异步续答时，自动出队发送下一条排队消息。
@@ -253,7 +285,10 @@ impl App {
         };
         self.editor.replace_from_external(restored, &markers);
         self.pending_images = last.images;
-        self.toast("已将排队消息撤回至输入框", false);
+        self.toast(
+            crate::i18n::t(self.tool_labels, "已将排队消息撤回至输入框", "Recalled queued message to input"),
+            false,
+        );
         true
     }
 
@@ -274,10 +309,13 @@ impl App {
     pub(super) fn set_queued_mode(&mut self, mode: QueuedMode) {
         self.queued_mode = mode;
         self.save_prefs();
-        self.toast(
-            format!("运行中发送模式已切换为：{}", mode.label()),
-            false,
-        );
+        let lang = self.tool_labels;
+        let msg = if crate::i18n::is_en(lang) {
+            format!("Send mode while busy: {}", mode.label_styled(lang))
+        } else {
+            format!("运行中发送模式已切换为：{}", mode.label_styled(lang))
+        };
+        self.toast(msg, false);
     }
 
     /// 处理某个 `session/prompt` 正常结束响应，仅在全部在途请求收尾后闭合回合与自动出队。
@@ -375,17 +413,27 @@ impl App {
 
     /// 打开 `/queue` 交互选择器，便于切换排队/插话模式及管理当前队列。
     pub(super) fn open_queue_picker(&mut self) {
+        use crate::i18n::{is_en, t};
+        let lang = self.tool_labels;
         let mut items = vec![
             PickerItem::simple(
                 "mode:queue",
-                "排队等待 (queue)",
-                "Agent 运行期间按 Enter 将消息加入待发队列，回合完成后自动发出",
+                QueuedMode::Queue.label_styled(lang),
+                t(
+                    lang,
+                    "Agent 运行期间按 Enter 将消息加入待发队列，回合完成后自动发出",
+                    "Queue messages while busy and send automatically when turn finishes",
+                ),
                 self.queued_mode == QueuedMode::Queue,
             ),
             PickerItem::simple(
                 "mode:steer",
-                "即时插话 (steer)",
-                "Agent 运行期间按 Enter 直接并发发出消息（需后端支持并发 Prompt）",
+                QueuedMode::SendImmediately.label_styled(lang),
+                t(
+                    lang,
+                    "Agent 运行期间按 Enter 直接并发发出消息（需后端支持并发 Prompt）",
+                    "Send immediately while busy to steer the active turn",
+                ),
                 self.queued_mode == QueuedMode::SendImmediately,
             ),
         ];
@@ -394,13 +442,13 @@ impl App {
             let count = self.queued_messages.len();
             items.push(PickerItem::simple(
                 "send_next",
-                "立即插话发送队首消息 (Ctrl+S)",
+                t(lang, "立即插话发送队首消息 (Ctrl+S)", "Steer next queued message now (Ctrl+S)"),
                 head.preview(),
                 false,
             ));
             items.push(PickerItem::simple(
                 "recall_last",
-                "撤回最近排队消息到输入框 (↑)",
+                t(lang, "撤回最近排队消息到输入框 (↑)", "Recall last queued message to input (↑)"),
                 self.queued_messages
                     .back()
                     .map(QueuedMessage::preview)
@@ -409,15 +457,19 @@ impl App {
             ));
             items.push(PickerItem::simple(
                 "clear",
-                format!("清空待发队列（共 {count} 条）"),
-                "丢弃当前所有尚未发出的排队消息",
+                if is_en(lang) {
+                    format!("Clear queue ({count} message{})", if count == 1 { "" } else { "s" })
+                } else {
+                    format!("清空待发队列（共 {count} 条）")
+                },
+                t(lang, "丢弃当前所有尚未发出的排队消息", "Discard all pending queued messages"),
                 false,
             ));
         }
 
         self.picker = Some(PickerState::new(
             PickerKind::Queue,
-            "运行中消息发送与队列管理 (/queue)",
+            t(lang, "运行中消息发送与队列管理 (/queue)", "Send Strategy & Queue (/queue)"),
             items,
             usize::from(self.queued_mode == QueuedMode::SendImmediately),
         ));
@@ -427,7 +479,8 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::{AcpClient, AcpEvent};
+    use crate::acp::AcpEvent;
+    use crate::backend::BackendHandle;
     use crate::clipboard::LoadedImage;
 
     fn make_test_image(label: &str) -> PendingImage {
@@ -442,10 +495,33 @@ mod tests {
         }
     }
 
+    /// 【终端会话】【图片发送】验证单图和多图消息保留附件，模型正文不含预览标签
+    #[test]
+    fn bot_image_labels_stay_in_the_preview() {
+        for (input, expected, count) in [
+            ("[图片 1]", "请查看并描述随消息附上的图片。", 1),
+            ("[图片 1] 对比两张图 [图片 2]", "对比两张图", 2),
+        ] {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut app = App::new(Some(BackendHandle::dummy_for_test(tx)), "/tmp".into(), None, false, false);
+            app.connecting = false;
+            app.transcript.session_id = Some("bot_studio".into());
+            for n in 1..=count {
+                app.pending_images.push(make_test_image(&format!("[图片 {n}]")));
+            }
+            app.submit_text(input.into());
+            let AcpCommand::Prompt { text, images, .. } = rx.try_recv().unwrap() else { panic!("未投递图文消息") };
+            assert_eq!(text, expected);
+            assert_eq!(images.len(), count);
+            assert!(images.iter().all(|img| img.base64_data == "AQID"));
+            assert_eq!(app.in_flight_prompts[0].message.text, input);
+        }
+    }
+
     #[test]
     fn queue_mode_enqueues_while_busy_and_flushes_after_turn_finishes() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut app = App::new(Some(AcpClient::dummy_for_test(tx)), "/tmp".into(), None, false, false);
+        let mut app = App::new(Some(BackendHandle::dummy_for_test(tx)), "/tmp".into(), None, false, false);
         app.connecting = false;
         app.transcript.session_id = Some("sess-1".into());
         app.queued_mode = QueuedMode::Queue;
@@ -485,7 +561,7 @@ mod tests {
     #[test]
     fn steer_mode_and_rejection_rollback_restore_to_front_of_queue() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut app = App::new(Some(AcpClient::dummy_for_test(tx)), "/tmp".into(), None, false, false);
+        let mut app = App::new(Some(BackendHandle::dummy_for_test(tx)), "/tmp".into(), None, false, false);
         app.connecting = false;
         app.transcript.session_id = Some("sess-1".into());
         app.queued_mode = QueuedMode::SendImmediately;
@@ -540,7 +616,7 @@ mod tests {
     #[test]
     fn cancelled_turn_preserves_queue_and_allows_recall_to_editor() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut app = App::new(Some(AcpClient::dummy_for_test(tx)), "/tmp".into(), None, false, false);
+        let mut app = App::new(Some(BackendHandle::dummy_for_test(tx)), "/tmp".into(), None, false, false);
         app.connecting = false;
         app.transcript.session_id = Some("sess-1".into());
         app.queued_mode = QueuedMode::Queue;
@@ -573,7 +649,7 @@ mod tests {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut app = App::new(Some(AcpClient::dummy_for_test(tx)), "/tmp".into(), None, false, false);
+        let mut app = App::new(Some(BackendHandle::dummy_for_test(tx)), "/tmp".into(), None, false, false);
         app.connecting = false;
         app.transcript.session_id = Some("sess-1".into());
         app.queued_mode = QueuedMode::Queue;

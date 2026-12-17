@@ -4,14 +4,14 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::clipboard::{self, ClipboardContent, LoadedImage};
+use crate::clipboard::{self, ClipboardContent};
 use crate::completion::CompletionKind;
 use crate::input::AtomKind;
 use crate::paste::WindowsPasteOutcome;
 
 use crate::ui::overlay::PickerKind;
 
-use super::{App, PendingImage};
+use super::App;
 
 impl App {
     #[cfg(test)]
@@ -25,6 +25,31 @@ impl App {
             return;
         }
 
+        if self.should_quit {
+            return;
+        }
+        let ctrl_c = is_ctrl_char(key.code, key.modifiers, 'c');
+        if !ctrl_c {
+            self.last_ctrl_c = None;
+        }
+        if self.picker.as_ref().is_some_and(|p| p.kind == PickerKind::Quit) {
+            self.handle_picker_key(key);
+            return;
+        }
+
+        if self.inspecting_context() {
+            self.windows_paste.reset();
+            self.context_key(key);
+            return;
+        }
+
+        // -1. `/system-prompt` 全屏离屏阅读器独占捕获全部按键（q/Esc 返回主界面）
+        if self.prompt_viewer.is_some() {
+            self.windows_paste.reset();
+            self.handle_prompt_viewer_key(key);
+            return;
+        }
+
         // 0. 微信扫码登录浮层优先捕获按键（Esc 关闭 / R 刷新 / 验证码输入）
         if self.wechat.login_overlay.is_some() {
             self.windows_paste.reset();
@@ -32,7 +57,86 @@ impl App {
             return;
         }
 
-        // 1. 权限审批抽屉与代理提问表单优先
+        // 0.7 `/context` 及切模型后联动的「思考等级 + 上下文窗口」弹窗捕获按键
+        if self.model_config_modal.is_some() {
+            self.windows_paste.reset();
+            self.handle_model_config_key(key);
+            return;
+        }
+
+        // 0.75 `/acp config` 共享 ACP 入口与启动命令配置弹窗捕获按键
+        if self.acp_config_modal.is_some() {
+            self.windows_paste.reset();
+            self.handle_acp_config_key(key);
+            return;
+        }
+
+        // 0.77 `/usage` AGY 账号额度弹窗捕获按键
+        if self.usage_modal.is_some() {
+            self.windows_paste.reset();
+            self.handle_usage_modal_key(key);
+            return;
+        }
+
+        // 0.78 `/btw` 旁路追问浮窗捕获按键
+        if self.btw_modal.is_some() {
+            self.windows_paste.reset();
+            self.handle_btw_key(key);
+            return;
+        }
+
+        // 1. 模态选择器（视觉与鼠标均位于底部抽屉之上，按键路由必须一致防止误操作隐藏抽屉）
+        if self.picker.is_some() {
+            self.windows_paste.reset();
+            self.handle_picker_key(key);
+            return;
+        }
+
+        if ctrl_c {
+            self.windows_paste.reset();
+            // 若存在鼠标划词选区，Ctrl+C 直接复制选区并取消高亮
+            if let Some(sel) = self.selection.take() {
+                let text = self.last_hits.extract_selection(sel);
+                if !text.is_empty() {
+                    let count = text.chars().count();
+                    clipboard::copy_text(&text);
+                    let msg = if crate::i18n::is_en(self.tool_labels) {
+                        format!("Copied selection ({count} chars)")
+                    } else {
+                        format!("已复制选中内容 ({count} 字符)")
+                    };
+                    self.toast(msg, false);
+                    return;
+                }
+            }
+            // 【终端】【Bot 退出】在子标签和审批抽屉接管按键前确认退出，保留未发送的草稿
+            if self.child_tabs.active.is_some() || self.current_bot_id().is_some() {
+                self.request_quit();
+                return;
+            }
+        }
+        if is_ctrl_char(key.code, key.modifiers, 'h')
+            && (self.child_tabs.active.is_some()
+                || (self.permission.is_none() && self.elicitation.is_none()))
+        {
+            self.open_input_history();
+            return;
+        }
+        if self.handle_preview_shortcut(key) {
+            self.windows_paste.reset();
+            return;
+        }
+        if self.child_tabs.active.is_some() {
+            if self.child_waiting() {
+                self.with_child_permission(|app| app.handle_permission_key(key));
+            } else if !self.handle_child_key(key) {
+                self.edit_child_message(key);
+            }
+            self.windows_paste.reset();
+            return;
+        }
+
+        // 2. 权限审批抽屉与代理提问表单
         if self.permission.is_some() {
             self.windows_paste.reset();
             self.handle_permission_key(key);
@@ -41,13 +145,6 @@ impl App {
         if self.elicitation.is_some() {
             self.windows_paste.reset();
             self.handle_elicitation_key(key);
-            return;
-        }
-
-        // 2. 模态选择器优先
-        if self.picker.is_some() {
-            self.windows_paste.reset();
-            self.handle_picker_key(key);
             return;
         }
 
@@ -102,40 +199,37 @@ impl App {
             }
         }
         match (key.code, key.modifiers) {
-            (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-                self.windows_paste.reset();
-                // 若存在鼠标划词选区，Ctrl+C 直接复制选区并取消高亮
-                if let Some(sel) = self.selection.take() {
-                    let text = self.last_hits.extract_selection(sel);
-                    if !text.is_empty() {
-                        let count = text.chars().count();
-                        clipboard::copy_text(&text);
-                        self.toast(format!("已复制选中内容 ({count} 字符)"), false);
-                        return;
-                    }
-                }
-                if self.is_generating() {
+            _ if ctrl_c => {
+                if self.last_ctrl_c.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+                    self.request_quit();
+                } else if self.is_generating() {
                     self.cancel_turn();
+                    self.last_ctrl_c = Some(Instant::now());
                 } else if !self.editor.is_empty() || !self.pending_images.is_empty() {
                     self.editor.clear();
                     self.pending_images.clear();
-                    self.toast("已清空输入框（再按一次 Ctrl+C 退出）", false);
+                    self.toast(
+                        crate::i18n::t(
+                            self.tool_labels,
+                            "已清空输入框（再按一次 Ctrl+C 退出）",
+                            "Input cleared (press Ctrl+C again to quit)",
+                        ),
+                        false,
+                    );
                     self.last_ctrl_c = Some(Instant::now());
-                } else if self
-                    .last_ctrl_c
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
-                {
-                    self.should_quit = true;
                 } else {
                     self.last_ctrl_c = Some(Instant::now());
-                    self.toast("再按一次 Ctrl+C 退出", false);
+                    self.toast(
+                        crate::i18n::t(self.tool_labels, "再按一次 Ctrl+C 退出", "Press Ctrl+C again to quit"),
+                        false,
+                    );
                 }
                 return;
             }
             (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
                 self.windows_paste.reset();
                 if self.editor.is_empty() {
-                    self.should_quit = true;
+                    self.request_quit();
                 } else if let Some(atom) = self.editor.delete()
                     && atom.kind == AtomKind::Image {
                         self.prune_pending_images();
@@ -144,27 +238,19 @@ impl App {
             }
             (KeyCode::Char('b'), KeyModifiers::CONTROL) => {
                 self.windows_paste.reset();
-                self.show_sidebar = !self.show_sidebar;
-                self.save_prefs();
-                self.toast(
-                    if self.show_sidebar {
-                        "已开启右侧边栏"
-                    } else {
-                        "已隐藏右侧边栏"
-                    },
-                    false,
-                );
+                self.toggle_sidebar();
                 return;
             }
             (KeyCode::Char('o'), KeyModifiers::CONTROL) => {
                 self.windows_paste.reset();
                 self.all_expanded = !self.all_expanded;
                 self.transcript.toggle_all_details(self.all_expanded);
+                let lang = self.tool_labels;
                 self.toast(
                     if self.all_expanded {
-                        "已展开全部思考与工具详情"
+                        crate::i18n::t(lang, "已展开全部思考与工具详情", "Expanded all thinking & tool details")
                     } else {
-                        "已折叠全部思考与工具详情"
+                        crate::i18n::t(lang, "已折叠全部思考与工具详情", "Collapsed all thinking & tool details")
                     },
                     false,
                 );
@@ -178,7 +264,10 @@ impl App {
                 if !expanded.trim().is_empty() || !self.pending_images.is_empty() {
                     self.submit_message(expanded, true);
                 } else if !self.send_queued_head_immediately() {
-                    self.toast("输入框与待发队列均为空", false);
+                    self.toast(
+                        crate::i18n::t(self.tool_labels, "输入框与待发队列均为空", "Input and queue are both empty"),
+                        false,
+                    );
                 }
                 return;
             }
@@ -277,47 +366,52 @@ impl App {
         // 4. 统一输入补全菜单导航（`/` 命令、`#` Skills、`@` 文件）
         if let Some(menu) = self.active_completion_menu() {
             let len = menu.items.len();
-            let sel = self.completion_selected.min(len.saturating_sub(1));
-            match key.code {
-                KeyCode::Up => {
-                    self.completion_selected = if sel == 0 { len - 1 } else { sel - 1 };
-                    return;
-                }
-                KeyCode::Down => {
-                    self.completion_selected = (sel + 1) % len;
-                    return;
-                }
-                KeyCode::Tab => {
-                    if let Some(item) = menu.items.get(sel) {
-                        self.editor
-                            .replace_before_cursor(menu.replace_start, &item.insert_text);
-                        self.completion_selected = 0;
+            if len > 0 {
+                let sel = self.completion_selected.min(len.saturating_sub(1));
+                match key.code {
+                    KeyCode::Up => {
+                        self.completion_selected = if sel == 0 { len - 1 } else { sel - 1 };
+                        return;
                     }
-                    return;
-                }
-                KeyCode::Enter if key.modifiers.is_empty() => {
-                    if let Some(item) = menu.items.get(sel) {
-                        match menu.kind {
-                            CompletionKind::Command => {
-                                let cmd = item
-                                    .command_name
-                                    .as_deref()
-                                    .map(|n| format!("/{n}"))
-                                    .unwrap_or_else(|| item.label.clone());
-                                self.editor.clear();
-                                self.completion_selected = 0;
-                                self.submit_text(cmd);
+                    KeyCode::Down => {
+                        self.completion_selected = (sel + 1) % len;
+                        return;
+                    }
+                    KeyCode::Tab => {
+                        if menu.kind == CompletionKind::Command {
+                            if self.handle_command_completion_key(&menu, sel, KeyCode::Tab) {
+                                return;
                             }
-                            CompletionKind::Skill | CompletionKind::File => {
-                                self.editor
-                                    .replace_before_cursor(menu.replace_start, &item.insert_text);
-                                self.completion_selected = 0;
-                            }
+                        } else if let Some(item) = menu.items.get(sel) {
+                            self.editor
+                                .replace_before_cursor(menu.replace_start, &item.insert_text);
+                            self.completion_selected = 0;
+                            return;
                         }
                     }
-                    return;
+                    KeyCode::Enter if key.modifiers.is_empty() => match menu.kind {
+                        CompletionKind::Command => {
+                            if self.handle_command_completion_key(&menu, sel, KeyCode::Enter) {
+                                return;
+                            }
+                        }
+                        CompletionKind::Skill | CompletionKind::File => {
+                            if let Some(item) = menu.items.get(sel) {
+                                self.editor.replace_before_cursor(
+                                    menu.replace_start,
+                                    &item.insert_text,
+                                );
+                                self.completion_selected = 0;
+                            }
+                            return;
+                        }
+                    },
+                    _ => {}
                 }
-                _ => {}
+            } else if menu.loading
+                && matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Tab)
+            {
+                return;
             }
         }
 
@@ -327,6 +421,7 @@ impl App {
             self.dragging = false;
         }
         let input_w = self.last_hits.input_text_width.max(16);
+        let prev_text = self.editor.text().to_string();
         match (key.code, key.modifiers) {
             (KeyCode::Enter, m)
                 if m.contains(KeyModifiers::SHIFT)
@@ -397,14 +492,17 @@ impl App {
             }
             _ => {}
         }
+        if self.editor.text() != prev_text {
+            self.completion_selected = 0;
+        }
     }
 
-    /// 准备写入外部编辑器（`$EDITOR` / `notepad.exe`）的输入正文（展开大段粘贴块）。
+    /// 准备写入外部编辑器（`$EDITOR` / `notepad.exe`）的输入正文（弹窗打开时优先编辑开头提示词）。
     pub fn prepare_external_editor_buffer(&self) -> String {
         self.editor.expanded_text()
     }
 
-    /// 外部编辑器退出后，将编辑后的正文替换回输入框并同步待发送图片附件。
+    /// 外部编辑器退出后，将编辑后的正文替换回弹窗提示词或主输入框并同步待发送图片附件。
     pub fn apply_external_editor_result(&mut self, result: Result<String, String>) {
         self.windows_paste.reset();
         match result {
@@ -431,12 +529,31 @@ impl App {
     }
 
     pub fn handle_paste(&mut self, text: String) {
-        self.windows_paste.reset();
+        if self.should_quit {
+            return;
+        }
         if let Some(picker) = &mut self.picker {
-            if picker.kind != PickerKind::Help {
+            if picker.kind.searchable() {
                 picker.query.push_str(text.trim());
                 picker.selected = 0;
             }
+            return;
+        }
+        if let Some(view) = self.context_inspector.as_mut() {
+            view.push_query(&text);
+            return;
+        }
+        if let Some(tab) = self.child_tabs.current_mut() {
+            if tab.kind == super::child_tabs::ChildKind::Interactive {
+                tab.editor.insert_pasted_text(&text);
+            }
+            return;
+        }
+        self.windows_paste.reset();
+        if self.handle_model_config_paste(&text) {
+            return;
+        }
+        if self.handle_acp_config_paste(&text) {
             return;
         }
         if self.permission.is_some() {
@@ -477,33 +594,6 @@ impl App {
             }
         }
     }
-
-    fn prune_pending_images(&mut self) {
-        let current = self.editor.text();
-        self.pending_images
-            .retain(|img| current.contains(&img.label));
-    }
-
-    pub(super) fn attach_images(&mut self, imgs: Vec<LoadedImage>) {
-        if imgs.is_empty() {
-            return;
-        }
-        let mut labels = Vec::new();
-        let mut total_kb = 0usize;
-        for img in imgs {
-            self.image_seq += 1;
-            let label = format!("[图片 {}]", self.image_seq);
-            total_kb += img.byte_len.div_ceil(1024);
-            self.editor.insert_image_atom(label.clone());
-            labels.push(label.clone());
-            self.pending_images.push(PendingImage { label, image: img });
-        }
-        self.toast(
-            format!("已附加 {} ({total_kb} KB，退格一键删除)", labels.join(" ")),
-            false,
-        );
-    }
-
 }
 
 fn is_ctrl_char(code: KeyCode, modifiers: KeyModifiers, target: char) -> bool {
@@ -526,66 +616,6 @@ fn is_ctrl_char(code: KeyCode, modifiers: KeyModifiers, target: char) -> bool {
     false
 }
 
-
 #[cfg(test)]
-mod tests {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
-    use super::*;
-
-    #[test]
-    fn ctrl_a_ctrl_e_and_ctrl_g_shortcuts_work_on_multiline_input() {
-        let mut app = App::new(None, r"D:\Code\agy-tui".into(), None, true, true);
-        app.editor.set_text("line1\nline2\nline3");
-
-        // Ctrl+A 回到整个输入框最开头（即便在多行末尾）
-        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
-        assert_eq!(app.editor.text_before_cursor(), "");
-
-        // Ctrl+E 回到整个输入框最末尾
-        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
-        assert_eq!(app.editor.text_before_cursor(), "line1\nline2\nline3");
-
-        // 兼容 ASCII 控制字符形式（0x01 / 0x05 / 0x07）
-        app.handle_key(KeyEvent::new(KeyCode::Char('\x01'), KeyModifiers::NONE));
-        assert_eq!(app.editor.text_before_cursor(), "");
-        app.handle_key(KeyEvent::new(KeyCode::Char('\x05'), KeyModifiers::NONE));
-        assert_eq!(app.editor.text_before_cursor(), "line1\nline2\nline3");
-
-        // Ctrl+G 触发外部编辑器挂起标志，回调替换后光标落在末尾
-        assert!(!app.external_editor_pending);
-        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
-        assert!(app.external_editor_pending);
-        app.external_editor_pending = false;
-
-        let initial = app.prepare_external_editor_buffer();
-        assert_eq!(initial, "line1\nline2\nline3");
-        app.apply_external_editor_result(Ok("外部编辑后的新内容\n第二行".into()));
-        assert_eq!(app.editor.text(), "外部编辑后的新内容\n第二行");
-        assert_eq!(app.editor.text_before_cursor(), "外部编辑后的新内容\n第二行");
-    }
-
-    #[test]
-    fn shift_enter_and_lf_insert_newline_without_submitting() {
-        let mut app = App::new(None, r"D:\Code\agy-tui".into(), None, true, true);
-        let initial_entries = app.transcript.entries.len();
-        app.editor.set_text("第一行");
-
-        // 1. Kitty 键盘增强协议上报的 Shift+Enter 插入换行，不提交消息
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
-        assert_eq!(app.editor.text(), "第一行\n");
-        assert_eq!(app.transcript.entries.len(), initial_entries);
-
-        // 2. 终端直接发送的裸 LF（\n）同样插入换行，不提交消息
-        app.handle_key(KeyEvent::new(KeyCode::Char('\n'), KeyModifiers::NONE));
-        assert_eq!(app.editor.text(), "第一行\n\n");
-        assert_eq!(app.transcript.entries.len(), initial_entries);
-
-        // 3. 裸修饰键事件被忽略，不清空输入
-        app.handle_key(KeyEvent::new(
-            KeyCode::Modifier(crossterm::event::ModifierKeyCode::LeftShift),
-            KeyModifiers::SHIFT,
-        ));
-        assert_eq!(app.editor.text(), "第一行\n\n");
-    }
-}
+#[path = "keyboard_tests.rs"]
+mod tests;

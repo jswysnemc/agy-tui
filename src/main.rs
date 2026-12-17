@@ -1,123 +1,76 @@
-//! agy-tui：面向 Antigravity CLI (`agy`) 打造的超轻量终端 TUI 前端，附带兼容标准 ACP v1 后端。
-//! 默认直连 `agy acp`，亦可通过 `--cmd` 对接其他支持 ACP v1 的 Agent Server。
+//! agy-tui：面向 Antigravity CLI（`agy`）等外部 ACP v1 后端的高颜值轻量终端前端。
+//! agy-tui 不包含内置 Agent 内核；默认外部直连 `agy acp`，可通过 `--acp` / `--cmd` 或 `/acp` 切换后端。
+
+pub use crate::acp::backend;
 
 mod acp;
 mod app;
 mod background;
+mod cli_args;
 mod clipboard;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod clipboard_unix;
+mod compat;
 mod completion;
 mod diff;
 mod editor;
+mod i18n;
 mod input;
 mod keyboard;
 mod linebreak;
 mod markdown;
 mod paste;
 mod paths;
+mod prefs;
 mod rich_media;
 mod sanitize;
 mod subagent;
+mod term_guard;
 mod term_image;
+mod term_input;
 mod theme;
 mod todo;
 mod transcript;
 mod ui;
+mod usage;
 mod wechat;
 mod worker;
 
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use crossterm::cursor;
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    KeyEventKind, poll, read,
+    DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyEventKind, poll, read,
 };
 use crossterm::terminal::{
-    BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
-    disable_raw_mode, enable_raw_mode,
+    BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, enable_raw_mode,
 };
 use crossterm::{execute, queue};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc;
 
-use crate::acp::{AcpClient, AcpEvent};
+use crate::acp::AcpEvent;
+use crate::app::backend_prefs::{BackendPrefs, backend_key};
+use crate::app::completion_async::CompletionIndexEvent;
+use crate::app::git_changes::GitChangesEvent;
 use crate::app::{App, UserPrefs};
+use crate::backend::BackendHandle;
+use crate::cli_args::{Cli, RootCommand};
+use crate::compat::agent::hooks::ExecutionMode;
+use crate::term_input::{NONBLOCK_POLL_TIMEOUT, TerminalInputReader};
 use crate::ui::rows::ToolLabelStyle;
-use crate::wechat::{WechatEvent, cli::WechatCliArgs};
-use crate::worker::{WorkerControlCall, cli::WorkerCliArgs, server::WorkerControlServer};
-
-#[derive(Subcommand, Debug)]
-enum RootCommand {
-    /// 微信接入管理与发文件子命令（login / send-file / send-text / status）
-    Wechat(WechatCliArgs),
-    /// 供运行中的 Agent 调用的 Worker 并行会话编排子命令（spawn / send / wait / backends / merge / list / status / cancel / close）
-    Worker(WorkerCliArgs),
-}
-
-#[derive(Parser, Debug)]
-#[command(
-    name = "agy-tui",
-    version,
-    about = "面向 Antigravity CLI (agy) 的高颜值轻量终端前端（附带兼容其他 ACP v1 后端）"
-)]
-struct Cli {
-    #[command(subcommand)]
-    command: Option<RootCommand>,
-
-    /// ACP 后端命令（默认："agy acp"；支持附带参数如 "agy acp --sandbox"）
-    #[arg(long, default_value = "agy acp")]
-    cmd: String,
-
-    /// 会话工作目录（默认当前目录）
-    #[arg(long)]
-    cwd: Option<PathBuf>,
-
-    /// 启动时直接恢复指定会话 ID
-    #[arg(short, long)]
-    resume: Option<String>,
-
-    /// 指定内置或自定义主题 ID（如 catppuccin-mocha / rose-pine / kanagawa-wave / nord / miyu-paper / terminal）
-    #[arg(long)]
-    theme: Option<String>,
-
-    /// 透明背景（继承宿主终端底色，不铺主题底色）
-    #[arg(long)]
-    transparent: bool,
-
-    /// 启动时隐藏右侧边栏
-    #[arg(long)]
-    no_sidebar: bool,
-
-    /// 工具调用描述风格（zh 中文标签 / en 语义英文，如 Ran / Read / Edited / Explored）
-    #[arg(long = "tool-labels")]
-    tool_labels: Option<String>,
-
-    /// 启动时强制启用微信接入异步守护（覆盖配置）
-    #[arg(long, conflicts_with = "no_wechat")]
-    wechat: bool,
-
-    /// 启动时禁用微信接入异步守护（覆盖配置）
-    #[arg(long = "no-wechat", conflicts_with = "wechat")]
-    no_wechat: bool,
-
-    /// 离线预览渲染效果（不启动后端，直接展示复杂表格/代码块/思考折叠样例）
-    #[arg(long)]
-    demo: bool,
-}
+use crate::wechat::WechatEvent;
+use crate::worker::{WorkerControlCall, server::WorkerControlServer};
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    // 1. 若指定了子命令（wechat / worker），执行一次性 CLI 操作后直接退出，不进入 TUI 备用屏
+    // 1. 若指定了子命令（wechat / worker），执行对应模式后直接退出，不进入 TUI 备用屏
     if let Some(cmd) = cli.command {
         return match cmd {
             RootCommand::Wechat(wx_args) => wechat::cli::run_cli(wx_args).await,
@@ -142,27 +95,83 @@ async fn main() -> Result<()> {
     let mut worker_ctl = if cli.demo {
         None
     } else {
-        WorkerControlServer::start(worker_call_tx).await.ok()
+        WorkerControlServer::start(worker_call_tx.clone()).await.ok()
     };
     let primary_env = worker_ctl
         .as_ref()
         .map(|srv| srv.env_vars(None, 0))
         .unwrap_or_default();
 
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<AcpEvent>();
-    let (program, args) = parse_command(&cli.cmd);
-    let local_agy = !cli.demo && args.first().is_some_and(|arg| arg == "acp")
-        && std::path::Path::new(&program).file_name().and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case("agy") || name.eq_ignore_ascii_case("agy.exe"));
+    let (primary_ev_tx, mut event_rx) = mpsc::unbounded_channel::<(u64, AcpEvent)>();
+    let acp_config = compat::config_store::load_acp_config(None);
+    let explicit_spec = cli
+        .acp
+        .as_deref()
+        .or(cli.cmd.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let default_backend = acp_config.effective_default_backend().trim();
+    // agy-tui 不包含内置内核：默认后端为空或为旧 `builtin` 时一律回退外部 `agy acp`
+    let fallback_default = if default_backend.is_empty() || default_backend.eq_ignore_ascii_case("builtin") {
+        "agy acp"
+    } else {
+        default_backend
+    };
+    let requested_spec = explicit_spec.filter(|s| !s.eq_ignore_ascii_case("builtin"));
+    let resolved = worker::resolve_acp_spec_with_config(
+        requested_spec,
+        fallback_default,
+        &acp_config,
+    );
+    let backend_id = backend_key(
+        requested_spec.unwrap_or(fallback_default),
+        &resolved,
+    );
+    let mut selected = BackendPrefs::load(&backend_id, &prefs);
+    let cli_mode = if cli.yolo {
+        Some(ExecutionMode::Yolo)
+    } else if cli.plan {
+        Some(ExecutionMode::Plan)
+    } else if let Some(raw_mode) = cli.mode.as_deref() {
+        let parsed = ExecutionMode::parse(raw_mode).ok_or_else(|| {
+            anyhow::anyhow!(
+                "无效的 --mode 参数「{raw_mode}」（可选: default / accept-edits / yolo / plan）"
+            )
+        })?;
+        Some(parsed)
+    } else {
+        None
+    };
+    if let Some(mode) = cli_mode {
+        selected.execution_mode = Some(mode.as_str().to_string());
+    }
+    let local_agy = !cli.demo
+        && resolved.args.first().is_some_and(|arg| arg == "acp")
+        && std::path::Path::new(&resolved.program)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case("agy") || name.eq_ignore_ascii_case("agy.exe")
+            });
     let client = if cli.demo {
         None
     } else {
-        Some(AcpClient::spawn_with_env(
-            program,
-            args,
+        let (raw_ev_tx, mut raw_ev_rx) = mpsc::unbounded_channel::<AcpEvent>();
+        let agg_tx = primary_ev_tx.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = raw_ev_rx.recv().await {
+                if agg_tx.send((1, ev)).is_err() {
+                    break;
+                }
+            }
+        });
+        let spawn_env = acp::merge_acp_env(primary_env.clone(), &resolved.env);
+        Some(BackendHandle::spawn_external_with_env(
+            resolved.program.clone(),
+            resolved.args.clone(),
             cwd.clone(),
-            primary_env,
-            event_tx,
+            spawn_env,
+            raw_ev_tx,
         )?)
     };
 
@@ -172,25 +181,46 @@ async fn main() -> Result<()> {
         prefs.show_sidebar
     };
     let mut app = App::new(client, cwd, cli.resume, show_sidebar, cli.demo);
+    app.show_message_overview = prefs.show_message_overview;
+    app.display_width = prefs.display_width;
+    if !cli.demo {
+        app.configure_primary_host(
+            primary_ev_tx,
+            primary_env,
+            1,
+            resolved.raw_cmd.clone(),
+        );
+    }
     if let Some(srv) = &worker_ctl {
         app.workers.configure(
-            cli.cmd.clone(),
+            resolved.raw_cmd,
             srv.addr.clone(),
             srv.token.clone(),
             worker_event_tx,
         );
+    } else {
+        app.workers.event_tx = Some(worker_event_tx);
     }
     app.queued_mode = prefs.queued_mode;
+    app.lang_override = cli.lang.as_deref().and_then(ToolLabelStyle::parse).is_some();
+    app.bg_override = cli.transparent;
     app.tool_labels = cli
-        .tool_labels
+        .lang
         .as_deref()
         .and_then(ToolLabelStyle::parse)
         .unwrap_or(prefs.tool_labels);
     app.apply_display_prefs(prefs.thought_compact, prefs.todos_compact);
-    app.preferred_thought_level = prefs.thought_level.clone();
+    app.bind_backend_prefs(backend_id, selected);
+    app.completion_cache.set_include_agy_builtin_skills(local_agy);
     if local_agy && let Some(root) = paths::agy_brain_dir() { app.subagents.enable_local(root); }
 
-    // 2. 按配置异步启动微信接入守护（不阻塞终端初始化与首帧渲染）
+    // 2.5 挂载非阻塞工作区文件补全索引与 Git 改动探测通道并后台预热
+    let (completion_tx, mut completion_rx) = mpsc::unbounded_channel::<CompletionIndexEvent>();
+    app.attach_completion_tx(completion_tx);
+    let (git_changes_tx, mut git_changes_rx) = mpsc::unbounded_channel::<GitChangesEvent>();
+    app.attach_git_changes_tx(git_changes_tx);
+
+    // 3. 按配置异步启动微信接入守护（不阻塞终端初始化与首帧渲染）
     let (wechat_tx, mut wechat_rx) = mpsc::unbounded_channel::<WechatEvent>();
     let wechat_enabled = if cli.wechat {
         true
@@ -204,13 +234,15 @@ async fn main() -> Result<()> {
     // 终端初始化与 panic 还原保护
     let orig_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = restore_terminal();
+        let _ = term_guard::restore_terminal();
         orig_hook(info);
     }));
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
+    // 独占备用屏期间隔离进程级 stderr，防止底层依赖 eprintln! 直接污染输入框与画面
+    let _stderr_guard = term_guard::silence_stderr_guard();
     // 在开启鼠标/键盘增强协议与后台输入线程前完成一次有界终端图形能力探测（兼容 Herdr 等封装终端的 Kitty Graphics），
     // 并保留探测窗口内用户提前输入的普通事件交给主循环回放。
     let initial_events = term_image::probe::initialize_terminal_graphics();
@@ -228,6 +260,8 @@ async fn main() -> Result<()> {
         &mut wechat_rx,
         &mut worker_call_rx,
         &mut worker_event_rx,
+        &mut completion_rx,
+        &mut git_changes_rx,
         initial_events,
     )
     .await;
@@ -240,142 +274,8 @@ async fn main() -> Result<()> {
     if let Some(client) = &app.client {
         client.shutdown().await;
     }
-    let _ = restore_terminal();
+    let _ = term_guard::restore_terminal();
     result
-}
-
-/// 非阻塞事件排空超时：
-/// 在 `crossterm` 的 `use-dev-tty` Unix 后端中，`Duration::ZERO` 会被 `while !t.is_zero()` 直接跳过；
-/// 使用 `200µs` 既不会在构造 `PollTimeout` 到进入循环的极短时间内过期，又在底层 `filedescriptor::poll`
-/// 中按毫秒截断为 `0ms` 纯非阻塞。
-const NONBLOCK_POLL_TIMEOUT: Duration = Duration::from_micros(200);
-
-/// 独立终端输入读取线程控制器（支持外部编辑器期间暂停释放 `/dev/tty` 与退出时优雅停机）。
-struct TerminalInputControl {
-    stop: AtomicBool,
-    pause_requested: AtomicBool,
-    paused: Mutex<bool>,
-    cv: Condvar,
-}
-
-struct TerminalInputReader {
-    ctrl: Arc<TerminalInputControl>,
-    rx: mpsc::UnboundedReceiver<Event>,
-}
-
-impl TerminalInputReader {
-    /// 启动后台阻塞输入线程，将终端事件转发至异步通道供 `tokio::select!` 即时消费。
-    ///
-    /// 返回:
-    /// - 包含事件接收端与暂停控制器的 `TerminalInputReader`
-    fn spawn() -> Self {
-        let ctrl = Arc::new(TerminalInputControl {
-            stop: AtomicBool::new(false),
-            pause_requested: AtomicBool::new(false),
-            paused: Mutex::new(false),
-            cv: Condvar::new(),
-        });
-        let (tx, rx) = mpsc::unbounded_channel();
-        let worker_ctrl = Arc::clone(&ctrl);
-
-        std::thread::spawn(move || {
-            loop {
-                if worker_ctrl.stop.load(Ordering::Acquire) {
-                    break;
-                }
-                // 1. 外部编辑器需要独占 /dev/tty 时，先确认暂停并等待恢复信号
-                if worker_ctrl.pause_requested.load(Ordering::Acquire) {
-                    let mut guard = worker_ctrl
-                        .paused
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *guard = true;
-                    worker_ctrl.cv.notify_all();
-                    while worker_ctrl.pause_requested.load(Ordering::Acquire)
-                        && !worker_ctrl.stop.load(Ordering::Acquire)
-                    {
-                        guard = worker_ctrl
-                            .cv
-                            .wait(guard)
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    }
-                    *guard = false;
-                    continue;
-                }
-                // 2. 以 40ms 轮询终端事件，收到事件后立即排空积压批量送入异步通道
-                match poll(Duration::from_millis(40)) {
-                    Ok(true) => {
-                        if worker_ctrl.pause_requested.load(Ordering::Acquire)
-                            || worker_ctrl.stop.load(Ordering::Acquire)
-                        {
-                            continue;
-                        }
-                        if let Ok(ev) = read() {
-                            if tx.send(ev).is_err() {
-                                break;
-                            }
-                            while !worker_ctrl.pause_requested.load(Ordering::Acquire)
-                                && !worker_ctrl.stop.load(Ordering::Acquire)
-                                && poll(NONBLOCK_POLL_TIMEOUT).unwrap_or(false)
-                            {
-                                match read() {
-                                    Ok(next_ev) => {
-                                        if tx.send(next_ev).is_err() {
-                                            return;
-                                        }
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(_) => {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                }
-            }
-        });
-
-        Self { ctrl, rx }
-    }
-
-    /// 暂停输入线程并同步等待其彻底停止读取 `/dev/tty`（供 `$EDITOR` 外部编辑器安全接管终端）。
-    fn pause(&mut self) {
-        self.ctrl.pause_requested.store(true, Ordering::Release);
-        let mut guard = self
-            .ctrl
-            .paused
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while !*guard {
-            guard = self
-                .ctrl
-                .cv
-                .wait(guard)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        while self.rx.try_recv().is_ok() {}
-    }
-
-    /// 恢复输入线程继续读取终端事件（外部编辑器退出后调用）。
-    fn resume(&mut self) {
-        while self.rx.try_recv().is_ok() {}
-        let _guard = self
-            .ctrl
-            .paused
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.ctrl.pause_requested.store(false, Ordering::Release);
-        self.ctrl.cv.notify_all();
-    }
-
-    /// 通知输入线程退出。
-    fn stop(&self) {
-        self.ctrl.stop.store(true, Ordering::Release);
-        self.ctrl.pause_requested.store(false, Ordering::Release);
-        self.ctrl.cv.notify_all();
-    }
 }
 
 /// 使用 DEC Mode 2026 同步输出 + 帧内隐藏光标完成原子重绘，避免终端硬件光标在正文与输入框之间跳动。
@@ -433,19 +333,21 @@ fn draw_frame(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<BufWriter<io::Stdout>>>,
     app: &mut App,
-    event_rx: &mut mpsc::UnboundedReceiver<AcpEvent>,
+    event_rx: &mut mpsc::UnboundedReceiver<(u64, AcpEvent)>,
     wechat_rx: &mut mpsc::UnboundedReceiver<WechatEvent>,
     worker_call_rx: &mut mpsc::UnboundedReceiver<WorkerControlCall>,
     worker_event_rx: &mut mpsc::UnboundedReceiver<(u64, AcpEvent)>,
+    completion_rx: &mut mpsc::UnboundedReceiver<CompletionIndexEvent>,
+    git_changes_rx: &mut mpsc::UnboundedReceiver<GitChangesEvent>,
     initial_events: Vec<Event>,
 ) -> Result<()> {
     let mut term_input = TerminalInputReader::spawn();
     let mut image_presenter = term_image::TerminalImagePresenter::new();
     rich_media::svg::prewarm_fontdb_background();
-    let mut last_tick = std::time::Instant::now();
     let mut last_anim_draw = std::time::Instant::now();
     let mut last_bg_draw = std::time::Instant::now();
     let mut dirty = true;
@@ -472,9 +374,9 @@ async fn run_loop(
             term_input.pause();
             let _ = image_presenter.clear_all(terminal.backend_mut());
             let _ = terminal.backend_mut().flush();
-            let _ = restore_terminal();
+            let _ = term_guard::restore_terminal();
             let edited = editor::edit_in_external_editor(&initial).map_err(|e| e.to_string());
-            resume_terminal(app.mouse_capture)?;
+            term_guard::resume_terminal(app.mouse_capture)?;
             terminal.clear()?;
             // 丢弃退出编辑器时残留在终端缓冲区的按键事件，防止误触发发送
             while poll(NONBLOCK_POLL_TIMEOUT).unwrap_or(false) {
@@ -495,8 +397,8 @@ async fn run_loop(
         }
 
         // 先非阻塞清空全部已到的 ACP、微信与 Worker 控制事件
-        while let Ok(ev) = event_rx.try_recv() {
-            app.handle_acp_event(ev);
+        while let Ok((epoch, ev)) = event_rx.try_recv() {
+            app.handle_primary_acp_event(epoch, ev);
             dirty = true;
         }
         while let Ok(ev) = wechat_rx.try_recv() {
@@ -511,18 +413,24 @@ async fn run_loop(
             app.handle_worker_acp_event(bid, ev);
             dirty = true;
         }
+        while let Ok(ev) = completion_rx.try_recv() {
+            if app.handle_completion_index_event(ev) {
+                dirty = true;
+            }
+        }
+        while let Ok(ev) = git_changes_rx.try_recv() {
+            if app.handle_git_changes_event(ev) { dirty = true; }
+        }
 
         if app.tick_timers() {
             dirty = true;
         }
 
-        if last_tick.elapsed() >= Duration::from_millis(80) {
-            app.tick = app.tick.wrapping_add(1);
-            last_tick = std::time::Instant::now();
-        }
-
         // 仅在有状态变化、动画帧间隔到达（>= 32ms）或后台任务节拍到期时重绘，消除生成期高频鼠标移动引发的无节流重绘风暴
-        let animating = app.is_generating() || app.connecting;
+        let animating = app.is_generating()
+            || app.connecting
+            || app.is_usage_loading()
+            || app.has_active_question();
         let anim_due = animating && last_anim_draw.elapsed() >= Duration::from_millis(32);
         let bg_tick_due = app.has_background_tasks()
             && last_bg_draw.elapsed() >= Duration::from_millis(250);
@@ -574,8 +482,13 @@ async fn run_loop(
                     let has_more_keys = has_more_in_batch || !term_input.rx.is_empty();
                     match &batch[i] {
                         Event::Key(key) => {
-                            app.handle_key_queued(*key, has_more_keys);
-                            dirty = true;
+                            // 忽略 Release 与裸修饰键事件，避免 Kitty 键盘增强协议下每次按键触发双倍重绘
+                            if key.kind != KeyEventKind::Release
+                                && !matches!(key.code, crossterm::event::KeyCode::Modifier(_))
+                            {
+                                app.handle_key_queued(*key, has_more_keys);
+                                dirty = true;
+                            }
                         }
                         Event::Paste(text) => {
                             app.handle_paste(text.clone());
@@ -594,11 +507,11 @@ async fn run_loop(
                 }
             }
             maybe_acp = event_rx.recv() => {
-                if let Some(ev) = maybe_acp {
-                    app.handle_acp_event(ev);
+                if let Some((epoch, ev)) = maybe_acp {
+                    app.handle_primary_acp_event(epoch, ev);
                     dirty = true;
-                    while let Ok(next_ev) = event_rx.try_recv() {
-                        app.handle_acp_event(next_ev);
+                    while let Ok((next_epoch, next_ev)) = event_rx.try_recv() {
+                        app.handle_primary_acp_event(next_epoch, next_ev);
                     }
                 }
             }
@@ -629,6 +542,30 @@ async fn run_loop(
                     }
                 }
             }
+            maybe_comp = completion_rx.recv() => {
+                if let Some(ev) = maybe_comp {
+                    if app.handle_completion_index_event(ev) {
+                        dirty = true;
+                    }
+                    while let Ok(next_ev) = completion_rx.try_recv() {
+                        if app.handle_completion_index_event(next_ev) {
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+            maybe_git = git_changes_rx.recv() => {
+                if let Some(ev) = maybe_git {
+                    if app.handle_git_changes_event(ev) {
+                        dirty = true;
+                    }
+                    while let Ok(next_ev) = git_changes_rx.try_recv() {
+                        if app.handle_git_changes_event(next_ev) {
+                            dirty = true;
+                        }
+                    }
+                }
+            }
             () = async {
                 match wait_delay {
                     Some(d) => tokio::time::sleep(d).await,
@@ -639,65 +576,4 @@ async fn run_loop(
     }
     term_input.stop();
     Ok(())
-}
-
-fn restore_terminal() -> Result<()> {
-    let mut stdout = io::stdout();
-    // 1. 必须在离开备用屏之前弹出 Kitty 键盘增强协议，并解除同步更新与光标隐藏
-    keyboard::disable(&mut stdout);
-    execute!(
-        stdout,
-        EndSynchronizedUpdate,
-        cursor::Show,
-        DisableMouseCapture,
-        DisableBracketedPaste,
-        LeaveAlternateScreen
-    )?;
-    let _ = stdout.flush();
-    disable_raw_mode()?;
-    Ok(())
-}
-
-fn resume_terminal(mouse_capture: bool) -> Result<()> {
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
-    if mouse_capture {
-        execute!(stdout, EnableMouseCapture)?;
-    }
-    keyboard::enable(&mut stdout);
-    Ok(())
-}
-
-fn parse_command(raw: &str) -> (String, Vec<String>) {
-    let mut parts = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    for ch in raw.chars() {
-        match (quote, ch) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), c) => cur.push(c),
-            (None, q @ ('"' | '\'')) => quote = Some(q),
-            (None, c) if c.is_whitespace() => {
-                if !cur.is_empty() {
-                    parts.push(std::mem::take(&mut cur));
-                }
-            }
-            (None, c) => cur.push(c),
-        }
-    }
-    if !cur.is_empty() {
-        parts.push(cur);
-    }
-    if parts.is_empty() {
-        return ("agy".into(), vec!["acp".into()]);
-    }
-    let program = parts.remove(0);
-    #[cfg(windows)]
-    let program = if program.eq_ignore_ascii_case("agy") {
-        "agy.exe".into()
-    } else {
-        program
-    };
-    (program, parts)
 }

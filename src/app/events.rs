@@ -7,6 +7,17 @@ use crate::ui::overlay::parse_timestamp_secs;
 use super::App;
 
 impl App {
+    /// 【主后端】【同步选项】用 opts 替换当前连接的能力列表，缓存该连接已经确认的模式和模型。
+    fn replace_primary_options(&mut self, opts: Vec<crate::acp::ConfigOption>) {
+        self.config_options = opts;
+        if let Some(mode) = self.config_options.iter().find(|o| o.id == "mode" || o.category == "mode") {
+            self.current_mode = mode.current_value.clone();
+        }
+        if self.config_options.iter().any(|o| (o.id == "model" || o.category == "model") && !o.current_value.is_empty()) {
+            self.primary_model_label = Some(self.model_label());
+        }
+    }
+
     pub fn handle_acp_event(&mut self, ev: AcpEvent) {
         match ev {
             AcpEvent::Initialized {
@@ -57,29 +68,37 @@ impl App {
                 self.async_turn_last_event = None;
                 self.async_turn_saw_usage = false;
                 self.transcript.session_id = Some(session_id.clone());
-                let has_new_config = !config_options.is_empty();
-                if has_new_config {
-                    self.config_options = config_options;
-                }
-                if !modes.is_empty() {
-                    self.modes = modes;
-                }
-                if let Some(m) = current_mode {
-                    self.current_mode = m;
+                // 1. 【会话切换】【替换能力】空列表也属于目标会话，不能复用前一后端的选择
+                self.current_mode = "default".into();
+                self.replace_primary_options(config_options);
+                self.modes = modes;
+                if let Some(mode) = current_mode {
+                    self.current_mode = mode;
                 }
                 if let Some(name) = current_model_name {
-                    self.fallback_model_name = name;
+                    self.primary_model_label = Some(name);
                 }
-                if tier.is_some() {
-                    self.tier = tier;
-                }
+                self.fallback_model_name = self.primary_model_label.clone().unwrap_or_else(|| "—".into());
+                self.preserve_session_config = is_load;
+                self.tier = tier;
+                self.restore_model = !is_load && self.preferred_model.is_some();
                 if is_load {
+                    self.transcript.collapse_completed_turns();
                     self.subagents.on_session_loaded(Some(&session_id));
-                    self.toast(format!("已恢复会话 #{}", short_id(&session_id)), false);
+                    let msg = if crate::i18n::is_en(self.tool_labels) {
+                        format!("Resumed session #{}", short_id(&session_id))
+                    } else {
+                        format!("已恢复会话 #{}", short_id(&session_id))
+                    };
+                    self.toast(msg, false);
                     self.auto_follow = true;
                 }
-                if has_new_config {
-                    self.apply_preferred_thought_level_if_needed();
+                // 2. 【会话切换】【恢复偏好】历史会话以自身配置为准
+                if is_load {
+                    self.last_auto_applied_mode = Some(session_id.clone());
+                    self.last_auto_applied_thought = self.current_session_model_key();
+                } else {
+                    self.restore_backend_choices();
                 }
                 if let Some(client) = &self.client {
                     client.send(AcpCommand::ListSessions { cwd: None });
@@ -123,24 +142,77 @@ impl App {
                 if !session_id.is_empty() && stale {
                     return;
                 }
+                if self.active_worker.is_some()
+                    && let Some(slot_key) = self.active_slot_key()
+                {
+                    self.record_worker_update_telemetry(&slot_key, true, &update);
+                }
                 self.handle_session_update(update);
             }
-            AcpEvent::PermissionRequested(req) => {
-                if let Some(fg_req) = self.route_background_permission(req) {
-                    self.permission = Some((fg_req, 0));
+            AcpEvent::PermissionResolved { session_id, rpc_id } => {
+                // 【子会话】【关闭审批】迟到的回执不能关闭下一张卡或其他会话的请求
+                if self.permission.as_ref().is_some_and(|(req, _)| {
+                    req.session_id == session_id && req.rpc_id == rpc_id
+                }) {
+                    self.permission = None;
+                    self.permission_detail_scroll = 0;
                     self.sync_wechat_state();
-                    if let Some((req, _)) = &self.permission {
-                        self.notify_wechat_permission(req);
+                }
+                for slot in self.parallel_sessions.values_mut() {
+                    if slot.permission.as_ref().is_some_and(|(req, _)| {
+                        req.session_id == session_id && req.rpc_id == rpc_id
+                    }) {
+                        slot.permission = None;
+                    }
+                }
+            }
+            AcpEvent::PermissionRequested(req) => {
+                let is_fg = req.session_id.is_empty()
+                    || (self.active_backend_id == 0
+                        && self.transcript.session_id.as_deref() == Some(req.session_id.as_str()));
+                if is_fg {
+                    if self.active_worker.is_some()
+                        && let Some(slot_key) = self.active_slot_key()
+                    {
+                        self.on_worker_permission_requested(0, &slot_key, true, req);
+                        return;
+                    }
+                } else if self
+                    .parallel_sessions
+                    .get(&req.session_id)
+                    .is_some_and(|s| s.worker.is_some())
+                {
+                    let slot_key = req.session_id.clone();
+                    self.on_worker_permission_requested(0, &slot_key, false, req);
+                    return;
+                }
+                if let Some(fg_req) = self.route_background_permission(req) {
+                    self.selection = None;
+                    self.dragging = false;
+                    self.dragging_scrollbar = false;
+                    let req_for_wechat = fg_req.clone();
+                    self.permission = Some((fg_req, 0));
+                    self.permission_detail_scroll = 0;
+                    if !req_for_wechat.tool_call_id.starts_with("bot_review_") {
+                        self.notify_wechat_permission_for_slot(None, None, &req_for_wechat);
                     }
                 }
             }
             AcpEvent::ElicitationRequested(req) => {
                 if let Some(fg_req) = self.route_background_elicitation(req) {
+                    self.selection = None;
+                    self.dragging = false;
+                    self.dragging_scrollbar = false;
                     let pending_record =
                         crate::transcript::QuestionRecord::pending_from_request(&fg_req);
                     self.transcript.attach_pending_question(pending_record);
                     let state = super::ElicitationState::new(fg_req);
                     self.elicitation = Some(state);
+                    if let Some(w) = &mut self.active_worker {
+                        w.waiting_approval_since = Some(std::time::Instant::now());
+                        w.approval_alerted = false;
+                        w.current_action = Some("等待提问回复".into());
+                    }
                     self.sync_wechat_state();
                     if let Some(state) = &self.elicitation {
                         self.notify_wechat_elicitation(state);
@@ -155,28 +227,84 @@ impl App {
                 if self.route_background_prompt_finished(prompt_id, &stop_reason, usage.as_ref()) {
                     return;
                 }
+                let stop_for_worker = stop_reason.clone();
                 self.handle_prompt_finished(prompt_id, stop_reason, usage);
+                self.request_git_changes_refresh(false);
+                if self.active_backend_id == 0
+                    && !self.busy
+                    && self.active_worker.is_some()
+                    && let Some(slot_key) = self.active_slot_key()
+                {
+                    self.on_worker_turn_finished(&slot_key, &stop_for_worker, None);
+                    self.dispatch_background_queued_prompts();
+                }
             }
             AcpEvent::PromptRejected { prompt_id, message } => {
                 if self.route_background_prompt_rejected(prompt_id, &message) {
                     return;
                 }
+                let err_for_worker = message.clone();
                 self.handle_prompt_rejected(prompt_id, message);
+                if self.active_backend_id == 0
+                    && !self.busy
+                    && self.active_worker.is_some()
+                    && let Some(slot_key) = self.active_slot_key()
+                {
+                    self.on_worker_turn_finished(&slot_key, "rejected", Some(&err_for_worker));
+                    self.dispatch_background_queued_prompts();
+                }
             }
             AcpEvent::ConfigUpdated(opts) => {
                 if self.active_backend_id == 0 && !opts.is_empty() {
-                    self.config_options = opts;
-                    if let Some(m) = self
-                        .config_options
-                        .iter()
-                        .find(|c| c.id == "mode" || c.category == "mode")
-                    {
-                        self.current_mode = m.current_value.clone();
+                    self.replace_primary_options(opts);
+                    if let Some(followup) = self.pending_model_config_followup.take() {
+                        // 标记已处理本模型思考等级同步，交由随后的交互配置弹窗决定，避免后台并发抢写
+                        self.last_auto_applied_thought = self.current_session_model_key();
+                        let label = if followup.model_label.trim().is_empty() {
+                            followup.target_model
+                        } else {
+                            followup.model_label
+                        };
+                        self.open_post_model_config(&label);
+                    } else {
+                        self.restore_backend_choices();
                     }
-                    self.apply_preferred_thought_level_if_needed();
                 }
                 self.sync_wechat_state();
                 self.on_wechat_config_updated();
+            }
+            AcpEvent::HostConfigReloaded => {
+                if self.active_backend_id == 0 {
+                    self.reload_host_config_from_disk();
+                } else {
+                    self.completion_cache.invalidate();
+                }
+            }
+            AcpEvent::SystemPromptSnapshot(snapshot) => {
+                self.route_prompt_snapshot(0, snapshot);
+            }
+            AcpEvent::SessionTreeSnapshot(_) => {}
+            AcpEvent::SessionTreeNavigated(_) => {}
+            AcpEvent::BtwDelta {
+                btw_id,
+                text,
+                is_thought,
+                ..
+            } => {
+                if self.active_backend_id == 0 {
+                    self.handle_btw_delta(btw_id, text, is_thought);
+                }
+            }
+            AcpEvent::BtwFinished {
+                btw_id,
+                usage,
+                error,
+                cancelled,
+                ..
+            } => {
+                if self.active_backend_id == 0 {
+                    self.handle_btw_finished(btw_id, usage, error, cancelled);
+                }
             }
             AcpEvent::Error(msg) => {
                 if self.active_backend_id == 0 {
@@ -187,20 +315,45 @@ impl App {
                 self.on_wechat_acp_error(&msg);
             }
             AcpEvent::Disconnected(reason) => {
-                // 仅清理属于主后端（backend_id == 0）的槽位，保留独立运行的 Worker 后端
+                // 仅清理属于主后端（backend_id == 0）的槽位，保留独立运行的 Worker 后端；先唤醒挂起等待者
+                let mut lost_worker_ids: Vec<String> = self
+                    .parallel_sessions
+                    .values()
+                    .filter(|s| s.backend_id == 0)
+                    .filter_map(|s| s.worker.as_ref().map(|w| w.worker_id.clone()))
+                    .collect();
+                if self.active_backend_id == 0
+                    && let Some(w) = &self.active_worker
+                {
+                    lost_worker_ids.push(w.worker_id.clone());
+                }
                 self.parallel_sessions.retain(|_, s| s.backend_id != 0);
                 if self.active_backend_id == 0 {
                     self.connecting = false;
+                    self.active_worker = None;
                     self.in_flight_prompts.clear();
                     self.busy = false;
                     self.async_turn_last_event = None;
                     self.async_turn_saw_usage = false;
                     self.permission = None;
                     self.elicitation = None;
+                    self.model_config_modal = None;
+                    self.pending_model_config_followup = None;
                     self.background.clear();
                     self.subagents.clear();
                     self.todo_call_ids.clear();
                     self.transcript.push_notice(reason.clone(), true);
+                }
+                for wid in &lost_worker_ids {
+                    self.workers.resolve_waiters(
+                        wid,
+                        crate::worker::WorkerRpcResponse::Err {
+                            message: format!("Worker {wid} 宿主主后端断开连接: {reason}"),
+                        },
+                    );
+                }
+                if !lost_worker_ids.is_empty() {
+                    self.check_barrier_waiters();
                 }
                 self.toast(reason, true);
                 self.sync_wechat_state();
@@ -210,8 +363,8 @@ impl App {
 
     pub(super) fn handle_session_update(&mut self, update: SessionUpdate) {
         match update {
-            SessionUpdate::UserMessageChunk { text, images } => {
-                self.transcript.append_user_chunk(&text, images);
+            SessionUpdate::UserMessageChunk { text, images, sent_at_ms } => {
+                self.transcript.append_user_chunk_at(&text, images, sent_at_ms);
             }
             SessionUpdate::AgentThoughtChunk(text) => {
                 if !text.is_empty() {
@@ -256,7 +409,15 @@ impl App {
                 }
                 let is_active = !matches!(
                     status.trim().to_ascii_lowercase().as_str(),
-                    "completed" | "failed" | "error" | "cancelled" | "canceled" | "done" | "succeeded"
+                    "completed"
+                        | "failed"
+                        | "error"
+                        | "cancelled"
+                        | "canceled"
+                        | "done"
+                        | "succeeded"
+                        | "escalated"
+                        | "degraded"
                 );
                 if is_active {
                     self.mark_async_turn_activity();
@@ -285,10 +446,12 @@ impl App {
                     )
                     && !self.busy
                 {
-                    let msg = if done.failed {
-                        format!("后台任务失败：{}", done.label)
-                    } else {
-                        format!("后台任务已完成：{}", done.label)
+                    let en = crate::i18n::is_en(self.tool_labels);
+                    let msg = match (done.failed, en) {
+                        (true, true) => format!("Background task failed: {}", done.label),
+                        (true, false) => format!("后台任务失败：{}", done.label),
+                        (false, true) => format!("Background task completed: {}", done.label),
+                        (false, false) => format!("后台任务已完成：{}", done.label),
                     };
                     self.toast(msg, done.failed);
                 }
@@ -307,7 +470,15 @@ impl App {
                 let is_terminal = status.as_deref().is_some_and(|st| {
                     matches!(
                         st.trim().to_ascii_lowercase().as_str(),
-                        "completed" | "failed" | "error" | "cancelled" | "canceled" | "done" | "succeeded"
+                        "completed"
+                            | "failed"
+                            | "error"
+                            | "cancelled"
+                            | "canceled"
+                            | "done"
+                            | "succeeded"
+                            | "escalated"
+                            | "degraded"
                     )
                 });
                 // 【任务清单】【拦截增量更新】处理延迟回传 `rawInput` 的 Todo 工具更新事件
@@ -332,6 +503,13 @@ impl App {
                 }
                 if !is_terminal {
                     self.mark_async_turn_activity();
+                } else {
+                    if !self.busy && self.async_turn_last_event.is_some() {
+                        // 工具刚返回终态时刷新异步计时并清除旧 usage 标记，防止等待模型下一轮 TTFT 时过早收尾
+                        self.async_turn_last_event = Some(std::time::Instant::now());
+                        self.async_turn_saw_usage = false;
+                    }
+                    self.request_git_changes_refresh(false);
                 }
                 let entry_id = self.transcript.upsert_tool(
                     call_id.clone(),
@@ -357,10 +535,12 @@ impl App {
                     )
                     && !self.busy
                 {
-                    let msg = if done.failed {
-                        format!("后台任务失败：{}", done.label)
-                    } else {
-                        format!("后台任务已完成：{}", done.label)
+                    let en = crate::i18n::is_en(self.tool_labels);
+                    let msg = match (done.failed, en) {
+                        (true, true) => format!("Background task failed: {}", done.label),
+                        (true, false) => format!("后台任务失败：{}", done.label),
+                        (false, true) => format!("Background task completed: {}", done.label),
+                        (false, false) => format!("后台任务已完成：{}", done.label),
                     };
                     self.toast(msg, done.failed);
                 }
@@ -381,15 +561,26 @@ impl App {
             }
             SessionUpdate::ConfigOptions(opts) => {
                 if !opts.is_empty() {
-                    self.config_options = opts;
+                    self.replace_primary_options(opts);
+                    self.restore_backend_choices();
                     self.sync_wechat_state();
                 }
             }
             SessionUpdate::CurrentMode(mode) => {
+                if let Some(opt) = self.config_options.iter_mut()
+                    .find(|opt| opt.id == "mode" || opt.category == "mode")
+                {
+                    opt.current_value = mode.clone();
+                }
                 self.current_mode = mode;
             }
             SessionUpdate::SessionTitle(title) => {
                 if !title.trim().is_empty() {
+                    if let Some(sid) = self.transcript.session_id.clone()
+                        && let Some(s) = self.recent_sessions.iter_mut().find(|s| s.session_id == sid)
+                    {
+                        s.title = title.clone();
+                    }
                     self.transcript.title = Some(title);
                     self.sync_wechat_state();
                 }
@@ -401,9 +592,95 @@ impl App {
                 }
                 if self.async_turn_last_event.is_some() {
                     self.async_turn_saw_usage = true;
+                    self.async_turn_last_event = Some(std::time::Instant::now());
+                }
+            }
+            SessionUpdate::GoalUpdated(_) => {}
+            SessionUpdate::GoalTurnStarted {
+                round,
+                objective,
+                tokens_used,
+                token_budget,
+                time_used_seconds,
+            } => {
+                // 1. 实时连续推进时若上一轮异步回合尚未到达静默结算窗口，立即封口上一轮，避免相邻两轮混并
+                if !self.connecting && !self.busy && self.async_turn_last_event.is_some() {
+                    self.finish_async_turn();
+                }
+                self.transcript.push_goal_turn(
+                    round,
+                    objective,
+                    tokens_used,
+                    token_budget,
+                    time_used_seconds,
+                );
+                // 2. 立即点亮本轮活动计时与状态行，在首字返回前即给出明确的推进反馈
+                if !self.connecting {
+                    self.mark_async_turn_activity();
                 }
             }
         }
     }
 
+    /// 【配置热重载】【刷新前端宿主状态】响应内核 `reload_config` 事件，原地重新加载
+    /// `prefs.json`、自定义主题、微信桥接凭证与补全索引缓存。
+    pub(super) fn reload_host_config_from_disk(&mut self) {
+        if !cfg!(test) {
+            let prefs = super::UserPrefs::load();
+            self.apply_reloaded_user_prefs(prefs);
+        } else {
+            self.completion_cache.invalidate();
+        }
+        self.toast(
+            crate::i18n::t(
+                self.tool_labels,
+                "已重载配置（models / prefs / themes）",
+                "Reloaded config (models / prefs / themes)",
+            ),
+            false,
+        );
+    }
+
+    /// 将重新加载的 `UserPrefs` 应用到当前 TUI 宿主状态（不写回磁盘，便于单测独立验证）。
+    ///
+    /// 参数:
+    /// - `prefs`: 刚从 `prefs.json` 读取并解析完成的偏好快照
+    pub(crate) fn apply_reloaded_user_prefs(&mut self, prefs: super::UserPrefs) {
+        // 1. 热重载自定义主题目录并切换至目标主题与铺底色开关
+        crate::theme::init_by_id(&prefs.theme, prefs.paint_bg);
+
+        // 2. 同步侧边栏、排队模式、工具标签风格、思考/Todo 折叠与默认思考等级偏好
+        self.show_sidebar = prefs.show_sidebar;
+        self.show_message_overview = prefs.show_message_overview;
+        self.display_width = prefs.display_width;
+        self.queued_mode = prefs.queued_mode;
+        self.tool_labels = prefs.tool_labels;
+        self.apply_display_prefs(prefs.thought_compact, prefs.todos_compact);
+        let selected = super::backend_prefs::BackendPrefs::load(&self.backend_key, &prefs);
+        self.preferred_model = selected.model;
+        self.preferred_thought_level = selected.thought_level;
+        self.preferred_mode = selected.execution_mode;
+        self.instruction_file = prefs.instruction_file;
+
+        // 3. 同步微信接入状态（已运行桥接时同步热刷登录凭证，开关变化时按需启停）
+        self.wechat.persisted_enabled = prefs.wechat_enabled;
+        if prefs.wechat_enabled {
+            if self.wechat.enabled {
+                if let Some(bridge) = &self.wechat.bridge {
+                    let _ = bridge.reload_account();
+                }
+            } else if self.wechat.event_tx.is_some() {
+                self.wechat.enabled = true;
+                self.start_wechat_bridge();
+            }
+        } else if self.wechat.enabled {
+            self.stop_wechat_bridge();
+            self.wechat.enabled = false;
+            self.wechat.state = crate::wechat::WechatBridgeState::Disabled;
+        }
+
+        // 4. 失效补全缓存以即时反映新增/修改的 SKILL.md 与工作区文件
+        self.completion_cache.invalidate();
+        self.sync_wechat_state();
+    }
 }

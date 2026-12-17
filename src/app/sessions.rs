@@ -1,7 +1,6 @@
 //! 【并行会话】【会话池协调器】负责在 `App` 前台与后台并行会话池之间执行零延迟热切换、
 //! 后台事件/权限/提问路由、队列派发以及右侧边栏会话状态聚合排序。
 
-use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use crate::acp::{
@@ -9,10 +8,10 @@ use crate::acp::{
 };
 use crate::background::BackgroundTracker;
 use crate::input::InputEditor;
-use crate::transcript::{Transcript, short_id};
+use crate::transcript::Transcript;
 use crate::ui::rows::MdCache;
 
-use super::session_slot::{SessionLiveStatus, SessionSlot, SidebarSessionItem};
+use super::session_slot::{SessionLiveStatus, SessionSlot};
 use super::{App, ElicitationState, InFlightPrompt, QueuedMessage};
 
 impl App {
@@ -80,13 +79,14 @@ impl App {
     ///
     /// 参数:
     /// - `keep_empty`: 为 `true` 时即使空会话也保留在池中；为 `false` 时仅保留有内容/运行中/待输入/有草稿的会话
-    pub(super) fn park_foreground_session(&mut self, keep_empty: bool) {
+    pub(crate) fn park_foreground_session(&mut self, keep_empty: bool) {
         let Some(slot_key) = self.active_slot_key() else {
             return;
         };
         let is_worker = self.active_worker.is_some();
         let has_state = keep_empty
             || is_worker
+            || self.active_worktree.is_some()
             || !self.transcript.entries.is_empty()
             || self.is_generating()
             || self.permission.is_some()
@@ -100,6 +100,7 @@ impl App {
         let sid = self.transcript.session_id.clone().unwrap_or_default();
         let backend_id = std::mem::take(&mut self.active_backend_id);
         let worker = self.active_worker.take();
+        let worktree = self.active_worktree.take();
         let fresh_subagents = self.subagents.fresh_with_same_root();
         let mut fresh_transcript = Transcript::new();
         fresh_transcript.default_thought_display = if self.thought_compact {
@@ -112,6 +113,7 @@ impl App {
             session_id: sid,
             backend_id,
             worker,
+            worktree,
             cwd: self.cwd.clone(),
             transcript: std::mem::replace(&mut self.transcript, fresh_transcript),
             editor: std::mem::replace(&mut self.editor, InputEditor::new()),
@@ -149,19 +151,20 @@ impl App {
         let is_worker = slot.worker.is_some();
         self.active_backend_id = slot.backend_id;
         self.active_worker = slot.worker;
+        self.active_worktree = slot.worktree;
         self.cwd = slot.cwd;
         self.transcript = slot.transcript;
         self.editor = slot.editor;
         self.pending_images = slot.pending_images;
         self.image_seq = slot.image_seq;
-        if !slot.config_options.is_empty() {
-            self.config_options = slot.config_options;
-        }
-        if !slot.modes.is_empty() {
-            self.modes = slot.modes;
-        }
+        self.config_options = slot.config_options;
+        self.modes = slot.modes;
+        self.restore_model = false;
+        self.preserve_session_config = true;
+        self.last_auto_applied_mode = self.transcript.session_id.clone();
         self.current_mode = slot.current_mode;
         self.fallback_model_name = slot.fallback_model_name;
+        self.last_auto_applied_thought = self.current_session_model_key();
         self.background = slot.background;
         self.subagents = slot.subagents;
         self.todo_call_ids = slot.todo_call_ids;
@@ -178,31 +181,44 @@ impl App {
         self.permission = slot.permission;
         self.elicitation = slot.elicitation;
         self.reset_transient_view_state();
-        let kind_label = if is_worker { "Worker" } else { "会话" };
-        self.toast(format!("已切换至{kind_label}：{title}"), false);
+        let en = crate::i18n::is_en(self.tool_labels);
+        let msg = match (is_worker, en) {
+            (true, true) => format!("Switched to Worker: {title}"),
+            (true, false) => format!("已切换至Worker：{title}"),
+            (false, true) => format!("Switched to session: {title}"),
+            (false, false) => format!("已切换至会话：{title}"),
+        };
+        self.toast(msg, false);
     }
 
     /// 重置前台视图临时交互状态（Markdown 缓存按 entry_id 索引，切换会话必须清空防冲突）。
     pub(super) fn reset_transient_view_state(&mut self) {
+        self.dismiss_input_history();
         self.md_cache = MdCache::new();
         self.git_branch_cache = None;
         self.completion_cache.invalidate();
+        self.prewarm_workspace_files();
         self.completion_dismissed_text = None;
         self.selection = None;
         self.dragging = false;
+        self.permission_detail_scroll = 0;
         self.dragging_scrollbar = false;
+        self.model_config_modal = None;
+        self.pending_model_config_followup = None;
+        self.prompt_viewer = None;
     }
 
     /// 【并行会话】【无缝切换或按需恢复】已激活会话直接零延迟切换，冷会话保留当前后台会话并按需加载。
     ///
     /// 参数:
     /// - `session_id`: 目标 ACP 会话 ID
-    pub(super) fn switch_or_load_session(&mut self, session_id: String) {
-        // 1. 已位于目标会话或 Worker 时直接返回
+    pub(crate) fn switch_or_load_session(&mut self, session_id: String) {
+        self.select_child_tab(None);
+        // 2. 已位于目标会话或 Worker 时直接返回
         if self.active_slot_key().as_deref() == Some(session_id.as_str()) {
             return;
         }
-        // 2. 命中后台并行池（涵盖普通并行会话与独立 Worker）：暂存当前会话后 O(1) 瞬间切换
+        // 3. 命中后台并行池（涵盖普通并行会话与独立 Worker）：暂存当前会话后 O(1) 瞬间切换
         if let Some(target_slot) = self.parallel_sessions.remove(&session_id) {
             self.park_foreground_session(true);
             self.restore_session_slot(target_slot);
@@ -211,7 +227,7 @@ impl App {
         if crate::worker::parse_worker_slot_key(&session_id).is_some() {
             return;
         }
-        // 3. 冷会话：暂存当前活跃/运行中会话后发起 `session/load`
+        // 4. 冷会话：暂存当前活跃/运行中会话后发起 `session/load`
         let target_cwd = self
             .recent_sessions
             .iter()
@@ -240,12 +256,24 @@ impl App {
         }
     }
 
-    fn clear_foreground_for_new_load(&mut self, pending_resume: Option<String>, target_cwd: String) {
+    pub(crate) fn clear_foreground_for_new_load(
+        &mut self,
+        pending_resume: Option<String>,
+        target_cwd: String,
+    ) {
         let fresh_subagents = self.subagents.fresh_with_same_root();
         self.active_backend_id = 0;
         self.active_worker = None;
+        self.active_worktree = None;
         self.pending_resume = pending_resume;
         self.last_auto_applied_thought = None;
+        self.last_auto_applied_mode = None;
+        self.restore_model = false;
+        self.config_options.clear();
+        self.modes.clear();
+        self.current_mode = "default".into();
+        self.fallback_model_name = "—".into();
+        self.tier = None;
         self.transcript = Transcript::new();
         self.transcript.default_thought_display = if self.thought_compact {
             crate::transcript::ThoughtDisplay::Collapsed
@@ -283,8 +311,27 @@ impl App {
         session_id: &str,
         update: SessionUpdate,
     ) -> bool {
+        if !self.parallel_sessions.contains_key(session_id) {
+            return false;
+        }
+        if self
+            .parallel_sessions
+            .get(session_id)
+            .is_some_and(|s| s.worker.is_some())
+        {
+            self.record_worker_update_telemetry(session_id, false, &update);
+        }
+        let maybe_title = match &update {
+            SessionUpdate::SessionTitle(t) => Some(t.clone()),
+            _ => None,
+        };
         if let Some(slot) = self.parallel_sessions.get_mut(session_id) {
             slot.apply_update(update);
+            if let Some(title) = maybe_title
+                && let Some(s) = self.recent_sessions.iter_mut().find(|s| s.session_id == *session_id)
+            {
+                s.title = title;
+            }
             return true;
         }
         false
@@ -299,7 +346,8 @@ impl App {
         req: PermissionRequest,
     ) -> Option<PermissionRequest> {
         let is_fg = req.session_id.is_empty()
-            || self.transcript.session_id.as_deref() == Some(req.session_id.as_str());
+            || (self.active_backend_id == 0
+                && self.transcript.session_id.as_deref() == Some(req.session_id.as_str()));
         if is_fg {
             return Some(req);
         }
@@ -307,10 +355,12 @@ impl App {
             let title = slot.display_title();
             slot.permission = Some((req, 0));
             slot.last_activity_at = Instant::now();
-            self.toast(
-                format!("后台会话「{title}」等待权限确认（点击右侧切换）"),
-                false,
-            );
+            let msg = if crate::i18n::is_en(self.tool_labels) {
+                format!("Background session \"{title}\" needs permission (click sidebar)")
+            } else {
+                format!("后台会话「{title}」等待权限确认（点击右侧切换）")
+            };
+            self.toast(msg, false);
             return None;
         }
         Some(req)
@@ -325,18 +375,36 @@ impl App {
         req: ElicitationRequest,
     ) -> Option<ElicitationRequest> {
         let is_fg = req.session_id.is_empty()
-            || self.transcript.session_id.as_deref() == Some(req.session_id.as_str());
+            || (self.active_backend_id == 0
+                && self.transcript.session_id.as_deref() == Some(req.session_id.as_str()));
         if is_fg {
             return Some(req);
         }
         if let Some(slot) = self.parallel_sessions.get_mut(&req.session_id) {
             let title = slot.display_title();
+            let pending_record = crate::transcript::QuestionRecord::pending_from_request(&req);
+            slot.transcript.attach_pending_question(pending_record);
             slot.elicitation = Some(ElicitationState::new(req));
             slot.last_activity_at = Instant::now();
-            self.toast(
-                format!("后台会话「{title}」等待提问回复（点击右侧切换）"),
-                false,
-            );
+            let en = crate::i18n::is_en(self.tool_labels);
+            if let Some(w) = &mut slot.worker {
+                w.waiting_approval_since = Some(Instant::now());
+                w.approval_alerted = false;
+                w.current_action = Some(if en { "Waiting for answer".into() } else { "等待提问回复".into() });
+                let msg = if en {
+                    format!("Worker [{title}] is waiting for input (click sidebar)")
+                } else {
+                    format!("Worker [{title}] 等待提问回复，点击右侧栏处理")
+                };
+                self.toast(msg, false);
+            } else {
+                let msg = if en {
+                    format!("Background session \"{title}\" is waiting for input (click sidebar)")
+                } else {
+                    format!("后台会话「{title}」等待提问回复（点击右侧切换）")
+                };
+                self.toast(msg, false);
+            }
             return None;
         }
         Some(req)
@@ -357,18 +425,34 @@ impl App {
         let Some(sid) = owner_sid else {
             return false;
         };
-        let (title, next_msg) = {
+        let (title, is_worker, still_busy, next_msg) = {
             let Some(slot) = self.parallel_sessions.get_mut(&sid) else {
                 return false;
             };
+            let is_worker = slot.worker.is_some();
             let next = slot.finish_prompt(prompt_id, stop_reason, usage);
-            (slot.display_title(), next)
+            (slot.display_title(), is_worker, slot.busy, next)
         };
-        if let Some(msg) = next_msg {
-            self.dispatch_background_prompt(&sid, msg);
-        } else if stop_reason != "cancelled" {
-            self.toast(format!("后台会话「{title}」已完成回复"), false);
+        if is_worker && !still_busy {
+            self.on_worker_turn_finished(&sid, stop_reason, None);
         }
+        if let Some(msg) = next_msg {
+            let can_dispatch = self
+                .parallel_sessions
+                .get(&sid)
+                .is_some_and(|s| s.worker.as_ref().is_none_or(|w| !w.closed));
+            if can_dispatch {
+                self.dispatch_background_prompt(&sid, msg);
+            }
+        } else if !is_worker && !still_busy && stop_reason != "cancelled" {
+            let msg = if crate::i18n::is_en(self.tool_labels) {
+                format!("Background session \"{title}\" finished replying")
+            } else {
+                format!("后台会话「{title}」已完成回复")
+            };
+            self.toast(msg, false);
+        }
+        self.dispatch_background_queued_prompts();
         true
     }
 
@@ -386,11 +470,19 @@ impl App {
         let Some(sid) = owner_sid else {
             return false;
         };
-        if let Some(slot) = self.parallel_sessions.get_mut(&sid) {
+        let (is_worker, still_busy) = {
+            let Some(slot) = self.parallel_sessions.get_mut(&sid) else {
+                return false;
+            };
+            let is_worker = slot.worker.is_some();
             slot.reject_prompt(prompt_id, message.to_string());
-            return true;
+            (is_worker, slot.busy)
+        };
+        if is_worker && !still_busy {
+            self.on_worker_turn_finished(&sid, "rejected", Some(message));
         }
-        false
+        self.dispatch_background_queued_prompts();
+        true
     }
 
     /// 扫描所有后台槽位，为空闲且已就绪的会话/Worker 派发其队列中的下一条待发消息。
@@ -421,8 +513,8 @@ impl App {
         }
     }
 
-    /// 为后台并行会话（含独立后端 Worker）派发队列中的下一条待发消息。
-    fn dispatch_background_prompt(&mut self, slot_key: &str, msg: QueuedMessage) {
+    /// 为后台并行会话（含独立后端 Worker 与已脱离的独立后端普通会话）派发队列中的下一条待发消息。
+    pub(super) fn dispatch_background_prompt(&mut self, slot_key: &str, msg: QueuedMessage) {
         let Some((backend_id, acp_session_id, slot_cwd)) = self
             .parallel_sessions
             .get(slot_key)
@@ -437,13 +529,33 @@ impl App {
         self.next_prompt_id = self.next_prompt_id.wrapping_add(1).max(1);
         let (display_text, chips, payloads) = Self::build_prompt_payloads(&msg);
         let prompt_text = if msg.text.contains('#') {
+            let is_builtin_backend = if backend_id == 0 {
+                self.primary_host.is_builtin
+            } else {
+                self.workers
+                    .clients
+                    .get(&backend_id)
+                    .is_some_and(crate::backend::BackendHandle::is_builtin)
+            };
             let skills = self.completion_cache.skills_for(&slot_cwd);
-            crate::completion::rewrite_skill_mentions(&msg.text, skills, &self.available_commands)
+            crate::completion::rewrite_skill_mentions_for_backend(
+                &msg.text,
+                skills,
+                &self.available_commands,
+                is_builtin_backend,
+            )
         } else {
             msg.text.clone()
         };
         let Some(slot) = self.parallel_sessions.get_mut(slot_key) else {
             return;
+        };
+        let user_bot = slot.transcript.session_id.as_deref().is_some_and(|s| s.starts_with("bot_"));
+        let user_bot = user_bot || acp_session_id.starts_with("bot_");
+        let prompt_text = if user_bot {
+            msg.bot_prompt(prompt_text)
+        } else {
+            prompt_text
         };
         let was_concurrent = !slot.in_flight_prompts.is_empty();
         if !was_concurrent {
@@ -452,6 +564,7 @@ impl App {
         let user_entry_id = if msg.already_displayed {
             None
         } else {
+            slot.record_user_takeover_if_worker(&display_text, msg.from_user);
             slot.transcript.push_user(display_text, chips);
             slot.transcript.entries.last().map(|e| e.id)
         };
@@ -501,117 +614,5 @@ impl App {
             .values()
             .filter_map(SessionSlot::next_timer_delay)
             .min()
-    }
-
-    /// 【并行会话】【汇总右侧边栏会话列表】合并前台会话、后台并行会话与历史冷会话，
-    /// 并按「待输入 -> 运行中 -> 已激活 -> 未激活」的清晰层次排序去重。
-    ///
-    /// 返回:
-    /// - 供右侧边栏渲染的 `SidebarSessionItem` 列表
-    pub fn build_sidebar_sessions(&self) -> Vec<SidebarSessionItem> {
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut live: Vec<(u8, bool, Instant, SidebarSessionItem)> = Vec::new();
-
-        // 1. 合入当前前台会话（Worker 由独立分区展示，不混入普通会话列表）
-        if self.active_worker.is_none()
-            && let Some(cur_sid) = self.transcript.session_id.as_deref()
-        {
-            let title = self
-                .transcript
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .or_else(|| {
-                    self.recent_sessions
-                        .iter()
-                        .find(|s| s.session_id == cur_sid && !s.title.trim().is_empty())
-                        .map(|s| s.title.clone())
-                })
-                .unwrap_or_else(|| format!("#{}", short_id(cur_sid)));
-            let updated_at = self
-                .recent_sessions
-                .iter()
-                .find(|s| s.session_id == cur_sid)
-                .map(|s| s.updated_at.clone())
-                .unwrap_or_default();
-            let status = self.current_session_live_status();
-            seen.insert(cur_sid.to_string());
-            live.push((
-                status.sort_rank(),
-                true,
-                Instant::now(),
-                SidebarSessionItem {
-                    session_id: cur_sid.to_string(),
-                    title,
-                    updated_at,
-                    is_current: true,
-                    status,
-                },
-            ));
-        }
-
-        // 2. 合入全部后台并行活跃会话（排除由独立分区展示的 Worker）
-        for slot in self.parallel_sessions.values() {
-            if slot.worker.is_some() || !seen.insert(slot.session_id.clone()) {
-                continue;
-            }
-            let status = slot.live_status();
-            let updated_at = if !slot.updated_at.is_empty() {
-                slot.updated_at.clone()
-            } else {
-                self.recent_sessions
-                    .iter()
-                    .find(|s| s.session_id == slot.session_id)
-                    .map(|s| s.updated_at.clone())
-                    .unwrap_or_default()
-            };
-            live.push((
-                status.sort_rank(),
-                false,
-                slot.last_activity_at,
-                SidebarSessionItem {
-                    session_id: slot.session_id.clone(),
-                    title: slot.display_title(),
-                    updated_at,
-                    is_current: false,
-                    status,
-                },
-            ));
-        }
-
-        // 待输入与运行中优先置顶；同级内当前会话优先，其次按最近活跃时间倒序
-        live.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| b.2.cmp(&a.2))
-        });
-
-        let mut out: Vec<SidebarSessionItem> = live.into_iter().map(|(_, _, _, item)| item).collect();
-
-        // 3. 追加尚未激活的历史冷会话（标记为 Inactive），总展示条数控制在紧凑范围
-        let cap = out.len().max(10);
-        for s in &self.recent_sessions {
-            if out.len() >= cap {
-                break;
-            }
-            if !seen.insert(s.session_id.clone()) {
-                continue;
-            }
-            let title = if s.title.trim().is_empty() {
-                format!("#{}", short_id(&s.session_id))
-            } else {
-                s.title.clone()
-            };
-            out.push(SidebarSessionItem {
-                session_id: s.session_id.clone(),
-                title,
-                updated_at: s.updated_at.clone(),
-                is_current: false,
-                status: SessionLiveStatus::Inactive,
-            });
-        }
-        out
     }
 }

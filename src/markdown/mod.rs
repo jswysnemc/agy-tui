@@ -2,6 +2,7 @@
 //! 支持标题、段落、完整框线表格（超宽自动变卡片）、多语言语法高亮代码块、列表/任务列表、引用、
 //! 粗体/斜体/删除线/行内代码、数学公式、裸链接与优雅短链接展示。
 
+pub mod cjk_emphasis;
 pub mod code;
 mod code_card;
 pub mod diff_block;
@@ -9,6 +10,7 @@ pub mod dollars;
 pub mod inline;
 pub mod mermaid;
 pub mod path_style;
+pub mod preview;
 pub mod rich_block;
 pub mod shell_highlight;
 pub mod table;
@@ -37,10 +39,13 @@ pub struct MdLine {
 impl MdLine {
     fn plain(lead: Vec<Span<'static>>, folded: Folded) -> Self {
         let lead_w: usize = lead.iter().map(|s| s.content.width()).sum();
+        let content_offset = u16::try_from(lead_w)
+            .unwrap_or(u16::MAX)
+            .saturating_add(folded.content_indent);
         Self {
             lead,
             folded,
-            content_offset: u16::try_from(lead_w).unwrap_or(u16::MAX),
+            content_offset,
             decorative: false,
         }
     }
@@ -76,8 +81,15 @@ pub fn render(text: &str, width: u16) -> Vec<MdLine> {
 /// 返回:
 /// - 包含所有文本行与 `MdImageBlock` 的 `MdRenderResult`
 pub fn render_rich(text: &str, width: u16) -> MdRenderResult {
+    render_document(text, width, None)
+}
+
+/// 【终端】【正文排版】按 width 解析 text，可选的 modes 仅用于交互正文，返回文本行、切换栏和图像位置。
+fn render_document(text: &str, width: u16, modes: Option<&std::collections::HashSet<usize>>) -> MdRenderResult {
     let expanded = crate::sanitize::sanitize_multiline(text, 4);
-    let processed = dollars::dollars(&expanded);
+    let math_ready = dollars::dollars(&expanded);
+    let prepared = cjk_emphasis::prepare(&math_ready);
+    let processed = prepared.text;
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
@@ -85,6 +97,9 @@ pub fn render_rich(text: &str, width: u16) -> MdRenderResult {
         | Options::ENABLE_FOOTNOTES;
 
     let mut r = Renderer {
+        modes,
+        document_markup: false,
+        cards: Vec::new(),
         width: width.max(12),
         out: Vec::new(),
         images: Vec::new(),
@@ -97,6 +112,7 @@ pub fn render_rich(text: &str, width: u16) -> MdRenderResult {
         html_svg_buf: rich_block::SvgHtmlBuffer::default(),
         table: None,
         fresh_item: false,
+        cjk_sentinel: prepared.sentinel,
     };
 
     for (event, range) in Parser::new_ext(&processed, options).into_offset_iter() {
@@ -119,7 +135,10 @@ struct TableState {
 
 const BULLETS: [&str; 3] = ["•", "◦", "▪"];
 
-struct Renderer {
+struct Renderer<'a> {
+    document_markup: bool,
+    modes: Option<&'a std::collections::HashSet<usize>>,
+    cards: Vec<preview::Card>,
     width: u16,
     out: Vec<MdLine>,
     images: Vec<MdImageBlock>,
@@ -132,10 +151,16 @@ struct Renderer {
     html_svg_buf: rich_block::SvgHtmlBuffer,
     table: Option<TableState>,
     fresh_item: bool,
+    cjk_sentinel: Option<char>,
 }
 
-impl Renderer {
+impl Renderer<'_> {
     fn event(&mut self, event: Event, raw: &str) {
+        // 【终端】【整条源码】仅为包含格式语法的正文增加切换栏，独立媒体使用自己的操作栏
+        self.document_markup |= matches!(&event,
+            Event::Start(Tag::Heading { .. } | Tag::BlockQuote(_) | Tag::List(_) | Tag::Table(_)
+                | Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. })
+            | Event::InlineMath(_) | Event::Rule | Event::Code(_));
         // 0. 正在缓冲裸 `<svg>...</svg>` 片段时，将后续 Html / InlineHtml / Text / 换行归并至闭合标签
         if self.html_svg_buf.is_active() {
             match &event {
@@ -160,7 +185,18 @@ impl Renderer {
             Event::End(tag) => self.end(tag, raw),
             Event::Text(text) => match &mut self.code {
                 Some((_, body)) => body.push_str(&text),
-                None => self.text(&text),
+                None => {
+                    if let Some(sentinel) = self.cjk_sentinel
+                        && text.contains(sentinel)
+                    {
+                        let cleaned = text.replace(sentinel, "");
+                        if !cleaned.is_empty() {
+                            self.text(&cleaned);
+                        }
+                    } else {
+                        self.text(&text);
+                    }
+                }
             },
             Event::Code(text) => {
                 // 若反引号内为明确的文件路径，执行分层路径着色并保留点击打开能力
@@ -443,6 +479,10 @@ impl Renderer {
         let Some((lang, body)) = self.code.take() else {
             return;
         };
+        if is_closed && self.modes.is_some() {
+            self.preview_block(preview::Kind::parse(&lang), &lang, &body);
+            return;
+        }
         let room = self.room();
         let containers = &mut self.containers;
         let out = &mut self.out;
@@ -491,6 +531,14 @@ impl Renderer {
     }
 
     fn emit_rich_media(&mut self, kind: MediaKind, source: &str, show_header: bool) -> bool {
+        if self.modes.is_some() {
+            let (format, lang) = match kind {
+                MediaKind::Svg => (preview::Kind::Svg, "svg"),
+                _ => (preview::Kind::Math, "latex"),
+            };
+            self.preview_block(format, lang, source);
+            return true;
+        }
         let room = self.room();
         let containers = &mut self.containers;
         let out = &mut self.out;
@@ -555,12 +603,15 @@ impl Renderer {
             let _ = self.emit_rich_media(MediaKind::Svg, &raw, true);
         }
         self.flush();
-        while self.out.last().is_some_and(MdLine::is_blank) {
+        let keep = self.cards.last().map_or(0, |card| card.end);
+        while self.out.len() > keep && self.out.last().is_some_and(MdLine::is_blank) {
             self.out.pop();
         }
         MdRenderResult {
+            document_markup: self.document_markup,
             lines: self.out,
             images: self.images,
+            cards: self.cards,
         }
     }
 }

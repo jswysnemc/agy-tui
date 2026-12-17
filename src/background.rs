@@ -88,11 +88,12 @@ impl BackgroundTracker {
             return None;
         }
 
-        // 1. 交互式提问、子代理/多代理与任务清单工具由各自专属模块处理，不纳入通用后台命令追踪
+        // 1. 交互式提问、子代理/多代理、任务清单与 Jev 路由/审计卡片不纳入后台命令追踪
         let raw_name = name.unwrap_or("");
         if is_interactive_question_tool(raw_name)
             || crate::subagent::is_subagent_family_tool(raw_name)
             || crate::todo::is_todo_tool(raw_name)
+            || matches!(raw_name, "jev_route" | "jev_audit")
         {
             self.ignored_calls.insert(call_id.to_string());
             if let Some(pos) = self.active.iter().position(|t| t.call_id == call_id) {
@@ -113,6 +114,14 @@ impl BackgroundTracker {
         if let Some(st) = status
             && is_terminal_status(st)
         {
+            // 若父级 Code Mode `exec` 调用已结束或让出，将仍活跃的 `__cm_*` 嵌套子调用标记为后台任务，
+            // 避免异步续答回合因已让出 Cell 的子调用而被 `has_foreground_tool()` 永久阻塞收尾
+            let nested_prefix = format!("{call_id}__cm_");
+            for child in &mut self.active {
+                if child.call_id.starts_with(&nested_prefix) {
+                    child.is_background = true;
+                }
+            }
             if let Some(pos) = self.active.iter().position(|t| t.call_id == call_id) {
                 let removed = self.active.remove(pos);
                 if removed.is_background {
@@ -171,9 +180,12 @@ impl BackgroundTracker {
         if chunk.trim().is_empty() {
             return;
         }
-        // 1. 工具未完结却已产生正文输出，说明执行类工具已让出控制权并转入后台运行
+        // 1. 工具未完结却已产生正文输出，说明执行类工具或 Code Mode 嵌套子调用已让出控制权并转入后台运行
         for task in &mut self.active {
-            if !task.is_background && is_backgroundable_tool(&task.kind, &task.name) {
+            if !task.is_background
+                && (is_backgroundable_tool(&task.kind, &task.name)
+                    || task.call_id.contains("__cm_"))
+            {
                 task.is_background = true;
             }
         }
@@ -224,6 +236,19 @@ impl BackgroundTracker {
         self.active.iter().any(|t| t.is_background)
     }
 
+    /// 【后台任务】【手动移交】当前会话有内核支持移交的顶层前台工具时返回 `true`。
+    #[allow(dead_code)]
+    pub fn has_backgroundable_tool(&self) -> bool {
+        self.active.iter().any(|task| {
+            !task.is_background
+                && !task.call_id.contains("__cm_")
+                && matches!(
+                    task.name.as_str(),
+                    "web_search" | "web_fetch" | "grep" | "find" | "bash"
+                )
+        })
+    }
+
     /// 判断是否存在尚未转入后台的前台进行中工具调用（用于避免异步续答在工具执行期间提前收尾）。
     ///
     /// 返回:
@@ -237,7 +262,15 @@ impl BackgroundTracker {
 fn is_terminal_status(status: &str) -> bool {
     matches!(
         status.trim().to_ascii_lowercase().as_str(),
-        "completed" | "failed" | "error" | "cancelled" | "canceled" | "done" | "succeeded"
+        "completed"
+            | "failed"
+            | "error"
+            | "cancelled"
+            | "canceled"
+            | "done"
+            | "succeeded"
+            | "escalated"
+            | "degraded"
     )
 }
 
@@ -278,7 +311,7 @@ fn is_explicit_background(name: Option<&str>, raw_input: Option<&Value>) -> bool
 
 /// 判断某工具在 Agent 继续生成回复时未结束，是否应自动识别为已转入后台。
 fn is_backgroundable_tool(kind: &str, name: &str) -> bool {
-    if kind == "execute" {
+    if matches!(kind, "execute" | "code_mode") {
         return true;
     }
     let lower = name.to_ascii_lowercase();
@@ -289,6 +322,7 @@ fn is_backgroundable_tool(kind: &str, name: &str) -> bool {
         || lower.contains("terminal")
         || lower.contains("schedule")
         || lower.contains("task")
+        || lower.contains("worker")
 }
 
 /// 提取单行紧凑任务标题（优先取 `toolSummary` / 标题 / 命令行，并折叠换行与多余空白）。
@@ -330,6 +364,45 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// 【后台任务】【手动移交】验证只按前台顶层工具的真实名称判断资格。
+    #[test]
+    fn backgroundable_tools_require_exact_top_level_names() {
+        let mut tracker = BackgroundTracker::default();
+        for name in ["exec", "run_command", "mcp__grep", "Web_Search", "bash_script"] {
+            tracker.on_tool_event(name, 1, Some(name), Some("bash"), Some("execute"), None, None);
+        }
+        tracker.on_tool_event("parent__cm_1", 2, Some("bash"), None, None, None, None);
+        assert!(tracker.has_foreground_tool());
+        assert!(!tracker.has_backgroundable_tool());
+
+        for name in ["web_search", "web_fetch", "grep", "find", "bash"] {
+            tracker.on_tool_event(name, 3, Some(name), None, None, Some("in_progress"), None);
+            assert!(tracker.has_backgroundable_tool(), "{name}");
+            tracker.on_tool_event(name, 3, None, None, None, Some("completed"), None);
+            assert!(!tracker.has_backgroundable_tool());
+        }
+    }
+
+    /// 【后台任务】【增量确认】验证无名称的后台标记立即生效，直至收到最终结果。
+    #[test]
+    fn nameless_background_update_preserves_task_until_completion() {
+        let mut tracker = BackgroundTracker::default();
+        tracker.on_tool_event("a", 1, Some("web_search"), Some("搜索文档"), None, None, None);
+        assert!(tracker.has_backgroundable_tool());
+        tracker.on_tool_event(
+            "a", 1, None, None, None, None, Some(&json!({"background": true})),
+        );
+        assert!(!tracker.has_backgroundable_tool());
+        assert!(!tracker.has_foreground_tool());
+        assert_eq!(tracker.running_tasks()[0].name, "web_search");
+        tracker.on_prompt_finished("cancelled");
+        tracker.on_tool_event("a", 1, None, None, None, Some("in_progress"), None);
+        assert_eq!(tracker.running_count(), 1);
+        let done = tracker.on_tool_event("a", 1, None, None, None, Some("completed"), None);
+        assert_eq!(done.unwrap().label, "搜索文档");
+        assert!(!tracker.has_running());
+    }
 
     #[test]
     fn synchronous_tool_completing_in_turn_is_never_marked_background() {
@@ -486,5 +559,42 @@ mod tests {
         );
         assert!(finished.is_none());
         assert_eq!(tracker.running_count(), 0);
+    }
+
+    #[test]
+    fn yielded_code_mode_exec_promotes_nested_cm_children_off_foreground_block() {
+        let mut tracker = BackgroundTracker::default();
+        tracker.on_tool_event(
+            "exec_1",
+            50,
+            Some("exec"),
+            Some("exec: await tools.bash(...)"),
+            Some("code_mode"),
+            Some("in_progress"),
+            None,
+        );
+        tracker.on_tool_event(
+            "exec_1__cm_1",
+            51,
+            Some("bash"),
+            Some("sleep 30"),
+            Some("execute"),
+            Some("in_progress"),
+            None,
+        );
+        assert!(tracker.has_foreground_tool());
+
+        // 父级 exec 到达 yield/completed 终态时，嵌套 __cm_1 不得继续阻塞异步续答的前台工具检查
+        tracker.on_tool_event(
+            "exec_1",
+            50,
+            None,
+            None,
+            None,
+            Some("completed"),
+            None,
+        );
+        assert!(!tracker.has_foreground_tool());
+        assert_eq!(tracker.running_count(), 1);
     }
 }

@@ -6,13 +6,14 @@ use crate::worker::artifacts::{
     WorkerTimelineEvent, WorkerTurnArtifactMeta, append_timeline_event, format_compact_reply,
     save_turn_artifact,
 };
-use crate::worker::worktree::collect_git_diff_summary;
-use crate::worker::{WorkerRpcResponse, WorkerSummary, parse_worker_slot_key, worker_slot_key};
+use crate::worker::worktree::{WorktreeHandle, collect_git_diff_summary};
+use crate::worker::{WorkerRpcResponse, WorkerSummary, parse_worker_slot_key};
 
 use super::acp_pool::PendingCallbackEntry;
 use super::session_slot::{
     SessionLiveStatus, SidebarWorkerItem, has_active_command_tool, last_turn_assistant_text,
 };
+use super::worker_callback_fmt::format_human_takeover_block;
 use super::{App, QueuedMessage};
 
 impl App {
@@ -30,9 +31,9 @@ impl App {
     ) {
         let lower_stop = stop_reason.trim().to_ascii_lowercase();
         if matches!(lower_stop.as_str(), "cancelled" | "canceled") {
-            if let Some(wid) = parse_worker_slot_key(slot_key) {
+            if let Some(wid) = self.slot_worker_id(slot_key) {
                 self.workers.resolve_waiters(
-                    wid,
+                    &wid,
                     WorkerRpcResponse::Err {
                         message: format!("Worker {wid} 本轮任务已中断"),
                     },
@@ -57,20 +58,22 @@ impl App {
         let extracted = if is_fg {
             let text = last_turn_assistant_text(&self.transcript);
             let model_label = self.model_label();
+            let wt = self.active_worktree.as_ref();
             let Some(w) = self.active_worker.as_mut() else {
                 return;
             };
-            finalize_worker_meta(w, text, model_label, &exit_reason, error_msg)
+            finalize_worker_meta(w, wt, text, model_label, &exit_reason, error_msg)
         } else {
             let Some(slot) = self.parallel_sessions.get_mut(slot_key) else {
                 return;
             };
             let text = last_turn_assistant_text(&slot.transcript);
             let model_label = slot.model_label();
+            let wt = slot.worktree.as_ref();
             let Some(w) = slot.worker.as_mut() else {
                 return;
             };
-            finalize_worker_meta(w, text, model_label, &exit_reason, error_msg)
+            finalize_worker_meta(w, wt, text, model_label, &exit_reason, error_msg)
         };
 
         let body = if let Some(err) = error_msg {
@@ -135,6 +138,10 @@ impl App {
 
         // 3. 若有 `--wait` 同步等待者，直接返回完整正文结果并标记已消费，抑制重复推送
         let summary = self.worker_summary_for_key(slot_key, true).map(Box::new);
+        let wait_reply = match format_human_takeover_block(&extracted.recent_user_messages) {
+            Some(block) => format!("{block}\n\n[Worker 输出]\n{body}"),
+            None => body.clone(),
+        };
         let wait_resp = if let Some(err) = error_msg {
             WorkerRpcResponse::Err {
                 message: format!("Worker {} ({}) 执行失败: {err}", extracted.worker_id, extracted.name),
@@ -144,7 +151,7 @@ impl App {
                 message: format!("Worker {} ({}) 已完成", extracted.worker_id, extracted.name),
                 worker: summary,
                 workers: Vec::new(),
-                reply: Some(body.clone()),
+                reply: Some(wait_reply),
                 capabilities: None,
             }
         };
@@ -173,6 +180,7 @@ impl App {
                 changed_files: extracted.changed_files,
                 artifact_path: artifact_path_str,
                 body: compact_body,
+                recent_user_messages: extracted.recent_user_messages,
             };
             self.enqueue_or_deliver_async_callback(&extracted.parent_key, extracted.group, entry);
         }
@@ -181,6 +189,26 @@ impl App {
         if extracted.oneshot {
             self.close_single_worker(slot_key, false);
         }
+    }
+
+    /// 【子任务】【定位父会话】根据父会话键返回正在运行的内置后端和实际会话编号。
+    pub(super) fn busy_parent_target(&self, key: &str) -> Option<(&crate::backend::BackendHandle, &str)> {
+        let (backend, sid, ready) = if self.active_slot_key().as_deref() == Some(key)
+            || self.transcript.session_id.as_deref() == Some(key)
+        {
+            (self.active_backend_id, self.transcript.session_id.as_deref()?,
+             self.is_generating() && !self.connecting && self.active_worker.as_ref().is_none_or(|w| !w.closed))
+        } else {
+            let slot = self.parallel_sessions.get(key)?;
+            (slot.backend_id, slot.session_id.as_str(), slot.is_generating() && !slot.connecting
+                && slot.worker.as_ref().is_none_or(|w| !w.closed))
+        };
+        if !ready || sid.is_empty() {
+            return None;
+        }
+        let client = self.client_for_backend(backend)?;
+        let builtin = if backend == 0 { self.primary_host.is_builtin } else { client.is_builtin() };
+        builtin.then_some((client, sid))
     }
 
     /// 将 Worker 完成回执投递到创建者会话（支持创建者在前台、后台并行池或本身也是父 Worker）。
@@ -192,6 +220,16 @@ impl App {
     /// 返回:
     /// - 成功投递或入队返回 `true`
     pub(super) fn deliver_reply_to_parent(&mut self, parent_key: &str, message: String) -> bool {
+        // 【子任务】【回合内回报】内部编号不会触发真人插话信号，也无需等待独立的回合结束事件
+        if let Some((client, session_id)) = self.busy_parent_target(parent_key) {
+            client.send(crate::acp::AcpCommand::Prompt {
+                prompt_id: 0,
+                session_id: session_id.to_owned(),
+                text: message,
+                images: Vec::new(),
+            });
+            return true;
+        }
         // 1. 创建者当前位于前台
         if self.active_slot_key().as_deref() == Some(parent_key)
             || self.transcript.session_id.as_deref() == Some(parent_key)
@@ -201,12 +239,14 @@ impl App {
                     text: message,
                     images: Vec::new(),
                     already_displayed: false,
+                    from_user: false,
                 });
             } else {
                 self.dispatch_prompt(QueuedMessage {
                     text: message,
                     images: Vec::new(),
                     already_displayed: false,
+                    from_user: false,
                 });
             }
             return true;
@@ -217,6 +257,7 @@ impl App {
                 text: message,
                 images: Vec::new(),
                 already_displayed: false,
+                from_user: false,
             });
             self.dispatch_background_queued_prompts();
             return true;
@@ -235,16 +276,16 @@ impl App {
         if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
             return raw.to_string();
         }
-        // 1. 在所有非 Worker 会话中查找正在执行命令类工具的会话，唯一命中即精准归属
+        // 1. 在所有共享主后端（backend_id == 0）会话中查找正在执行命令类工具的会话，唯一命中即精准归属
         let mut active_exec: Vec<String> = Vec::new();
-        if self.active_worker.is_none()
+        if self.active_backend_id == 0
             && has_active_command_tool(&self.transcript)
-            && let Some(sid) = &self.transcript.session_id
+            && let Some(key) = self.active_slot_key()
         {
-            active_exec.push(sid.clone());
+            active_exec.push(key);
         }
         for (key, slot) in &self.parallel_sessions {
-            if slot.worker.is_none() && has_active_command_tool(&slot.transcript) {
+            if slot.backend_id == 0 && has_active_command_tool(&slot.transcript) {
                 active_exec.push(key.clone());
             }
         }
@@ -256,26 +297,30 @@ impl App {
             return key;
         }
         self.parallel_sessions
-            .keys()
-            .find(|k| parse_worker_slot_key(k).is_none())
-            .cloned()
+            .iter()
+            .find(|(_, s)| s.worker.is_none())
+            .map(|(k, _)| k.clone())
             .unwrap_or_default()
     }
 
-    /// 按 `worker_id` 或名称查找对应槽位键（覆盖前台与后台并行池）。
+    /// 按 `worker_id`、名称或槽位键查找对应槽位键（覆盖前台与后台并行池）。
     pub(super) fn find_worker_slot_key(&self, target: &str) -> Option<String> {
         let needle = target.trim();
         if needle.is_empty() {
             return None;
         }
         if let Some(w) = &self.active_worker
-            && (w.worker_id.eq_ignore_ascii_case(needle) || w.name.eq_ignore_ascii_case(needle))
+            && (w.worker_id.eq_ignore_ascii_case(needle)
+                || w.name.eq_ignore_ascii_case(needle)
+                || w.slot_key.eq_ignore_ascii_case(needle))
         {
-            return Some(worker_slot_key(&w.worker_id));
+            return Some(w.slot_key.clone());
         }
         for (key, slot) in &self.parallel_sessions {
             if let Some(w) = &slot.worker
-                && (w.worker_id.eq_ignore_ascii_case(needle) || w.name.eq_ignore_ascii_case(needle))
+                && (w.worker_id.eq_ignore_ascii_case(needle)
+                    || w.name.eq_ignore_ascii_case(needle)
+                    || key.eq_ignore_ascii_case(needle))
             {
                 return Some(key.clone());
             }
@@ -286,7 +331,7 @@ impl App {
     pub(super) fn all_worker_slot_keys(&self) -> Vec<String> {
         let mut keys = Vec::new();
         if let Some(w) = &self.active_worker {
-            keys.push(worker_slot_key(&w.worker_id));
+            keys.push(w.slot_key.clone());
         }
         for (key, slot) in &self.parallel_sessions {
             if slot.worker.is_some() {
@@ -294,6 +339,16 @@ impl App {
             }
         }
         keys
+    }
+
+    /// 【子代理】【并行计数】返回前后台正在启动、执行或等待首条消息派发的子代理数，空闲会话不占名额。
+    pub(super) fn running_workers(&self) -> usize {
+        let active = self.active_worker.as_ref().is_some_and(|w| !w.closed)
+            && (self.connecting || self.is_generating() || !self.queued_messages.is_empty());
+        usize::from(active) + self.parallel_sessions.values().filter(|slot| {
+            slot.worker.as_ref().is_some_and(|w| !w.closed)
+                && (slot.connecting || slot.is_generating() || !slot.queued_messages.is_empty())
+        }).count()
     }
 
     pub(super) fn count_alive_workers(&self) -> usize {
@@ -330,6 +385,7 @@ impl App {
             };
             return Some(build_summary_from_meta(
                 w,
+                self.active_worktree.as_ref(),
                 status,
                 self.model_label(),
                 self.cwd.clone(),
@@ -346,6 +402,7 @@ impl App {
         };
         Some(build_summary_from_meta(
             w,
+            slot.worktree.as_ref(),
             status,
             slot.model_label(),
             slot.cwd.clone(),
@@ -360,7 +417,20 @@ impl App {
     /// - 按 `待审(0) > 报错/超时(1) > 运行中(2) > 未读完成(3) > 空闲(4) > 已关闭(5)` 排序后的列表
     pub fn build_sidebar_workers(&self) -> Vec<SidebarWorkerItem> {
         let mut items: Vec<(u8, String, SidebarWorkerItem)> = Vec::new();
+        let mut local_slot_keys: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut local_session_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         if let Some(w) = &self.active_worker {
+            local_slot_keys.insert(w.slot_key.clone());
+            if let Some(sid) = self
+                .transcript
+                .session_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                local_session_ids.insert(sid.to_owned());
+            }
             let status = if w.closed {
                 SessionLiveStatus::Inactive
             } else {
@@ -375,7 +445,7 @@ impl App {
                 .turn_started_at
                 .map(|t| t.elapsed().as_secs())
                 .or_else(|| w.last_duration_ms.map(|ms| ms / 1000));
-            let key = worker_slot_key(&w.worker_id);
+            let key = w.slot_key.clone();
             items.push((
                 sidebar_worker_rank(status, w.closed, has_error),
                 w.worker_id.clone(),
@@ -399,6 +469,10 @@ impl App {
             let Some(w) = &slot.worker else {
                 continue;
             };
+            local_slot_keys.insert(key.clone());
+            if !slot.session_id.trim().is_empty() {
+                local_session_ids.insert(slot.session_id.clone());
+            }
             let status = slot.live_status();
             let has_error = w.last_error.is_some()
                 || matches!(
@@ -428,6 +502,10 @@ impl App {
                 },
             ));
         }
+        // 合入当前活跃常驻 Bot 在 sai daemon 中派发的直属子 Worker（允许跨 cwd 显示，严禁混入他 Bot）
+        items.extend(
+            self.collect_active_bot_daemon_sidebar_workers(&local_slot_keys, &local_session_ids),
+        );
         items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         items.into_iter().map(|(_, _, item)| item).collect()
     }
@@ -454,7 +532,9 @@ impl App {
     /// 返回前台若正在查看 Worker 时的顶部提示元信息 `(name, acp_label, parent_short_id, closed)`。
     pub fn active_worker_header_info(&self) -> Option<(String, String, String, bool)> {
         let w = self.active_worker.as_ref()?;
-        let parent_short = if let Some(pwid) = parse_worker_slot_key(&w.parent_session_id) {
+        let parent_short = if let Some(pwid) = self.slot_worker_id(&w.parent_session_id) {
+            pwid
+        } else if let Some(pwid) = parse_worker_slot_key(&w.parent_session_id) {
             pwid.to_string()
         } else if w.parent_session_id.is_empty() {
             "-".into()
@@ -481,10 +561,12 @@ struct FinishedTurnSnapshot {
     changed_files: Vec<String>,
     diff_stat: Option<String>,
     reply_text: Option<String>,
+    recent_user_messages: Vec<String>,
 }
 
 fn finalize_worker_meta(
     w: &mut super::session_slot::WorkerMeta,
+    worktree: Option<&WorktreeHandle>,
     reply_text: Option<String>,
     model_label: String,
     exit_reason: &str,
@@ -508,11 +590,12 @@ fn finalize_worker_meta(
             w.last_reply = Some(t.clone());
         }
     }
-    if let Some(wt) = &w.worktree {
+    if let Some(wt) = worktree {
         let diff = collect_git_diff_summary(wt);
         w.changed_files = diff.changed_files;
         w.diff_stat = diff.diff_stat;
     }
+    let recent_user_messages = std::mem::take(&mut w.recent_human_messages);
     FinishedTurnSnapshot {
         worker_id: w.worker_id.clone(),
         name: w.name.clone(),
@@ -521,7 +604,7 @@ fn finalize_worker_meta(
         model_label,
         role: w.role.clone(),
         group: w.group.clone(),
-        worktree_branch: w.worktree.as_ref().map(|h| h.branch.clone()),
+        worktree_branch: worktree.map(|h| h.branch.clone()),
         oneshot: w.oneshot,
         turn: w.turns_completed,
         duration_ms,
@@ -529,11 +612,13 @@ fn finalize_worker_meta(
         changed_files: w.changed_files.clone(),
         diff_stat: w.diff_stat.clone(),
         reply_text,
+        recent_user_messages,
     }
 }
 
 fn build_summary_from_meta(
     w: &super::session_slot::WorkerMeta,
+    worktree: Option<&WorktreeHandle>,
     status: &str,
     model: String,
     cwd: String,
@@ -561,11 +646,8 @@ fn build_summary_from_meta(
         role: w.role.clone(),
         group: w.group.clone(),
         scope: w.scope.clone(),
-        worktree_branch: w.worktree.as_ref().map(|h| h.branch.clone()),
-        worktree_path: w
-            .worktree
-            .as_ref()
-            .map(|h| h.worktree_path.to_string_lossy().into_owned()),
+        worktree_branch: worktree.map(|h| h.branch.clone()),
+        worktree_path: worktree.map(|h| h.worktree_path.to_string_lossy().into_owned()),
         timeout_secs: w.timeout_secs,
         duration_ms,
         tool_calls_count: w.tool_calls_count,
@@ -579,7 +661,11 @@ fn build_summary_from_meta(
 }
 
 /// 计算侧栏 Worker 排序权重：待审(0) > 报错/超时(1) > 运行中(2) > 未读完成(3) > 空闲(4) > 已关闭(5)。
-const fn sidebar_worker_rank(status: SessionLiveStatus, closed: bool, has_error: bool) -> u8 {
+pub(super) const fn sidebar_worker_rank(
+    status: SessionLiveStatus,
+    closed: bool,
+    has_error: bool,
+) -> u8 {
     if matches!(status, SessionLiveStatus::WaitingInput) {
         return 0;
     }

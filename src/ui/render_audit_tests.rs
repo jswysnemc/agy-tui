@@ -47,6 +47,7 @@ fn short_terminal_permission_drawer_renders_without_panic() {
                     kind: "allow_once".into(),
                 })
                 .collect(),
+            audit_escalation: None,
         },
         4,
     ));
@@ -202,6 +203,8 @@ fn sidebar_wheel_scroll_shifts_items_and_hit_coordinates() {
             cwd: "/tmp/agy-tui".into(),
             title: format!("历史会话条目 {i:02}"),
             updated_at: "2026-12-04T12:00:00Z".into(),
+            backend: String::new(),
+            parent_session_id: None,
         })
         .collect();
 
@@ -468,6 +471,8 @@ fn home_screen_never_truncates_shortcuts_and_supports_clicking_actions_and_sessi
         cwd: "/home/snemc/workspace/agy-tui".into(),
         title: "排查 agy todo 展示与启动页布局".into(),
         updated_at: chrono::Local::now().to_rfc3339(),
+        backend: String::new(),
+        parent_session_id: None,
     }];
 
     for (w, h) in [(84u16, 26u16), (62u16, 24u16)] {
@@ -477,7 +482,7 @@ fn home_screen_never_truncates_shortcuts_and_supports_clicking_actions_and_sessi
             .map(|row| app.last_hits.screen_snapshot.slice_row_text(row, 0, w))
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("agy-tui"), "missing title at {w}x{h}:\n{text}");
+        assert!(text.contains("sai"), "missing title at {w}x{h}:\n{text}");
         assert!(text.contains("/resume 恢复会话"), "missing resume hint at {w}x{h}:\n{text}");
         assert!(text.contains("/help 帮助"), "help hint must never truncate at {w}x{h}:\n{text}");
         assert!(
@@ -601,7 +606,7 @@ fn top_right_more_modal_hover_scrollbar_sidebar_i18n_and_partial_read_failure() 
     assert!(!app.auto_follow);
     assert_eq!(app.scroll, 0, "jumping to first user prompt should scroll to top");
 
-    // 4. 连续读取组部分失败：仅失败文件名标红，前缀与成功文件保持克制 dim，图标为 warn `△`
+    // 4. 连续读取组部分失败：仅失败文件名标红，前缀与成功文件保持克制 dim，图标为橙色对勾 `✓`（theme::warn()）
     let mut tr = crate::transcript::Transcript::new();
     for (id, file, status) in [
         ("r1", "src/ok_a.rs", "completed"),
@@ -623,7 +628,15 @@ fn top_right_more_modal_hover_scrollbar_sidebar_i18n_and_partial_read_failure() 
     let built = build_body(&tr, &[], 90, false, 0, ToolLabelStyle::Semantic, &mut cache);
     let row = built.rows.first().expect("read group row");
     let full_text: String = row.spans.iter().map(|s| s.content.as_ref()).collect();
-    assert!(full_text.starts_with("△ "), "partial failure should use warn △ icon: {full_text}");
+    assert!(
+        full_text.starts_with("✓ "),
+        "partial failure should use orange ✓ icon: {full_text}"
+    );
+    assert_eq!(
+        row.spans[0].style,
+        theme::warn(),
+        "partial failure checkmark should use theme::warn() orange style"
+    );
     assert!(full_text.contains("1 failed"), "partial failure should show count: {full_text}");
     let ok_span = row.spans.iter().find(|s| s.content.as_ref() == "ok_a.rs").expect("ok_a span");
     let err_span = row.spans.iter().find(|s| s.content.as_ref() == "missing.rs").expect("missing span");

@@ -22,7 +22,7 @@ use super::tool_meta::{
     clip_highlighted_shell, extract_command_text, push_detail_lines,
     push_highlighted_command_lines,
 };
-use super::{BodyImageBlock, MdCache, RenderRow, RowAction, RowCopyMeta, SPINNER, ToolLabelStyle};
+use super::{BodyImageBlock, MdCache, RenderRow, RowAction, RowCopyMeta, ToolLabelStyle};
 
 /// 读取工具首次点击展开时的默认预览视觉行数。
 pub(super) const READ_PREVIEW_INITIAL_LINES: usize = 24;
@@ -42,7 +42,8 @@ pub(super) fn build_tool(
     expanded: bool,
     image_collapsed: bool,
     width: u16,
-    tick: usize,
+    busy: bool,
+    elapsed_ms: u64,
     tool_labels: ToolLabelStyle,
     cache: &mut MdCache,
     out: &mut Vec<RenderRow>,
@@ -61,7 +62,28 @@ pub(super) fn build_tool(
             output,
             expanded,
             width,
-            tick,
+            elapsed_ms,
+            tool_labels,
+            out,
+        );
+        return;
+    }
+
+    // 0.7 Web 搜索与文件搜索（grep / find / ls）走专用搜索卡片渲染，统一标题计数、链接与折叠
+    if explicit_images.is_empty() && diffs.is_empty() && super::search::is_search_tool(name, kind) {
+        super::search::build_search_card(
+            entry_id,
+            transcript,
+            name,
+            title,
+            kind,
+            status,
+            raw_input,
+            output,
+            expanded,
+            width,
+            busy,
+            elapsed_ms,
             tool_labels,
             out,
         );
@@ -72,7 +94,15 @@ pub(super) fn build_tool(
         "completed" => ("✓", theme::good()),
         "failed" | "error" | "cancelled" => ("✕", theme::error()),
         "pending" => ("◌", theme::warn()),
-        _ => (SPINNER[tick % SPINNER.len()], theme::accent()),
+        _ => {
+            // 前台活跃期用 32ms 余烬闪烁；跨回合后台驻留期（!busy，250ms 刷新）降级为慢呼吸消除混叠
+            let cell = if busy {
+                crate::ui::motion::tool_indicator(elapsed_ms)
+            } else {
+                crate::ui::motion::background_indicator(elapsed_ms)
+            };
+            (cell.glyph, cell.style)
+        }
     };
     let kind_label = tool_labels.tool_verb(kind, name, status);
     let clean_title = crate::sanitize::sanitize_inline(title);
@@ -341,7 +371,10 @@ pub(super) fn build_tool(
                     entry_id,
                     spans: vec![
                         Span::raw(" "),
-                        Span::styled("(无文本变更)", theme::faint()),
+                        Span::styled(
+                            crate::i18n::t(tool_labels, "(无文本变更)", "(No text changes)"),
+                            theme::faint(),
+                        ),
                     ],
                     links: Vec::new(),
                     buttons: Vec::new(),
@@ -368,6 +401,8 @@ pub(super) fn build_tool(
                             content_left: dl.content_left,
                             decorative: dl.decorative,
                             join_previous: dl.join_previous,
+                            wrap_core_width: dl.wrap_core_width,
+                            wrap_trailing_ws: dl.wrap_trailing_ws,
                         },
                     });
                 }
@@ -458,7 +493,10 @@ pub(super) fn build_tool(
                 entry_id,
                 spans: vec![
                     Span::raw(" "),
-                    Span::styled("(无预览内容)", theme::faint()),
+                    Span::styled(
+                        crate::i18n::t(tool_labels, "(无预览内容)", "(No preview content)"),
+                        theme::faint(),
+                    ),
                 ],
                 links: Vec::new(),
                 buttons: Vec::new(),

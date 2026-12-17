@@ -9,9 +9,9 @@ use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
 
 use crate::acp::{
-    AcpClient, AcpCommand, AcpEvent, PermissionOption, PermissionRequest, SessionSummary,
-    SessionUpdate,
+    AcpCommand, AcpEvent, PermissionOption, PermissionRequest, SessionSummary, SessionUpdate,
 };
+use crate::backend::BackendHandle;
 use crate::theme::{self, ThemePreset};
 
 use super::{App, SessionLiveStatus};
@@ -54,7 +54,7 @@ fn parallel_sessions_switch_seamlessly_and_distinguish_running_waiting_active_an
     let (tx, mut rx) = mpsc::unbounded_channel();
 
     let mut app = App::new(
-        Some(AcpClient::dummy_for_test(tx)),
+        Some(BackendHandle::dummy_for_test(tx)),
         "/repo/agy-tui".into(),
         None,
         true,
@@ -69,12 +69,16 @@ fn parallel_sessions_switch_seamlessly_and_distinguish_running_waiting_active_an
             cwd: "/repo/agy-tui".into(),
             title: "重构路由模块".into(),
             updated_at: chrono::Utc::now().to_rfc3339(),
+            backend: String::new(),
+            parent_session_id: None,
         },
         SessionSummary {
             session_id: "sess-cold".into(),
             cwd: "/repo/agy-tui".into(),
             title: "历史冷会话归档".into(),
             updated_at: (chrono::Utc::now() - chrono::Duration::hours(3)).to_rfc3339(),
+            backend: String::new(),
+            parent_session_id: None,
         },
     ];
 
@@ -153,6 +157,7 @@ fn parallel_sessions_switch_seamlessly_and_distinguish_running_waiting_active_an
             name: "允许".into(),
             kind: "allow_once".into(),
         }],
+        audit_escalation: None,
     }));
     assert!(app.permission.is_none(), "foreground B must not hijack A's permission");
     assert_eq!(
@@ -168,7 +173,7 @@ fn parallel_sessions_switch_seamlessly_and_distinguish_running_waiting_active_an
         SessionLiveStatus::Inactive
     );
 
-    // 3. 渲染整屏校验右侧边栏清晰区分「待输入(◈)」「运行中(◐/◓/◑/◒)」「未激活(○)」
+    // 3. 渲染整屏校验右侧边栏清晰区分「待输入(◈)」「运行中(•/∙)」「未激活(○)」
     let mut term = Terminal::new(TestBackend::new(130, 32)).unwrap();
     term.draw(|f| app.render(f)).unwrap();
     let frame1 = screen_text(&term);
@@ -250,7 +255,7 @@ fn thought_level_preference_persists_and_auto_applies_on_session_ready_and_model
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = App::new(
-        Some(AcpClient::dummy_for_test(tx)),
+        Some(BackendHandle::dummy_for_test(tx)),
         "/tmp/agy-tui".into(),
         None,
         true,
@@ -350,3 +355,356 @@ fn thought_level_preference_persists_and_auto_applies_on_session_ready_and_model
         serde_json::from_str(r#"{"theme":"nord","thought_level":"xhigh"}"#).unwrap();
     assert_eq!(saved.thought_level.as_deref(), Some("xhigh"));
 }
+
+#[test]
+fn thought_level_preference_clamps_to_nearest_available_option_across_models() {
+    use crate::acp::{ConfigChoice, ConfigOption};
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut app = App::new(
+        Some(BackendHandle::dummy_for_test(tx)),
+        "/tmp/sai".into(),
+        None,
+        true,
+        false,
+    );
+    app.preferred_thought_level = Some("xhigh".into());
+
+    let make_opts = |model_val: &str, effort_val: &str, levels: &[(&str, &str)]| {
+        vec![
+            ConfigOption {
+                id: "model".into(),
+                name: "Model".into(),
+                category: "model".into(),
+                current_value: model_val.into(),
+                options: vec![ConfigChoice {
+                    value: model_val.into(),
+                    name: model_val.into(),
+                    description: String::new(),
+                }],
+            },
+            ConfigOption {
+                id: "thought_level".into(),
+                name: "Thinking".into(),
+                category: "thought_level".into(),
+                current_value: effort_val.into(),
+                options: levels
+                    .iter()
+                    .map(|(v, n)| ConfigChoice {
+                        value: (*v).into(),
+                        name: (*n).into(),
+                        description: String::new(),
+                    })
+                    .collect(),
+            },
+        ]
+    };
+
+    // 1. 持久化偏好为 xhigh，目标模型仅支持 off/low/high/max（如 deepseek-v4.1-flash）时，不应静默跳过而应就近收敛到 high
+    app.handle_acp_event(AcpEvent::SessionReady {
+        session_id: "sess-ds".into(),
+        config_options: make_opts(
+            "local/workbuddy/deepseek-v4.1-flash",
+            "off",
+            &[
+                ("off", "Off"),
+                ("low", "Low"),
+                ("high", "High"),
+                ("max", "Max"),
+            ],
+        ),
+        modes: Vec::new(),
+        current_mode: None,
+        current_model_name: None,
+        tier: None,
+        is_load: false,
+    });
+    let mut cmds = Vec::new();
+    while let Ok(cmd) = rx.try_recv() {
+        cmds.push(cmd);
+    }
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            AcpCommand::SetConfigOption { session_id, config_id, value }
+                if session_id == "sess-ds" && config_id == "thought_level" && value == "high"
+        )),
+        "xhigh preference must clamp to nearest non-off level (high), got: {cmds:?}"
+    );
+
+    // 2. 偏好为 minimal 且模型仅有 off/high 时，应优先收敛至非 Off 的 high 而非静默关闭
+    app.preferred_thought_level = Some("minimal".into());
+    app.handle_acp_event(AcpEvent::ConfigUpdated(make_opts(
+        "local/workbuddy/custom",
+        "off",
+        &[("off", "Off"), ("high", "High")],
+    )));
+    match rx.try_recv() {
+        Ok(AcpCommand::SetConfigOption {
+            config_id, value, ..
+        }) => {
+            assert_eq!(config_id, "thought_level");
+            assert_eq!(value, "high");
+        }
+        other => panic!("minimal preference must prefer non-off high, got: {other:?}"),
+    }
+}
+
+#[test]
+fn model_switch_followups_open_effort_for_external_and_dual_modal_for_builtin() {
+    use crate::acp::{ConfigChoice, ConfigOption};
+    use crate::app::model_config::ModelConfigColumn;
+    use crate::ui::overlay::PickerKind;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut app = App::new(
+        Some(BackendHandle::dummy_for_test(tx)),
+        "/tmp/sai".into(),
+        None,
+        true,
+        false,
+    );
+    app.preferred_thought_level = Some("xhigh".into());
+
+    let external_opts = |active_model: &str| {
+        vec![
+            ConfigOption {
+                id: "model".into(),
+                name: "Model".into(),
+                category: "model".into(),
+                current_value: active_model.into(),
+                options: vec![
+                    ConfigChoice {
+                        value: "gemini-4".into(),
+                        name: "Gemini 4".into(),
+                        description: String::new(),
+                    },
+                    ConfigChoice {
+                        value: "gemini-5".into(),
+                        name: "Gemini 5".into(),
+                        description: String::new(),
+                    },
+                ],
+            },
+            ConfigOption {
+                id: "thought_level".into(),
+                name: "Thinking".into(),
+                category: "thought_level".into(),
+                current_value: "low".into(),
+                options: vec![
+                    ConfigChoice {
+                        value: "low".into(),
+                        name: "Low".into(),
+                        description: String::new(),
+                    },
+                    ConfigChoice {
+                        value: "high".into(),
+                        name: "High".into(),
+                        description: String::new(),
+                    },
+                ],
+            },
+        ]
+    };
+
+    // 1. 外部 ACP 后端：切换模型后收到 ConfigUpdated，应自动弹出思考等级选择器并预选就近档位 high
+    app.handle_acp_event(AcpEvent::SessionReady {
+        session_id: "sess-ext".into(),
+        config_options: external_opts("gemini-4"),
+        modes: Vec::new(),
+        current_mode: None,
+        current_model_name: None,
+        tier: None,
+        is_load: false,
+    });
+    while rx.try_recv().is_ok() {}
+
+    app.submit_text("/model".into());
+    assert_eq!(app.picker.as_ref().map(|p| p.kind), Some(PickerKind::Model));
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    match rx.try_recv() {
+        Ok(AcpCommand::SetConfigOption { config_id, value, .. }) => {
+            assert_eq!(config_id, "model");
+            assert_eq!(value, "gemini-5");
+        }
+        other => panic!("expected model switch command, got: {other:?}"),
+    }
+    assert!(app.pending_model_config_followup.is_some());
+
+    app.handle_acp_event(AcpEvent::ConfigUpdated(external_opts("gemini-5")));
+    assert!(app.pending_model_config_followup.is_none());
+    let effort_picker = app.picker.as_ref().expect("外部后端切模型后应自动弹出思考等级选择器");
+    assert_eq!(effort_picker.kind, PickerKind::Effort);
+    assert!(effort_picker.title.contains("Gemini 5"));
+    assert_eq!(
+        effort_picker.selected_item().map(|i| i.id.as_str()),
+        Some("high")
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    match rx.try_recv() {
+        Ok(AcpCommand::SetConfigOption { config_id, value, .. }) => {
+            assert_eq!(config_id, "thought_level");
+            assert_eq!(value, "high");
+        }
+        other => panic!("confirming follow-up effort picker must send thought_level, got: {other:?}"),
+    }
+
+    // 2. 内置内核（提供 context_limit）：切模型后应弹出「思考等级 + 上下文窗口」双栏弹窗
+    let builtin_opts = |active_model: &str, ctx_val: &str| {
+        vec![
+            ConfigOption {
+                id: "model".into(),
+                name: "Model".into(),
+                category: "model".into(),
+                current_value: active_model.into(),
+                options: vec![
+                    ConfigChoice {
+                        value: "google/gemini-2.5-pro".into(),
+                        name: "Gemini 2.5 Pro".into(),
+                        description: "google · 1m ctx".into(),
+                    },
+                    ConfigChoice {
+                        value: "anthropic/claude-sonnet-4-6".into(),
+                        name: "Claude Sonnet 4.6".into(),
+                        description: "anthropic · 200k ctx".into(),
+                    },
+                ],
+            },
+            ConfigOption {
+                id: "thought_level".into(),
+                name: "Thinking".into(),
+                category: "thought_level".into(),
+                current_value: "off".into(),
+                options: vec![
+                    ConfigChoice {
+                        value: "off".into(),
+                        name: "Off".into(),
+                        description: String::new(),
+                    },
+                    ConfigChoice {
+                        value: "high".into(),
+                        name: "High".into(),
+                        description: String::new(),
+                    },
+                    ConfigChoice {
+                        value: "max".into(),
+                        name: "Max".into(),
+                        description: String::new(),
+                    },
+                ],
+            },
+            ConfigOption {
+                id: "context_limit".into(),
+                name: "Context".into(),
+                category: "context_limit".into(),
+                current_value: ctx_val.into(),
+                options: vec![
+                    ConfigChoice {
+                        value: "200000".into(),
+                        name: "200k".into(),
+                        description: String::new(),
+                    },
+                    ConfigChoice {
+                        value: "300000".into(),
+                        name: "300k".into(),
+                        description: String::new(),
+                    },
+                    ConfigChoice {
+                        value: "400000".into(),
+                        name: "400k".into(),
+                        description: String::new(),
+                    },
+                    ConfigChoice {
+                        value: "500000".into(),
+                        name: "500k".into(),
+                        description: String::new(),
+                    },
+                    ConfigChoice {
+                        value: "max".into(),
+                        name: "最大 (1m)".into(),
+                        description: String::new(),
+                    },
+                ],
+            },
+        ]
+    };
+
+    app.handle_acp_event(AcpEvent::ConfigUpdated(builtin_opts(
+        "anthropic/claude-sonnet-4-6",
+        "max",
+    )));
+    while rx.try_recv().is_ok() {}
+
+    app.submit_text("/model".into());
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let _ = rx.try_recv(); // model switch cmd
+    app.handle_acp_event(AcpEvent::ConfigUpdated(builtin_opts(
+        "google/gemini-2.5-pro",
+        "max",
+    )));
+
+    let modal = app
+        .model_config_modal
+        .as_ref()
+        .expect("内置内核切模型后应弹出思考等级+上下文双栏配置弹窗");
+    assert!(modal.has_thinking());
+    assert_eq!(modal.focused, ModelConfigColumn::Thinking);
+    assert_eq!(modal.context.capacity, 1_000_000);
+
+    // 切到右侧上下文列并键入自定义甜点窗口 350k，按 Enter 同步提交思考等级和上下文窗口
+    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(
+        app.model_config_modal.as_ref().unwrap().focused,
+        ModelConfigColumn::Context
+    );
+    for ch in "350k".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    // 顺带验证双栏弹窗完整渲染不 panic
+    let backend = ratatui::backend::TestBackend::new(100, 30);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.model_config_modal.is_none());
+
+    let mut sent = Vec::new();
+    while let Ok(cmd) = rx.try_recv() {
+        if let AcpCommand::SetConfigOption { config_id, value, .. } = cmd {
+            sent.push((config_id, value));
+        }
+    }
+    assert!(
+        sent.iter().any(|(k, v)| k == "thought_level" && v == "high"),
+        "应下发思考等级配置，实际: {sent:?}"
+    );
+    assert!(
+        sent.iter().any(|(k, v)| k == "context_limit" && v == "350000"),
+        "应下发自定义 350k 上下文配置，实际: {sent:?}"
+    );
+
+    // 3. `/context` 直接带参数与打开单栏弹窗均正常工作
+    app.submit_text("/context 300k".into());
+    match rx.try_recv() {
+        Ok(AcpCommand::SetConfigOption { config_id, value, .. }) => {
+            assert_eq!(config_id, "context_limit");
+            assert_eq!(value, "300000");
+        }
+        other => panic!("/context 300k must send context_limit=300000, got: {other:?}"),
+    }
+    app.submit_text("/context max".into());
+    match rx.try_recv() {
+        Ok(AcpCommand::SetConfigOption { config_id, value, .. }) => {
+            assert_eq!(config_id, "context_limit");
+            assert_eq!(value, "max");
+        }
+        other => panic!("/context max must send context_limit=max, got: {other:?}"),
+    }
+    app.submit_text("/context".into());
+    let ctx_modal = app.model_config_modal.as_ref().expect("/context 应打开单栏配置弹窗");
+    assert!(!ctx_modal.has_thinking());
+    terminal.draw(|f| app.render(f)).unwrap();
+}
+

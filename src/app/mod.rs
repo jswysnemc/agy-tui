@@ -1,172 +1,118 @@
 //! 应用核心状态机：整合 ACP 异步事件、键盘/鼠标交互、斜杠命令与用户偏好持久化。
 
+pub mod acp_config_modal;
+mod acp_config_state;
+#[cfg(test)]
+mod acp_config_tests;
 mod acp_pool;
+pub(crate) mod backend_prefs;
+mod backend_switch;
+pub mod btw;
+#[cfg(test)]
+mod btw_tests;
 mod commands;
+pub(crate) mod context_inspector;
+pub mod completion_async;
+mod composer_images;
 mod demo;
 mod elicitation;
+#[cfg(test)]
+mod elicitation_tests;
 mod events;
+pub mod git_changes;
+mod input_history;
 mod keyboard;
+mod local_commands;
+mod mode_commands;
+mod message_overview;
+pub mod model_config;
+mod model_picker;
 mod mouse;
+mod mouse_media;
 mod mouse_overlay;
+mod mouse_permission;
 mod picker;
+mod picker_info;
+mod prefs;
+mod prefs_commands;
+mod preview;
+pub mod prompt_viewer;
 mod queue;
+mod quit;
 mod session_slot;
+mod render;
 mod sessions;
+mod sidebar_sessions;
+pub(crate) mod child_tabs;
+mod child_input;
+mod child_send;
+pub(crate) mod child_controls;
 #[cfg(test)]
 mod sessions_tests;
+mod sidebar_scope;
+mod slash_completion;
+pub mod usage_modal;
 mod wechat;
+mod wechat_audit;
 mod wechat_commands;
+mod wechat_insights;
+#[cfg(test)]
+mod wechat_insights_tests;
 mod wechat_sessions;
 #[cfg(test)]
 mod wechat_tests;
 mod worker_batch;
+mod worker_callback_fmt;
+mod worker_commands;
+mod worker_config_match;
+mod worker_convert;
+#[cfg(test)]
+mod worker_convert_tests;
 mod worker_events;
 mod worker_lifecycle;
 mod worker_reply;
+mod worker_topology;
 mod workers;
 #[cfg(test)]
 mod workers_orchestration_tests;
 #[cfg(test)]
 mod workers_tests;
 
+pub use acp_config_modal::AcpConfigModalState;
 pub use acp_pool::WorkerManager;
+pub use backend_switch::PrimaryBackendHost;
+pub use btw::BtwModalState;
 pub use elicitation::ElicitationState;
+pub use model_config::{ModelConfigModalState, PendingModelFollowup};
+pub use prefs::UserPrefs;
+pub use prompt_viewer::PromptViewerState;
 pub use queue::{InFlightPrompt, QueuedMessage, QueuedMode};
 pub use session_slot::{
-    SessionLiveStatus, SessionSlot, SidebarSessionItem, SidebarWorkerItem, WorkerMeta,
+    SessionLiveStatus, SessionSlot, SidebarSessionItem, SidebarWorkerItem,
+    WorkerMeta,
 };
+pub use usage_modal::{UsageCacheState, UsageModalState};
 pub use wechat::{WechatLoginOverlay, WechatRuntime};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
-
 use crate::acp::{
-    AcpClient, ConfigOption, ModeInfo, PermissionRequest, SessionSummary, SlashCommandInfo,
+    ConfigOption, ModeInfo, PermissionRequest, SessionSummary, SlashCommandInfo,
 };
+use crate::backend::BackendHandle;
 use crate::background::BackgroundTracker;
 use crate::clipboard::LoadedImage;
-use crate::completion::{CompletionCache, CompletionMenu};
+use crate::completion::CompletionCache;
+use completion_async::CompletionAsyncState;
+use git_changes::GitChangesAsyncState;
 use crate::input::InputEditor;
 use crate::paste::WindowsPasteState;
-use crate::theme::{self, ThemePreset};
 use crate::transcript::Transcript;
 use crate::ui::overlay::PickerState;
 use crate::ui::rows::{MdCache, ToolLabelStyle};
-use crate::ui::{FrameHits, HoverTarget, TextSelection, ViewState};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UserPrefs {
-    #[serde(default = "default_theme_id")]
-    pub theme: String,
-    #[serde(default = "default_true")]
-    pub paint_bg: bool,
-    #[serde(default = "default_true")]
-    pub show_sidebar: bool,
-    #[serde(default)]
-    pub queued_mode: QueuedMode,
-    #[serde(default)]
-    pub tool_labels: ToolLabelStyle,
-    /// 是否将思考块默认收起为单行（默认 `false`，即展示末尾 3 行预览）
-    #[serde(default)]
-    pub thought_compact: bool,
-    /// 是否将待办清单（Todos）默认收起为单行（默认 `true`）
-    #[serde(default = "default_true")]
-    pub todos_compact: bool,
-    /// 持久化的模型思考等级偏好（如 `low` / `medium` / `high` / `xhigh`，新建/恢复会话及切换模型后自动恢复）
-    #[serde(default)]
-    pub thought_level: Option<String>,
-    #[serde(default)]
-    pub wechat_enabled: bool,
-}
-
-fn default_theme_id() -> String {
-    ThemePreset::MiyuLavender.id().to_string()
-}
-
-fn default_true() -> bool {
-    true
-}
-
-impl Default for UserPrefs {
-    fn default() -> Self {
-        Self {
-            theme: default_theme_id(),
-            paint_bg: true,
-            show_sidebar: true,
-            queued_mode: QueuedMode::default(),
-            tool_labels: ToolLabelStyle::default(),
-            thought_compact: false,
-            todos_compact: true,
-            thought_level: None,
-            wechat_enabled: false,
-        }
-    }
-}
-
-impl UserPrefs {
-    /// 读取用户偏好配置，缺失时依次兼容迁移旧版配置路径。
-    ///
-    /// 返回:
-    /// - 读取并解析成功返回对应 `UserPrefs`，否则返回默认偏好
-    pub fn load() -> Self {
-        // 1. 优先读取独立配置路径（$XDG_CONFIG_HOME/agy-tui/prefs.json 或 %APPDATA%\agy-tui\prefs.json）
-        if let Some(p) = crate::paths::prefs_path()
-            && let Ok(s) = std::fs::read_to_string(&p)
-            && let Ok(prefs) = serde_json::from_str::<Self>(&s)
-        {
-            return prefs;
-        }
-        // 2. 依次兼容读取旧版 litemiyu-acp 配置，并自动落盘迁移到新配置路径
-        for legacy in crate::paths::legacy_prefs_paths() {
-            if let Ok(s) = std::fs::read_to_string(&legacy)
-                && let Ok(prefs) = serde_json::from_str::<Self>(&s)
-            {
-                prefs.save();
-                return prefs;
-            }
-        }
-        Self::default()
-    }
-
-    pub fn save(&self) {
-        if cfg!(test) {
-            return;
-        }
-        if let Some(p) = crate::paths::prefs_path() {
-            if let Some(parent) = p.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Ok(json) = serde_json::to_string_pretty(self) {
-                let _ = std::fs::write(p, json);
-            }
-        }
-    }
-}
-
-const LOCAL_COMMANDS: &[(&str, &str)] = &[
-    ("model", "切换模型"),
-    ("effort", "切换思考等级 (low/medium/high/xhigh)"),
-    ("mode", "切换执行模式 (default/accept-edits/plan)"),
-    ("queue", "切换排队等待 / 即时插话模式或管理待发队列"),
-    ("resume", "浏览并恢复历史会话"),
-    ("new", "开启新会话"),
-    ("clear", "清空并开启新会话"),
-    ("image", "粘贴剪贴板图片或附加本地图片路径 (/image [路径])"),
-    ("theme", "切换配色主题（支持 /theme reload | export [名] | dir）"),
-    ("tools", "切换工具描述风格 (zh 中文 / en 语义英文如 Ran·Read·Edited)"),
-    ("thought", "配置思考展示形态 (compact 单行收起 / preview 3行预览 / expanded 展开)"),
-    ("todos", "切换待办 Todos 默认单行收起或展开 (compact / expand / toggle)"),
-    ("wechat", "配置微信接入（扫码登录 / 开关守护 / 查看状态）"),
-    ("bg", "切换铺底色 / 透明继承终端背景"),
-    ("sidebar", "显示 / 隐藏右侧边栏 (Ctrl+B)"),
-    ("todo", "展开 / 收起待办清单 (Ctrl+T，同 /todos)"),
-    ("copy", "复制回答原文（/copy [n|all]）；或鼠标直接拖拽划词自动复制"),
-    ("mouse", "开关鼠标捕获（关闭后可直接终端划词）"),
-    ("help", "查看快捷键与命令帮助"),
-    ("quit", "退出 agy-tui"),
-];
+use crate::ui::{FrameHits, HoverTarget, TextSelection};
+use crate::worker::worktree::WorktreeHandle;
 
 #[derive(Debug, Clone)]
 pub struct PendingImage {
@@ -175,17 +121,32 @@ pub struct PendingImage {
 }
 
 pub struct App {
-    pub client: Option<AcpClient>,
+    pub client: Option<BackendHandle>,
+    /// 主后端宿主上下文（支持 `/acp` 热切换与 `/connect` 写盘热重载）
+    pub primary_host: PrimaryBackendHost,
+    /// 【后端偏好】【当前主后端】独立于 Worker、命令预览和会话 ID 的配置键
+    backend_key: String,
+    preferred_model: Option<String>,
+    restore_model: bool,
+    /// 恢复历史会话时禁用后续异步配置中的偏好回放
+    preserve_session_config: bool,
+    /// 后端省略模型信息时，仅使用同一主连接最近确认的名称
+    primary_model_label: Option<String>,
+    pub(crate) lang_override: bool,
+    pub(crate) bg_override: bool,
     /// 当前前台会话所绑定的 ACP 后端编号（`0` 为宿主默认后端，`>0` 为 Worker 独立后端）
     pub active_backend_id: u64,
     /// 当前前台若正在查看 Worker 会话则携带其编排元数据
     pub active_worker: Option<WorkerMeta>,
+    /// 当前前台会话若绑定隔离 Git Worktree 则持有的工作树句柄（脱离 Worker 后保留）
+    pub active_worktree: Option<WorktreeHandle>,
     /// 多 ACP Worker 运行时管理器（独立后端池、控制通道环境与 `--wait` 等待者）
     pub workers: WorkerManager,
     pub transcript: Transcript,
     pub editor: InputEditor,
     pub cwd: String,
-    git_branch_cache: Option<(String, Instant, Option<String>)>,
+    pub(super) git_branch_cache: Option<(String, Instant, Option<String>)>,
+    pub git_changes: GitChangesAsyncState,
     pub agent_banner: String,
     pub config_options: Vec<ConfigOption>,
     pub modes: Vec<ModeInfo>,
@@ -207,8 +168,14 @@ pub struct App {
     pub todos_compact: bool,
     /// 持久化的模型思考等级偏好（重启/新建/恢复会话及切换模型后自动同步至后端）
     pub preferred_thought_level: Option<String>,
+    /// 持久化的执行模式偏好（重启/新建/恢复会话后自动同步至主后端）
+    pub preferred_mode: Option<String>,
+    /// 用户偏好文件中配置的单个指令文件路径（保存其他偏好时原样保留）
+    pub instruction_file: Option<String>,
     /// 已自动尝试同步思考等级的 `(session_id, model_value)` 键，防止同一会话+模型循环下发
     pub last_auto_applied_thought: Option<(String, String)>,
+    /// 已自动尝试同步执行模式的 `session_id`，防止同一会话重复下发
+    pub last_auto_applied_mode: Option<String>,
     pub busy: bool,
     pub queued_mode: QueuedMode,
     pub queued_messages: VecDeque<QueuedMessage>,
@@ -218,18 +185,23 @@ pub struct App {
     pub async_turn_saw_usage: bool,
     pub connecting: bool,
     pub scroll: usize,
+    pub pending_scroll_to_entry: Option<u64>,
+    pub(crate) child_tabs: child_tabs::ChildTabs,
     pub sidebar_scroll: usize,
+    pub sidebar_changes: crate::ui::sidebar_changes::SidebarChangesState,
     pub auto_follow: bool,
     pub show_sidebar: bool,
+    pub show_message_overview: bool,
+    pub display_width: crate::prefs::DisplayWidth,
     pub tool_labels: ToolLabelStyle,
     pub mouse_capture: bool,
     pub mouse_toggle_pending: Option<bool>,
     pub external_editor_pending: bool,
     pub all_expanded: bool,
-    pub tick: usize,
     pub started_at: Instant,
     pub toast: Option<(String, bool, Instant)>,
     pub completion_cache: CompletionCache,
+    pub completion_async: CompletionAsyncState,
     pub completion_selected: usize,
     pub completion_dismissed_text: Option<String>,
     pub pending_images: Vec<PendingImage>,
@@ -240,8 +212,24 @@ pub struct App {
     pub dragging: bool,
     pub dragging_scrollbar: bool,
     pub picker: Option<PickerState>,
+    pub model_config_modal: Option<ModelConfigModalState>,
+    pub acp_config_modal: Option<AcpConfigModalState>,
+    pub(crate) context_inspector: Option<context_inspector::Inspector>,
+    context_requests: HashMap<(u64, u64, String), context_inspector::Pending>,
+    pub usage_cache: UsageCacheState,
+    pub usage_modal: Option<UsageModalState>,
+    /// `/btw` 旁路追问独立浮窗状态（不写入主对话流，支持运行中并发提问）
+    pub btw_modal: Option<BtwModalState>,
+    /// 旁路追问自增唯一编号
+    pub next_btw_id: u64,
+    pub pending_model_config_followup: Option<PendingModelFollowup>,
+    /// `/system-prompt` 全屏离屏系统提示词与工具定义阅读器状态
+    pub prompt_viewer: Option<PromptViewerState>,
+    /// `/skills`、`/memory` 与 `/jev` 全屏离屏交互管理视图状态
+    /// `/tree` 全屏离屏交互会话分支树视图状态
     pub theme_preview_origin: Option<(String, bool)>,
     pub permission: Option<(PermissionRequest, usize)>,
+    pub permission_detail_scroll: usize,
     pub elicitation: Option<ElicitationState>,
     pub wechat: WechatRuntime,
     pub last_ctrl_c: Option<Instant>,
@@ -252,7 +240,7 @@ pub struct App {
 
 impl App {
     pub fn new(
-        client: Option<AcpClient>,
+        client: Option<BackendHandle>,
         cwd: String,
         pending_resume: Option<String>,
         show_sidebar: bool,
@@ -260,13 +248,27 @@ impl App {
     ) -> Self {
         let mut app = Self {
             client,
+            backend_key: "agy".into(),
+            preferred_model: None,
+            restore_model: false,
+            preserve_session_config: false,
+            primary_model_label: None,
+            lang_override: false,
+            bg_override: false,
+            primary_host: PrimaryBackendHost {
+                current_spec: "agy acp".into(),
+                is_builtin: false,
+                ..PrimaryBackendHost::default()
+            },
             active_backend_id: 0,
             active_worker: None,
+            active_worktree: None,
             workers: WorkerManager::default(),
             transcript: Transcript::new(),
             editor: InputEditor::new(),
             cwd,
             git_branch_cache: None,
+            git_changes: GitChangesAsyncState::default(),
             agent_banner: if demo {
                 "Demo 预览模式（内置样例）".into()
             } else {
@@ -292,7 +294,10 @@ impl App {
             thought_compact: false,
             todos_compact: true,
             preferred_thought_level: None,
+            preferred_mode: None,
+            instruction_file: None,
             last_auto_applied_thought: None,
+            last_auto_applied_mode: None,
             busy: false,
             queued_mode: QueuedMode::default(),
             queued_messages: VecDeque::new(),
@@ -302,18 +307,23 @@ impl App {
             async_turn_saw_usage: false,
             connecting: !demo,
             scroll: 0,
+            pending_scroll_to_entry: None,
+            child_tabs: Default::default(),
             sidebar_scroll: 0,
+            sidebar_changes: Default::default(),
             auto_follow: true,
             show_sidebar,
+            show_message_overview: false,
+            display_width: Default::default(),
             tool_labels: ToolLabelStyle::default(),
             mouse_capture: true,
             mouse_toggle_pending: None,
             external_editor_pending: false,
             all_expanded: false,
-            tick: 0,
             started_at: Instant::now(),
             toast: None,
             completion_cache: CompletionCache::default(),
+            completion_async: CompletionAsyncState::default(),
             completion_selected: 0,
             completion_dismissed_text: None,
             pending_images: Vec::new(),
@@ -324,8 +334,19 @@ impl App {
             dragging: false,
             dragging_scrollbar: false,
             picker: None,
+            model_config_modal: None,
+            acp_config_modal: None,
+            usage_cache: UsageCacheState::default(),
+            context_inspector: None,
+            context_requests: Default::default(),
+            usage_modal: None,
+            btw_modal: None,
+            next_btw_id: 1,
+            pending_model_config_followup: None,
+            prompt_viewer: None,
             theme_preview_origin: None,
             permission: None,
+            permission_detail_scroll: 0,
             elicitation: None,
             wechat: WechatRuntime::default(),
             last_ctrl_c: None,
@@ -343,15 +364,35 @@ impl App {
         self.toast = Some((msg.into(), is_error, Instant::now()));
     }
 
-    /// 判断当前会话是否存在正在运行的后台任务（供主循环驱动轻量刷新节拍）。
+    /// 判断当前会话是否存在正在运行的后台任务（供主循环驱动轻量 250ms 刷新节拍）。
     ///
     /// 返回:
-    /// - 有后台任务运行时返回 `true`
+    /// - 有后台任务、活跃子代理、运行中并行会话、前台配置中 Worker 或待处理编排时返回 `true`
     pub fn has_background_tasks(&self) -> bool {
+        let has_running_subagent = self.subagents.agents.iter().any(|agent| {
+            matches!(
+                agent.phase,
+                crate::subagent::Phase::Launching | crate::subagent::Phase::Running
+            )
+        });
+        let fg_worker_pending_cfg = self
+            .active_worker
+            .as_ref()
+            .is_some_and(|w| !w.closed && w.pending_config_acks > 0);
         self.background.has_running()
-            || (!self.connecting && self.subagents.watching())
+            || (!self.connecting && (self.subagents.watching() || has_running_subagent))
+            || fg_worker_pending_cfg
             || self.has_running_parallel_session()
             || self.workers.has_pending_orchestration()
+            || self.btw_modal.as_ref().is_some_and(|m| m.running)
+    }
+
+    /// 判断当前是否存在待用户回答的代理提问抽屉（供主循环驱动 32ms Ember 心跳动效）。
+    ///
+    /// 返回:
+    /// - 存在前台提问抽屉时返回 `true`
+    pub fn has_active_question(&self) -> bool {
+        self.elicitation.is_some()
     }
 
     /// 判断当前是否处于生成动效活跃态（包含前台回合与后台任务唤醒后的异步续答）。
@@ -362,7 +403,7 @@ impl App {
         self.busy || self.async_turn_last_event.is_some()
     }
 
-    /// 返回下一次应用内定时事件（Toast 过期或异步续答静默收尾）的剩余等待时长。
+    /// 返回下一次应用内定时事件（Toast 过期、异步续答静默收尾、Goal 秒表推进等）的剩余等待时长。
     ///
     /// 返回:
     /// - 有待触发定时器时返回 `Some(Duration)`，完全无定时需求时返回 `None`
@@ -381,12 +422,13 @@ impl App {
         if let Some(last_ev) = self.async_turn_last_event
             && !self.busy
             && !self.background.has_foreground_tool()
+            && self.elicitation.is_none()
+            && self.permission.is_none()
         {
-            let limit = if self.async_turn_saw_usage {
-                Duration::from_millis(500)
-            } else {
-                Duration::from_millis(1500)
-            };
+            let limit = session_slot::async_turn_idle_limit(
+                self.async_turn_saw_usage,
+                &self.transcript.entries,
+            );
             consider(limit.saturating_sub(last_ev.elapsed()));
         }
         if let Some(bg_delay) = self.next_parallel_timer_delay() {
@@ -394,6 +436,12 @@ impl App {
         }
         if let Some(w_delay) = self.next_worker_timer_delay() {
             consider(w_delay);
+        }
+        if let Some(u_delay) = self.next_usage_timer_delay() {
+            consider(u_delay);
+        }
+        if let Some(g_delay) = self.next_git_changes_timer_delay() {
+            consider(g_delay);
         }
         min_delay
     }
@@ -406,6 +454,8 @@ impl App {
         let mut changed = !self.connecting && self.subagents.poll(self.transcript.session_id.as_deref());
         changed |= self.tick_parallel_session_timers();
         changed |= self.tick_worker_timers();
+        changed |= self.poll_usage_events();
+        self.tick_git_changes_timer();
         // 1. 清理超时 3 秒的 Toast，确保清除后空闲循环零空转
         if self
             .toast
@@ -415,16 +465,17 @@ impl App {
             self.toast = None;
             changed = true;
         }
-        // 2. 服务端异步续答无 PromptFinished，静默超时且无前台工具时自动收尾补全 ▣ 结束行
+        // 2. 服务端异步续答无 PromptFinished，静默超时且无前台工具/抽屉等待时自动收尾补全 ▣ 结束行
         if let Some(last_ev) = self.async_turn_last_event
             && !self.busy
             && !self.background.has_foreground_tool()
+            && self.elicitation.is_none()
+            && self.permission.is_none()
         {
-            let idle_limit = if self.async_turn_saw_usage {
-                Duration::from_millis(500)
-            } else {
-                Duration::from_millis(1500)
-            };
+            let idle_limit = session_slot::async_turn_idle_limit(
+                self.async_turn_saw_usage,
+                &self.transcript.entries,
+            );
             if last_ev.elapsed() >= idle_limit {
                 self.finish_async_turn();
                 changed = true;
@@ -499,7 +550,7 @@ impl App {
         if let Some(opt) = self
             .config_options
             .iter()
-            .find(|c| c.id == "thought_level" || c.category == "thought_level")
+            .find(|c| c.id == "thought_level" || c.category == "thought_level" || c.id == "reasoning_effort")
         {
             if let Some(choice) = opt.options.iter().find(|o| o.value == opt.current_value) {
                 return choice.name.clone();
@@ -525,142 +576,5 @@ impl App {
             .find(|m| m.id == self.current_mode)
             .map(|m| m.name.clone())
             .unwrap_or_else(|| self.current_mode.clone())
-    }
-
-    /// 计算当前光标位置应展示的统一补全菜单（`/` 命令、`#` Skills、`@` 文件）。
-    ///
-    /// 返回:
-    /// - 触发且未被本次 `Esc` 关闭时返回 `Some(CompletionMenu)`，否则返回 `None`
-    pub fn active_completion_menu(&mut self) -> Option<CompletionMenu> {
-        let full = self.editor.text().to_string();
-        if let Some(dismissed) = &self.completion_dismissed_text {
-            if dismissed == &full {
-                return None;
-            }
-            self.completion_dismissed_text = None;
-        }
-        let before = self.editor.text_before_cursor().to_string();
-        self.completion_cache.build_menu(
-            &self.cwd,
-            &full,
-            &before,
-            LOCAL_COMMANDS,
-            &self.available_commands,
-        )
-    }
-
-    /// 返回当前工作目录的 Git 分支名（按目录缓存 2 秒，零子进程开销）。
-    fn current_git_branch(&mut self) -> Option<String> {
-        let now = Instant::now();
-        if let Some((cached_cwd, at, branch)) = &self.git_branch_cache
-            && cached_cwd == &self.cwd
-            && now.duration_since(*at) < Duration::from_secs(2)
-        {
-            return branch.clone();
-        }
-        let detected = crate::paths::git_branch_in(std::path::Path::new(&self.cwd));
-        self.git_branch_cache = Some((self.cwd.clone(), now, detected.clone()));
-        detected
-    }
-
-    pub fn render(&mut self, frame: &mut ratatui::Frame) {
-        let completion_menu = self.active_completion_menu();
-        if let Some(menu) = &completion_menu {
-            self.completion_selected = self
-                .completion_selected
-                .min(menu.items.len().saturating_sub(1));
-        } else {
-            self.completion_selected = 0;
-        }
-        let git_branch = self.current_git_branch();
-        let model = self.model_label();
-        let effort = self.effort_label();
-        let mode = self.mode_label();
-        let toast = self.toast.as_ref().and_then(|(m, err, at)| {
-            (at.elapsed() < Duration::from_secs(3)).then_some((m.as_str(), *err))
-        });
-        let permission = self.permission.as_ref().map(|(r, s)| (r, *s));
-        let active_pending_images: Vec<PendingImage> = self
-            .pending_images
-            .iter()
-            .filter(|img| self.editor.text().contains(&img.label))
-            .cloned()
-            .collect();
-        let background_tasks = self.background.running_tasks();
-        let sidebar_workers = self.build_sidebar_workers();
-        let sidebar_sessions = self.build_sidebar_sessions();
-        let active_worker_header = self.active_worker_header_info();
-        let parallel_count = self.parallel_session_count();
-        let queued_head_preview = self.queued_messages.front().map(QueuedMessage::preview);
-        let view = ViewState {
-            transcript: &self.transcript,
-            editor: &self.editor,
-            cwd: &self.cwd,
-            git_branch: git_branch.as_deref(),
-            agent_banner: &self.agent_banner,
-            model_label: &model,
-            effort_label: &effort,
-            mode_label: &mode,
-            tier: self.tier.as_deref(),
-            busy: self.is_generating(),
-            connecting: self.connecting,
-            scroll: self.scroll,
-            sidebar_scroll: self.sidebar_scroll,
-            auto_follow: self.auto_follow,
-            show_sidebar: self.show_sidebar,
-            todo_bar_expanded: self.todo_bar_expanded,
-            dragging_scrollbar: self.dragging_scrollbar,
-            tool_labels: self.tool_labels,
-            tick: self.tick,
-            started_at: self.started_at,
-            toast,
-            background_tasks: &background_tasks,
-            subagents: &self.subagents.agents,
-            recent_sessions: &self.recent_sessions,
-            sidebar_workers: &sidebar_workers,
-            sidebar_sessions: &sidebar_sessions,
-            active_worker_header: active_worker_header.as_ref(),
-            parallel_count,
-            completion_menu: completion_menu.as_ref(),
-            completion_selected: self.completion_selected,
-            pending_images: &active_pending_images,
-            queued_mode: self.queued_mode,
-            queued_count: self.queued_messages.len(),
-            queued_head_preview: queued_head_preview.as_deref(),
-            selection: self.selection,
-            hover: &self.hover,
-            picker: self.picker.as_ref(),
-            permission,
-            elicitation: self.elicitation.as_ref(),
-            wechat_login: self.wechat.login_overlay.as_ref(),
-        };
-        let hits = crate::ui::draw(frame, &view, &mut self.md_cache);
-        if self.auto_follow {
-            self.scroll = hits
-                .total_body_rows
-                .saturating_sub(hits.visible_body_rows);
-        } else {
-            let max_s = hits
-                .total_body_rows
-                .saturating_sub(hits.visible_body_rows);
-            self.scroll = self.scroll.min(max_s);
-        }
-        self.sidebar_scroll = self.sidebar_scroll.min(hits.sidebar.max_scroll);
-        self.last_hits = hits;
-    }
-
-    pub(super) fn save_prefs(&self) {
-        let prefs = UserPrefs {
-            theme: theme::current_theme_id(),
-            paint_bg: theme::paint_bg(),
-            show_sidebar: self.show_sidebar,
-            queued_mode: self.queued_mode,
-            tool_labels: self.tool_labels,
-            thought_compact: self.thought_compact,
-            todos_compact: self.todos_compact,
-            thought_level: self.preferred_thought_level.clone(),
-            wechat_enabled: self.wechat.persisted_enabled,
-        };
-        prefs.save();
     }
 }

@@ -21,6 +21,8 @@ use super::{MdImageBlock, MdLine, code, diff_block, mermaid, rich_block, shell_h
 /// - `make_lead`: 构造当前容器前缀（如引用竖线、列表项缩进）的回调
 /// - `out`: Markdown 渲染行输出缓冲区
 /// - `images`: 关联的内联图像锚点输出缓冲区
+///
+/// 返回是否成功绘制了预览，普通代码和解析失败均返回 false。
 pub(super) fn render_code_block<F>(
     lang: &str,
     body: &str,
@@ -29,7 +31,7 @@ pub(super) fn render_code_block<F>(
     mut make_lead: F,
     out: &mut Vec<MdLine>,
     images: &mut Vec<MdImageBlock>,
-) where
+) -> bool where
     F: FnMut(bool) -> Vec<Span<'static>>,
 {
     let p = theme::palette();
@@ -69,7 +71,7 @@ pub(super) fn render_code_block<F>(
             images,
         )
     {
-        return;
+        return true;
     }
     if is_closed
         && rich_block::is_svg_lang(lang_trimmed)
@@ -83,7 +85,7 @@ pub(super) fn render_code_block<F>(
             images,
         )
     {
-        return;
+        return true;
     }
 
     // 2. 绘制静谧语言标签头行
@@ -110,6 +112,7 @@ pub(super) fn render_code_block<F>(
                 links: Vec::new(),
                 graphics: Vec::new(),
                 joined: false,
+                ..Folded::default()
             },
             content_offset: u16::try_from(lead_w + left_inset + inner_pad_left)
                 .unwrap_or(u16::MAX),
@@ -147,13 +150,14 @@ pub(super) fn render_code_block<F>(
                     links: Vec::new(),
                     graphics: Vec::new(),
                     joined: false,
+                    ..Folded::default()
                 },
                 content_offset: u16::try_from(lead_w + left_inset + inner_pad_left)
                     .unwrap_or(u16::MAX),
                 decorative: false,
             });
         }
-        return;
+        return true;
     }
     if is_closed && mermaid::is_mermaid_lang(lang_trimmed) {
         let saved_header = out
@@ -170,7 +174,7 @@ pub(super) fn render_code_block<F>(
             out,
             images,
         ) {
-            return;
+            return true;
         }
         if let Some(hdr) = saved_header {
             out.push(hdr);
@@ -228,6 +232,9 @@ pub(super) fn render_code_block<F>(
                     links: Vec::new(),
                     graphics: Vec::new(),
                     joined: folded_line.joined,
+                    content_indent: folded_line.content_indent,
+                    wrap_core_width: folded_line.wrap_core_width,
+                    wrap_trailing_ws: folded_line.wrap_trailing_ws,
                 },
                 content_offset: u16::try_from(lead_w + left_inset + inner_pad_left)
                     .unwrap_or(u16::MAX),
@@ -235,4 +242,5 @@ pub(super) fn render_code_block<F>(
             });
         }
     }
+    false
 }

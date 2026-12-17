@@ -38,9 +38,12 @@ impl Transcript {
     ) -> u64 {
         self.finish_open_thoughts();
         // 1. 优先命中已有同 call_id 的工具条目，安全合并非占位字段并重归一化标题
-        for e in self.entries.iter_mut().rev() {
+        if let Some(e) = self.entries.iter_mut().rev().find(|entry| {
+            matches!(&entry.kind, EntryKind::Tool { call_id: cid, .. } if *cid == call_id)
+        }) {
+            let matched_id = e.id;
+            let mut touch_changes = false;
             if let EntryKind::Tool {
-                call_id: cid,
                 name: n,
                 title: t,
                 kind: k,
@@ -51,7 +54,6 @@ impl Transcript {
                 expanded,
                 ..
             } = &mut e.kind
-                && *cid == call_id
             {
                 let was_question = is_question_tool(n, k);
                 if let Some(v) = name
@@ -70,6 +72,9 @@ impl Transcript {
                     *k = v;
                 }
                 if let Some(v) = status {
+                    if *s != v && !existing_diffs.is_empty() {
+                        touch_changes = true;
+                    }
                     *s = v;
                 }
                 if let Some(v) = raw_input {
@@ -80,6 +85,7 @@ impl Transcript {
                 }
                 if !diffs.is_empty() {
                     *existing_diffs = diffs;
+                    touch_changes = true;
                 }
                 let refined = refine_merged_tool(n, k, t, ri.as_ref(), existing_diffs);
                 *n = refined.name;
@@ -88,18 +94,36 @@ impl Transcript {
                 if !was_question && is_question_tool(n, k) {
                     *expanded = true;
                 }
-                return e.id;
+                let terminal_question = is_question_tool(n, k)
+                    && matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "completed" | "failed" | "error" | "cancelled" | "canceled"
+                    );
+                if terminal_question
+                    && self
+                        .question_records
+                        .get(&matched_id)
+                        .is_some_and(|r| r.pending)
+                {
+                    self.question_records.remove(&matched_id);
+                }
             }
+            if touch_changes {
+                self.refresh_file_changes();
+            }
+            return matched_id;
         }
 
         // 2. 首次出现时归一化并新建工具条目（向用户提问类工具默认展开，便于直接查看问题与回答细则）
         let id = self.alloc_id();
         self.note_turn_token();
+        self.live_rate = Default::default();
         let raw_name = name.unwrap_or_else(|| "tool".into());
         let raw_kind = kind.unwrap_or_else(|| "other".into());
         let raw_title = title.unwrap_or_else(|| raw_name.clone());
         let refined = refine_merged_tool(&raw_name, &raw_kind, &raw_title, raw_input.as_ref(), &diffs);
         let default_expanded = is_question_tool(&refined.name, &refined.kind);
+        let has_diffs = !diffs.is_empty();
         self.entries.push(Entry {
             id,
             text: String::new(),
@@ -117,6 +141,9 @@ impl Transcript {
                 image_collapsed: false,
             },
         });
+        if has_diffs {
+            self.refresh_file_changes();
+        }
         id
     }
 

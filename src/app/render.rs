@@ -1,0 +1,170 @@
+//! 【终端界面】【渲染】构造主会话与子标签的单帧视图并更新滚动范围。
+
+use super::{App, PendingImage, QueuedMessage};
+use crate::ui::ViewState;
+use std::time::Duration;
+
+impl App {
+    /// 【终端界面】【渲染】把当前会话绘制到 frame，更新下一次交互所需的区域
+    pub fn render(&mut self, frame: &mut ratatui::Frame) {
+        if self.inspecting_context() && let Some(view) = &mut self.context_inspector {
+            crate::ui::context_inspector::draw(frame, view);
+            self.last_hits = Default::default();
+            return;
+        }
+        if let Some(viewer) = &mut self.prompt_viewer {
+            let text_w = crate::ui::prompt_viewer::compute_text_width(frame.area());
+            viewer.ensure_rendered_styled(text_w, self.tool_labels);
+        }
+        self.sync_child_owner();
+        let completion_menu = self.active_completion_menu();
+        if let Some(menu) = &completion_menu {
+            self.completion_selected = self
+                .completion_selected
+                .min(menu.items.len().saturating_sub(1));
+        } else {
+            self.completion_selected = 0;
+        }
+        let git_branch = self.current_git_branch();
+        let need_sidebar = self.show_sidebar && frame.area().width >= 115;
+        let sidebar_changes_items = if need_sidebar {
+            self.resolve_sidebar_changes()
+        } else {
+            Vec::new()
+        };
+        let model = self.model_label();
+        let effort = self.effort_label();
+        let mode = self.mode_label();
+        let code_mode_badge = None;
+        let toast = self.toast.as_ref().and_then(|(m, err, at)| {
+            (at.elapsed() < Duration::from_secs(3)).then_some((m.as_str(), *err))
+        });
+        let child = self.child_tabs.current();
+        let permission = child
+            .map_or(&self.permission, |tab| &tab.controls.permission)
+            .as_ref()
+            .map(|(r, s)| (r, *s));
+        let active_pending_images: Vec<&PendingImage> = self
+            .pending_images
+            .iter()
+            .filter(|img| self.editor.text().contains(&img.label))
+            .collect();
+        let background_tasks = self.background.running_tasks();
+        let sidebar_workers = if need_sidebar {
+            self.build_sidebar_workers()
+        } else {
+            Vec::new()
+        };
+        let sidebar_sessions = if need_sidebar {
+            self.build_sidebar_sessions()
+        } else {
+            Vec::new()
+        };
+        let active_worker_header = self.active_worker_header_info();
+        let parallel_count = self.parallel_session_count();
+        let queued_head_preview = self.queued_messages.front().map(QueuedMessage::preview);
+        let scroll_target_entry = if child.is_none() {
+            self.pending_scroll_to_entry.take()
+        } else {
+            None
+        };
+        let view = ViewState {
+            child_tabs: &self.child_tabs,
+            transcript: child.map_or(&self.transcript, |tab| tab.transcript.as_ref()),
+            editor: child.map_or(&self.editor, |tab| &tab.editor),
+            cwd: child.map_or(&self.cwd, |tab| &tab.controls.cwd),
+            git_branch: git_branch.as_deref().filter(|_| child.is_none()),
+            agent_banner: &self.agent_banner,
+            model_label: &model,
+            effort_label: &effort,
+            mode_label: &mode,
+            code_mode_badge,
+            tier: self.tier.as_deref(),
+            busy: child.map_or_else(|| self.is_generating(), |tab| tab.busy),
+            connecting: child.is_none() && self.connecting,
+            scroll: child.map_or(self.scroll, |tab| tab.scroll),
+            scroll_target_entry,
+            sidebar_scroll: self.sidebar_scroll,
+            sidebar_changes: self.sidebar_changes,
+            sidebar_changes_items: &sidebar_changes_items,
+            auto_follow: child.map_or(self.auto_follow, |tab| tab.follow),
+            show_sidebar: self.show_sidebar,
+            show_message_overview: self.show_message_overview,
+            display_width: self.display_width,
+            todo_bar_expanded: child.map_or(self.todo_bar_expanded, |t| t.controls.todo_expanded),
+            dragging_scrollbar: self.dragging_scrollbar,
+            tool_labels: self.tool_labels,
+            started_at: self.started_at,
+            toast,
+            show_background_shortcut: false
+                && permission.is_none()
+                && self.elicitation.is_none(),
+            background_tasks: if child.is_some() {
+                &[]
+            } else {
+                &background_tasks
+            },
+            subagents: &self.subagents.agents,
+            recent_sessions: &self.recent_sessions,
+            sidebar_workers: &sidebar_workers,
+            sidebar_sessions: &sidebar_sessions,
+            active_worker_header: active_worker_header.as_ref(),
+            parallel_count,
+            completion_menu: completion_menu.as_ref().filter(|_| child.is_none()),
+            completion_selected: self.completion_selected,
+            pending_images: if child.is_some() {
+                &[]
+            } else {
+                &active_pending_images
+            },
+            queued_mode: self.queued_mode,
+            queued_count: if child.is_some() {
+                0
+            } else {
+                self.queued_messages.len()
+            },
+            queued_head_preview: queued_head_preview.as_deref().filter(|_| child.is_none()),
+            selection: self.selection,
+            hover: &self.hover,
+            picker: self.picker.as_ref(),
+            model_config_modal: self.model_config_modal.as_ref(),
+            acp_config_modal: self.acp_config_modal.as_ref(),
+            usage_modal: self.usage_modal.as_ref().map(|m| (m, &self.usage_cache)),
+            btw_modal: self.btw_modal.as_ref(),
+            prompt_viewer: self.prompt_viewer.as_ref(),
+            permission,
+            permission_detail_scroll: child
+                .map_or(self.permission_detail_scroll, |t| t.controls.scroll),
+            elicitation: self.elicitation.as_ref().filter(|_| child.is_none()),
+            wechat_login: self.wechat.login_overlay.as_ref(),
+        };
+        let hits = crate::ui::draw(frame, &view, &mut self.md_cache);
+        let max_s = hits.total_body_rows.saturating_sub(hits.visible_body_rows);
+        if let Some(tab) = self.child_tabs.current_mut() {
+            tab.scroll = if tab.follow {
+                max_s
+            } else {
+                tab.scroll.min(max_s)
+            };
+        } else if let Some(target_row) =
+            scroll_target_entry.and_then(|eid| hits.entry_starts.get(&eid).copied())
+        {
+            self.scroll = target_row.min(max_s);
+            self.auto_follow = false;
+        } else if self.auto_follow {
+            self.scroll = max_s;
+        } else {
+            self.scroll = self.scroll.min(max_s);
+        }
+        self.sidebar_scroll = self.sidebar_scroll.min(hits.sidebar.max_scroll);
+        let detail = self
+            .child_tabs
+            .current_mut()
+            .map_or(&mut self.permission_detail_scroll, |t| {
+                &mut t.controls.scroll
+            });
+        *detail = (*detail).min(hits.overlay.permission.detail_max_scroll);
+        self.sync_overlay_scroll_bounds(&hits);
+        self.last_hits = hits;
+    }
+}

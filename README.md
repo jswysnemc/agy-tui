@@ -3,7 +3,9 @@
 [![CI](https://github.com/jswysnemc/agy-tui/actions/workflows/ci.yml/badge.svg)](https://github.com/jswysnemc/agy-tui/actions/workflows/ci.yml)
 [![Release](https://github.com/jswysnemc/agy-tui/actions/workflows/release.yml/badge.svg)](https://github.com/jswysnemc/agy-tui/releases)
 
-`agy-tui` 是面向 **Antigravity CLI（`agy`）** 打造的纯 Rust 轻量终端界面客户端，基于标准 **ACP v1（[Agent Client Protocol](https://agentclientprotocol.com)）** 构建。默认零配置直连 `agy acp`，支持多会话并行、跨 ACP 异构 Worker 编排、微信远程桥接以及终端富媒体排版渲染，并兼容其他基于 `stdio` 的标准 ACP v1 后端。
+`agy-tui` 是面向 **Antigravity CLI（`agy`）** 打造的纯 Rust 轻量终端界面客户端，基于标准 **ACP v1（[Agent Client Protocol](https://agentclientprotocol.com)）** 构建。默认零配置直连 `agy acp`，支持多会话并行、跨 ACP 异构 Worker 编排、微信远程桥接、完整中英文双语界面以及终端富媒体排版渲染，并兼容其他基于 `stdio` 的标准 ACP v1 后端。
+
+> `agy-tui` 坚持纯外部 ACP 轻量架构：不捆绑内置 Agent 内核、Personal Bots、Goal、Code Mode 或守护进程附着等重功能，启动更快、依赖更轻。
 
 > 视觉体系参考 [LiteMiyu](https://github.com/miyu-agent/litemiyu)，交互形态借鉴 [sai](https://github.com/jswysnemc/sai)。
 
@@ -31,9 +33,9 @@
 | **Agy 深度适配与多会话并行** | 零配置直连 `agy acp` 并复用本地凭据；支持多会话后台并行运行、侧边栏毫秒级热切换与实时状态徽标；集成模型、持久化思考等级、执行模式切换与紧凑上下文/缓存统计。 |
 | **多 ACP 异构 Worker 编排** | 提供 `agy-tui worker` 子命令与独立 ACP 后端池，支持派发 `agy` / `codex` / `claude` 或自定义 ACP Worker，涵盖角色模板、Fan-in 聚合等待、Git Worktree 隔离与合并、权限/路径/超时护栏以及侧栏总览与 `Alt+1..9` 快捷切入。 |
 | **微信双向桥接与远程操控** | 多实例共享后台守护进程，具备长轮询自愈与心跳重连能力，支持终端二维码扫码登录、多实例定向路由、权限与提问表单远程审批、纯文本配置菜单以及图文/视频/文件双向传输。 |
-| **终端富媒体与专业排版** | 支持 Box-drawing 自适应表格、Unicode/光栅化 Mermaid 图表、LaTeX 公式、独立 SVG 与终端内联图片预览（Kitty / iTerm2 / Sixel / 半块字符回退）、20+ 语言语法高亮、词级 Diff 折叠、长用户消息折叠以及完整折行展开的交互式问答卡片。 |
-| **跨后端语义归一化** | 统一归一化 Codex ACP 与 Claude ACP 工具名称、类别、路径、Diff 与流式输出；支持 `/tools` 切换中文标签或语义英文动词（`Ran` / `Read` / `Edited` / `Explored`）。 |
-| **多平台输入与低延迟渲染** | 支持 `Shift+Enter` 换行、外部编辑器（`Ctrl+G`）、`/` `#` `@` 三触发符悬浮补全、Windows/Linux 剪贴板截图粘贴、划词自动复制与 DEC Mode 2026 同步帧刷新。 |
+| **终端富媒体与专业排版** | 支持 Box-drawing 自适应表格、Unicode/光栅化 Mermaid 图表、LaTeX 公式、独立 SVG 与终端内联图片预览（Kitty / iTerm2 / Sixel / 半块字符回退）、Markdown/SVG/Mermaid/公式源码与预览切换、20+ 语言语法高亮、词级 Diff 折叠、长用户消息折叠以及完整折行展开的交互式问答卡片。 |
+| **跨后端语义归一化与双语界面** | 统一归一化 Codex ACP 与 Claude ACP 工具名称、类别、路径、Diff 与流式输出；完整中英文界面与工具标签通过 `/lang` 或 `--lang` 实时切换并持久化（可切换中文标签或语义英文动词 `Ran` / `Read` / `Edited` / `Explored`）。 |
+| **多平台输入与低延迟渲染** | 支持 `Shift+Enter` 换行、外部编辑器（`Ctrl+G`）、`Ctrl+H` 输入历史搜索、`/` `#` `@` 三触发符异步补全与斜杠子命令补全、`/overview` 消息速览、`/context info` 上下文检查器、`/width` 对话宽度、Windows/Linux 剪贴板截图粘贴、划词自动复制与 DEC Mode 2026 同步帧刷新。 |
 
 ---
 
@@ -68,9 +70,9 @@ agy-tui --cmd "agy acp --sandbox"
 agy-tui --cwd /path/to/workspace
 agy-tui --resume <session-id>
 
-# 指定主题、透明背景、工具标签风格或启用微信桥接
+# 指定主题、透明背景、界面语言（中/英）或启用微信桥接
 agy-tui --theme catppuccin-mocha --transparent
-agy-tui --tool-labels en --wechat
+agy-tui --lang en --wechat
 
 # 离线预览表格、代码块、Diff、思考折叠与富媒体排版
 agy-tui --demo
@@ -84,15 +86,19 @@ agy-tui --demo
 
 | 参数 | 说明 |
 | --- | --- |
-| `--cmd <COMMAND>` | ACP 后端启动命令，默认 `"agy acp"` |
+| `--acp <ALIAS\|COMMAND>`（别名 `--ACP`） | 指定 ACP 后端别名或完整命令（如 `agy` / `codex` / `claude` / `agy acp --sandbox`） |
+| `--cmd <COMMAND>` | 兼容旧版 ACP 后端启动命令参数，等价于 `--acp`；默认 `"agy acp"` |
+| `--yolo` / `--plan` / `--mode <MODE>` | 启动时进入 YOLO / Plan 或指定初始执行模式（`default` / `accept-edits` / `yolo` / `plan`） |
 | `--cwd <DIR>` | 会话工作目录，默认当前目录 |
 | `-r, --resume <SESSION_ID>` | 启动时直接恢复指定会话 ID |
 | `--theme <ID>` | 指定内置或自定义主题 ID |
 | `--transparent` | 启用透明背景，继承宿主终端底色 |
 | `--no-sidebar` | 启动时隐藏右侧边栏 |
-| `--tool-labels <zh\|en>` | 设置工具调用与状态描述风格（中文 / 语义英文） |
+| `--lang <zh\|en>` | 切换完整界面与工具标签语言（别名 `--language`，兼容旧 `--tool-labels`） |
 | `--wechat` / `--no-wechat` | 仅在本次会话强制启用或禁用微信接入（覆盖默认配置） |
 | `--demo` | 离线渲染预览模式，不启动后端进程 |
+
+> `agy-tui` 不提供内置内核或 `--builtin` 参数；旧配置中的 `builtin` 默认后端会自动回退到外部 `agy acp`。
 
 ### 顶层子命令
 
@@ -112,6 +118,7 @@ agy-tui --demo
 | `/queue [queue\|steer\|toggle\|send\|pop\|clear]` | 切换「排队等待」与「即时插话」模式，或管理待发队列 |
 | `Ctrl+A` / `Ctrl+E` | 光标移至输入框开头 / 末尾（`Home`/`End` 移至当前行首尾） |
 | `Ctrl+G`（别名 `Alt+G`） | 调用 `$VISUAL` / `$EDITOR`（Windows 默认 `notepad.exe`）编辑正文并自动回写 |
+| `Ctrl+H` | 搜索当前会话输入历史并回填输入框（`Enter` 采纳，`Esc` 取消） |
 | `/` · `#` · `@` | 触发命令、Skills（`SKILL.md`）与工作区文件悬浮补全（`Tab` 补全，`Enter` 确认） |
 | `Ctrl+V` / `Alt+V` / 拖拽图片 | 粘贴剪贴板截图、图片文件或路径（原子芯片支持一键删除） |
 | `/image [路径]`（别名 `/img`、`/paste`） | 从剪贴板或指定本地路径附加图片 |
@@ -121,7 +128,9 @@ agy-tui --demo
 | 快捷键 / 命令 | 功能说明 |
 | --- | --- |
 | `/resume` · `/new [目录]` · `/clear` | 检索恢复历史会话（`Tab` 切换当前目录与全部会话） / 新建并行会话（支持指定目录） |
-| `/model` · `/effort` · `/mode` | 交互式切换模型、思考等级与执行模式（思考等级偏好自动持久化并在恢复会话或切换模型后自动应用） |
+| `/model` · `/effort` · `/perm`（兼容 `/mode`） | 交互式切换模型、思考等级与执行权限模式（偏好按 ACP 后端隔离并自动持久化应用） |
+| `/context info` · `/width` | 打开交互式上下文检查器（工具、技能、提示词与用量明细） / 切换并持久化对话显示宽度（较窄 / 稍宽 / 铺满） |
+| `/overview [on\|off]` | 打开或关闭右侧消息速览，悬停预览、点击按轮次跳转 |
 | `Shift+Tab` | 循环切换执行模式（`default` / `accept-edits` / `plan`） |
 | `Ctrl+B` / `/sidebar` / 右上角 `[◂]` `[▸]` | 显示或隐藏右侧边栏（含项目身份、子代理、待办、上下文与用量、Worker 与最近会话）并持久化 |
 | `Alt+1..9` | 一键切入右侧边栏中按优先级排序的第 1 至第 9 个 Worker 会话 |
@@ -138,8 +147,8 @@ agy-tui --demo
 | --- | --- |
 | `/theme [id\|reload\|export\|dir]` | 切换主题、热重载自定义配色、导出 44 色模板或查看主题目录 |
 | `/bg` | 切换主题铺底色与透明背景 |
-| `/tools [zh\|en\|semantic\|toggle]` | 切换工具与状态栏的中英文语义标签 |
-| `/wechat [on\|off\|toggle\|auto on\|auto off\|login\|status\|logout]` | 管理当前会话与全局微信接入开关、打开扫码浮层或注销账号（别名 `/wx`） |
+| `/lang [zh\|en\|toggle]` | 切换完整中英文界面与工具标签（中文 / English），并持久化语言偏好 |
+| `/wechat [on\|off\|login\|status]` | 管理当前会话微信接入开关、打开扫码浮层或查看状态（别名 `/wx`） |
 | 鼠标左键拖拽 / `/copy [n\|all]` | 拖拽划词松手自动复制（剔除装饰符与软折行） / 复制倒数第 `n` 条或全部对话 Markdown |
 | `/mouse` | 开关鼠标捕获（关闭后或按住 `Shift` 可使用宿主终端原生划词） |
 | `/help` · `/quit` | 查看内置帮助 / 退出 `agy-tui` |
@@ -271,7 +280,7 @@ agy-tui wechat status
 
 ## 第三方 ACP v1 后端兼容
 
-除默认适配的 `agy` 外，凡实现标准 **ACP v1（`protocolVersion: 1`，JSON-RPC 2.0 over stdio）** 的 Agent 均可通过 `--cmd` 接入：
+除默认适配的 `agy` 外，凡实现标准 **ACP v1（`protocolVersion: 1`，JSON-RPC 2.0 over stdio）** 的 Agent 均可通过 `--acp`（或兼容参数 `--cmd`）接入：
 
 | 后端 / Agent | 接入方式 | 启动命令示例 |
 | --- | --- | --- |
@@ -301,6 +310,9 @@ agy-tui wechat status
 | Windows | `%APPDATA%\agy-tui` | `%LOCALAPPDATA%\agy-tui` |
 
 从旧版 `litemiyu-acp` 升级时，首次启动会自动迁移原有偏好配置。
+
+- 用户偏好、语言、思考等级与对话宽度等保存在配置目录的 `prefs.json`；ACP 后端配置保存在独立 `acp.json`（兼容读取旧 `models.json` 中的 `acp` 字段，并保留原文件其他字段）。
+- 说明：`agy-tui` 无内置 Agent 内核，不维护内置模型目录、Bot / Goal / 定时任务、Memory / Knowledge / Code Mode 或远程配置服务。
 
 ---
 

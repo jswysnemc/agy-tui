@@ -189,7 +189,10 @@ pub fn is_placeholder_name(raw: &str) -> bool {
 /// 返回:
 /// - 若禁止作为 `$ ` Shell 命令渲染则返回 `true`
 pub fn is_non_shell_tool(name: &str, kind: &str) -> bool {
-    if kind == "mcp" || kind == "subagent" || kind == "question" || kind == "skill" {
+    if matches!(
+        kind,
+        "mcp" | "subagent" | "question" | "skill" | "jev_route" | "jev_audit" | "code_mode"
+    ) {
         return true;
     }
     let lower = name.trim().to_ascii_lowercase();
@@ -351,6 +354,20 @@ fn normalize_name_and_kind(
         return (clean, "mcp".to_string());
     }
 
+    // 2.5 优先识别 Code Mode 沙箱编排工具（`exec` 含 `code` 入参，或 `wait` 含 `cell_id` 入参，避免与 Shell 命令混淆）
+    if name.eq_ignore_ascii_case("exec")
+        && (incoming_kind == "code_mode"
+            || raw_input.and_then(|v| v.get("code")).and_then(Value::as_str).is_some())
+    {
+        return ("exec".to_string(), "code_mode".to_string());
+    }
+    if name.eq_ignore_ascii_case("wait")
+        && (incoming_kind == "code_mode"
+            || raw_input.and_then(|v| v.get("cell_id")).and_then(Value::as_str).is_some())
+    {
+        return ("wait".to_string(), "code_mode".to_string());
+    }
+
     // 3. 映射 Claude / Codex / agy 已知工具名称到规范名称与语义类别
     if !is_placeholder_name(&name)
         && let Some((canon, mapped_kind)) = map_known_tool_name(&name)
@@ -400,6 +417,9 @@ fn normalize_raw_kind(raw: &str) -> String {
         "subagent" | "agent" => "subagent".into(),
         "question" | "ask" => "question".into(),
         "skill" => "skill".into(),
+        "jev_route" => "jev_route".into(),
+        "jev_audit" => "jev_audit".into(),
+        "code_mode" | "codemode" => "code_mode".into(),
         "other" => "other".into(),
         custom if custom.starts_with('_') => "other".into(),
         _ => "other".into(),
@@ -410,6 +430,8 @@ fn map_known_tool_name(raw: &str) -> Option<(&'static str, &'static str)> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "read" | "read_file" | "view_file" | "cat" | "read_resource" | "view_file_outline"
         | "view_code_item" => Some(("read_file", "read")),
+        "jev_route" => Some(("jev_route", "jev_route")),
+        "jev_audit" => Some(("jev_audit", "jev_audit")),
         "view_image" | "inspect_image" | "viewimage" => Some(("view_image", "read")),
         "ls" | "list_dir" | "list_files" | "list_resources" => Some(("list_dir", "read")),
         "write" | "write_file" | "write_to_file" | "create_file" => Some(("write_file", "edit")),
@@ -441,9 +463,8 @@ fn map_known_tool_name(raw: &str) -> Option<(&'static str, &'static str)> {
         "invoke_subagent" => Some(("invoke_subagent", "subagent")),
         "swarm" => Some(("swarm", "subagent")),
         "run_workflow" => Some(("run_workflow", "subagent")),
-        "askuserquestion" | "ask_user_question" | "ask_question" | "request_user_input" => {
-            Some(("ask_question", "question"))
-        }
+        "ask_user" | "askuserquestion" | "ask_user_question" | "ask_question"
+        | "request_user_input" => Some(("ask_question", "question")),
         "enterplanmode" | "enter_plan_mode" => Some(("enter_plan_mode", "switch_mode")),
         "exitplanmode" | "exit_plan_mode" => Some(("exit_plan_mode", "switch_mode")),
         "switch_mode" => Some(("switch_mode", "switch_mode")),
@@ -590,14 +611,12 @@ fn has_any_path_key(inp: &Value) -> bool {
     .is_some()
 }
 
-pub(super) fn decode_location_path(raw: &str) -> String {
+/// 【工具调用】【解析路径】接收原始路径或文件 URI，返回解码后的本地路径
+pub fn decode_location_path(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
-        return crate::paths::parse_file_uri(trimmed)
-            .map(|pb| pb.to_string_lossy().into_owned())
-            .unwrap_or_else(|| decode_acp_cwd(trimmed));
-    }
-    decode_acp_cwd(trimmed)
+    crate::paths::parse_file_uri(trimmed)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| decode_acp_cwd(trimmed))
 }
 
 pub(super) fn file_basename(path: &str) -> &str {
