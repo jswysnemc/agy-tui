@@ -46,8 +46,8 @@ pub(super) fn draw_editor_form(
     if !modal.can_edit_form() {
         let heading = t(
             lang,
-            "内置 Agent 内核 (sai-kernel)",
-            "Built-in Agent Kernel (sai-kernel)",
+            "选择一个 ACP 后端",
+            "Select an ACP backend",
         );
         frame.render_widget(
             Paragraph::new(Line::styled(
@@ -60,8 +60,8 @@ pub(super) fn draw_editor_form(
         if y < rect.bottom() {
             let desc = t(
                 lang,
-                "进程内原生多协议内核，无需外部 CLI 入口或启动命令。",
-                "In-process multi-protocol kernel. No external entry or launch command needed.",
+                "从左侧列表选择内置预设或自定义外部 ACP 后端进行查看与配置。",
+                "Choose a built-in preset or custom external ACP backend from the list to view and configure.",
             );
             frame.render_widget(
                 Paragraph::new(Line::styled(linebreak::clip(desc, w), theme::dim())),

@@ -273,10 +273,10 @@ fn draw_header(frame: &mut Frame, area: Rect, view: &ViewState<'_>) {
     let ver = format!(" v{}", env!("CARGO_PKG_VERSION"));
     let left_spans = vec![
         Span::styled("◈ ", theme::accent()),
-        Span::styled("sai", theme::accent_bold()),
+        Span::styled("agy-tui", theme::accent_bold()),
         Span::styled(ver.clone(), theme::faint()),
     ];
-    let left_w = 2 + "sai".width() + ver.width();
+    let left_w = 2 + "agy-tui".width() + ver.width();
     frame.render_widget(Paragraph::new(Line::from(left_spans)), row0);
 
     let lang = view.tool_labels;

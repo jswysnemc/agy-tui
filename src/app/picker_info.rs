@@ -46,8 +46,8 @@ impl App {
                 default_toggle_label,
                 t(
                     lang,
-                    "配置新启动 sai 是否自动接入；也可通过 --wechat / --no-wechat 按次覆盖",
-                    "Auto-connect new sai launches; override with --wechat / --no-wechat",
+                    "配置新启动 agy-tui 是否自动接入；也可通过 --wechat / --no-wechat 按次覆盖",
+                    "Auto-connect new agy-tui launches; override with --wechat / --no-wechat",
                 ),
                 self.wechat.persisted_enabled,
             ),
@@ -89,7 +89,7 @@ impl App {
             .collect();
         self.picker = Some(PickerState::new(
             PickerKind::Help,
-            t(lang, "sai 快捷键与命令帮助", "sai Keybindings & Slash Commands"),
+            t(lang, "agy-tui 快捷键与命令帮助", "agy-tui Keybindings & Slash Commands"),
             items,
             0,
         ));

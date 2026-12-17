@@ -116,8 +116,8 @@ pub fn draw(
         if too_small {
             let warn_msg = t(
                 lang,
-                "终端窗口尺寸不足以完整展示二维码，请放大窗口或按 C 复制链接 / 运行 sai wechat login",
-                "Terminal too small for QR code. Enlarge window, press C to copy URL, or run `sai wechat login`",
+                "终端窗口尺寸不足以完整展示二维码，请放大窗口或按 C 复制链接 / 运行 agy-tui wechat login",
+                "Terminal too small for QR code. Enlarge window, press C to copy URL, or run `agy-tui wechat login`",
             );
             let wrapped_rows = warn_msg
                 .width()

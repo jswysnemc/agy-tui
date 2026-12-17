@@ -73,7 +73,7 @@ pub fn localize_banner(raw: &str, lang: UiLang) -> String {
         return raw.to_string();
     }
     match raw {
-        "sai-kernel (内置内核)" => "sai-kernel (Built-in)".to_string(),
+        "sai-kernel (内置内核)" => "External ACP backend".to_string(),
         "等待握手…" => "Waiting for handshake…".to_string(),
         "连接中…" => "Connecting…".to_string(),
         "Demo 预览模式（内置样例）" => "Demo preview (built-in sample)".to_string(),

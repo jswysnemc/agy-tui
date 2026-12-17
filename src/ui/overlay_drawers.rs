@@ -111,13 +111,13 @@ pub fn draw_completion_menu(
                 if is_en(lang) {
                     format!(" Skills (built-in {builtin_cnt} · external {ext_cnt}) ")
                 } else {
-                    format!(" Skills (sai内置 {builtin_cnt} · 外部 {ext_cnt}) ")
+                    format!(" Skills (内置 {builtin_cnt} · 外部 {ext_cnt}) ")
                 }
             } else if builtin_cnt > 0 {
                 if is_en(lang) {
                     format!(" Skills (built-in {builtin_cnt}) ")
                 } else {
-                    format!(" Skills (sai内置 {builtin_cnt}) ")
+                    format!(" Skills (内置 {builtin_cnt}) ")
                 }
             } else {
                 format!(" Skills ({ext_cnt}) ")
